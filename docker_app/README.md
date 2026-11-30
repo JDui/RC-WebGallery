@@ -1,14 +1,14 @@
-# RC-WebGallery｜Docker 部署说明 v12.16
+# RC-WebGallery｜Docker 部署说明 v12.17
 
 RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图库。当前来源包括 B 站动态与 Live Photo、小红书本人点赞笔记，以及 RSS、Sitemap 或 HTML 列表页形式的通用站点；不同来源共用任务中心、索引、筛选和图库界面。
 
-## v12.16 更新
+## v12.17 镜像
 
 - 取消 Live Photo 倒放与乒乓播放，停止生成、读取与发布倒放派生视频。正向视频、配对静态照片、封面和缩略图继续使用。
 - 播放模式保留循环、仅播放一次和不播放；旧浏览器的乒乓偏好自动保存为循环。
 - 恢复 Live Photo 彩虹框及视频橙白框；图库、详情、最近更新及重复照片卡片按实际媒体类型显示。低功耗和减少动态效果只停用流动动画，保留色框。
 - 旧索引直接兼容，旧页面缓存自动失效，不要求全库重建；历史倒放文件不再使用，本次升级不会主动扫描或删除它们。
-- 详细范围见[本轮验收记录](../docs/livephoto-forward-playback.md)。v12.15 内存、调度与查重改动见[历史记录](../docs/memory-pressure-review.md)；其中倒放方案已移除，旧耗时不代表当前播放流程。本轮尚未构建 Docker 镜像。
+- 详细范围见[本轮验收记录](../docs/livephoto-forward-playback.md)。v12.15 内存、调度与查重改动见[历史记录](../docs/memory-pressure-review.md)；其中倒放方案已移除，旧耗时不代表当前播放流程。
 
 ## 启动
 
@@ -22,11 +22,11 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 先按照[项目 README 的构建命令](../README.md#amd64-nas-构建与导入镜像)生成 AMD64 镜像包，再执行：
 
-1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.16_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
+1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.17_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
 2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用当前版本 Compose。
 3. 在仓库根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
 
-小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.16 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。本轮没有生成镜像产物，也不创建新 Release；构建后按前述步骤导入。
+小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.17 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。下载或构建 tar 后，按前述步骤导入。
 
 默认挂载说明：
 
@@ -37,8 +37,8 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在本机关闭 Docker 前，可以先生成关键页面截图：
 
-1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.16-amd64`
-2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.16-amd64`
+1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.17-amd64`
+2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.17-amd64`
 3. 截图会输出到 `docker_app/review/<时间戳>/screens`
 
 ## 功能
