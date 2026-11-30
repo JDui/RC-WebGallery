@@ -46,7 +46,7 @@ function setup({ reduced = false, low = false } = {}) {
     await promise;
     return next;
   }
-  return { app, oldPlayer, timers, played, runDelay, commit, mount: player => { mountedPending = player; } };
+  return { app, oldPlayer, timers, played, runDelay, commit, context, mount: player => { mountedPending = player; } };
 }
 
 for (const direction of [1, -1]) {
@@ -108,6 +108,28 @@ test('low performance crossfades while reduced motion commits without a slide or
   assert.equal([...reduced.timers.values()].some(timer => timer.delay === 70), false);
   reduced.runDelay(0);
   assert.equal(reduced.app.videoFeedRetiring, null);
+});
+
+test('video readiness rechecks motion preferences after its asynchronous caption gap', async () => {
+  for (const mode of ['low', 'reduced', 'hidden']) {
+    const { app, context, runDelay, played } = setup();
+    await app.stepVideoFeed(1);
+    const next = app.videoNotePlayers()[1];
+    const pending = app.videoNotePlayerReady(next, { currentTarget: { readyState: 4 } });
+    if (mode === 'low') context.document.documentElement.dataset.performanceMode = 'low';
+    if (mode === 'reduced') context.window.matchMedia = () => ({ matches: true });
+    if (mode === 'hidden') context.document.hidden = true;
+    app.settleSpatialMotion();
+    runDelay(70); await pending;
+    assert.equal(app.videoFeedMotionKind, mode === 'low' ? 'fade' : 'none');
+    assert.equal(app.videoFeedMotionFromY, 0);
+    if (mode !== 'low') assert.equal(app.videoFeed.busy, false);
+    if (mode === 'hidden') {
+      assert.equal(app.videoFeedRetiring, null);
+      assert.equal(app.videoFeedRetireTimer, null);
+      assert.deepEqual(played, []);
+    }
+  }
 });
 
 test('cancelled readiness and obsolete completion cannot alter a later video session', async () => {

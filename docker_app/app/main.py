@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import random
 import re
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -93,10 +92,6 @@ AVATAR_REFRESH_LONG_PAUSE_RANGE = (35.0, 75.0)
 AVATAR_REFRESH_RISK_BACKOFF_RANGE = (90.0, 180.0)
 AVATAR_REFRESH_RISK_KEYWORDS = ("验证码", "风控", "安全", "captcha", "-352", "412")
 AVATAR_CACHE_MAX_BYTES = 5 * 1024 * 1024
-_icon_reset_lock = threading.Lock()
-_subscription_icon_reset_lock = threading.Lock()
-_site_icon_reset_lock = threading.Lock()
-_xhs_icon_reset_lock = threading.Lock()
 def _suspend_for_data_upgrade():
     xhs_browser.revoke()
     scheduler.suspend_for_maintenance()
@@ -104,7 +99,6 @@ def _suspend_for_data_upgrade():
 
 data_upgrade.before_run = _suspend_for_data_upgrade
 data_upgrade.after_run = scheduler.start
-data_upgrade.external_busy = lambda: any(lock.locked() for lock in (_icon_reset_lock, _subscription_icon_reset_lock, _site_icon_reset_lock, _xhs_icon_reset_lock))
 
 
 class CacheControlStaticFiles(StaticFiles):
@@ -372,9 +366,27 @@ def get_folder_detail(folder_name: str) -> dict[str, Any]:
 
 
 @app.get("/api/duplicates/items")
-def duplicate_items(force: bool = False) -> dict[str, Any]:
-    payload = duplicates.list_groups(force=force)
+def duplicate_items(force: bool = False, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    if force:
+        try:
+            pull_manager.start_duplicate_scan()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    payload = duplicates.list_groups(limit=max(1, min(100, limit)), offset=max(0, offset))
+    payload.update(pull_manager.duplicate_scan_state())
     attach_creators(db, [item for group in payload.get("items", []) for item in group.get("items", [])])
+    return payload
+
+
+@app.get("/api/duplicates/groups/{signature}")
+def duplicate_group_page(signature: str, limit: int = 8, offset: int = 0) -> dict[str, Any]:
+    try:
+        payload = duplicates.group_page(signature, limit=max(1, min(100, limit)), offset=max(0, offset))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if payload is None:
+        raise HTTPException(status_code=404, detail="重复图片分组不存在")
+    attach_creators(db, payload.get("items", []))
     return payload
 
 
@@ -394,10 +406,13 @@ def resolve_duplicate(signature: str, payload: dict[str, Any] = Body(...)) -> di
         raise HTTPException(status_code=400, detail="仅保留贴文并删除其余内容需要二次确认")
     keep_folder_name = str(payload.get("keep_folder_name") or "")
     try:
-        folder_names = duplicates.resolve_plan(signature, keep_folder_name)
+        summary = duplicates.action_summary(signature)
+        member = duplicates.group_member(signature, keep_folder_name)
+        if not member or not member.get("can_keep_only"):
+            raise RuntimeError("所选贴文不能完整保留本组内容，请使用仅清理重复或逐条处理")
+        return pull_manager.start_duplicate_resolve(signature, keep_folder_name, expected_generation=summary["cache_generation"])
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return pull_manager.start_duplicate_resolve(signature, keep_folder_name, folder_names)
 
 
 @app.post("/api/duplicates/{signature}/cleanup")
@@ -405,25 +420,25 @@ def cleanup_duplicate_images(signature: str, payload: dict[str, Any] = Body(...)
     if payload.get("confirmed") is not True:
         raise HTTPException(status_code=400, detail="仅清理重复图片需要二次确认")
     try:
-        plan = duplicates.cleanup_plan(signature)
+        summary = duplicates.action_summary(signature)
+        if not summary["cleanup_target_count"]:
+            raise HTTPException(status_code=400, detail="此分组没有可清理的重复图片")
+        result = pull_manager.start_duplicate_cleanup(signature, expected_generation=summary["cache_generation"])
+        return {**result, "target_count": summary["cleanup_target_count"]}
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if not plan["targets"]:
-        raise HTTPException(status_code=400, detail="此分组没有可清理的重复图片")
-    return pull_manager.start_duplicate_cleanup(signature, plan["folder_names"], plan["targets"])
 
 
 @app.post("/api/duplicates/{signature}/folders/{folder_name}/trash")
 def trash_duplicate_folder(signature: str, folder_name: str) -> dict[str, Any]:
-    group = duplicates.get_group(signature)
-    if not group or folder_name not in {str(item["folder_name"]) for item in group["items"]}:
+    if duplicates.group_member(signature, folder_name) is None:
         raise HTTPException(status_code=404, detail="重复贴文不存在或已经处理")
     return pull_manager.start_duplicate_trash(signature, folder_name)
 
 
 @app.post("/api/gallery/folders/{folder_name}/favorite")
 def toggle_favorite(folder_name: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    folder = next((item for item in db.list_folders() if item["folder_name"] == folder_name), None)
+    folder = db.get_folder(folder_name)
     if not folder:
         raise HTTPException(status_code=404, detail="动态不存在")
     favorite = bool(payload.get("favorite", not bool(folder.get("is_favorite"))))
@@ -687,41 +702,7 @@ def _subscription_stats() -> list[dict[str, Any]]:
             for item in db.subscription_stats_from_index()
         }
     else:
-        stats_by_uid: dict[str, dict[str, Any]] = {}
-        assets_by_folder: dict[str, dict[str, int]] = {}
-        for asset in db.list_all_assets():
-            folder_stats = assets_by_folder.setdefault(str(asset.get("folder_name") or ""), {"image_count": 0, "livephoto_count": 0, "asset_count": 0})
-            folder_stats["asset_count"] += 1
-            if asset.get("media_type") == "image":
-                folder_stats["image_count"] += 1
-            if asset.get("media_type") == "livephoto":
-                folder_stats["livephoto_count"] += 1
-        for folder in db.list_folders():
-            uid = str(folder.get("subscription_uid") or "")
-            if not uid:
-                continue
-            folder_assets = assets_by_folder.get(str(folder.get("folder_name") or ""), {})
-            entry = stats_by_uid.setdefault(
-                uid,
-                {
-                    "uid": uid,
-                    "uname": folder.get("subscription_name") or f"UID {uid}",
-                    "folder_count": 0,
-                    "image_count": 0,
-                    "livephoto_count": 0,
-                    "asset_count": 0,
-                    "latest_content_ts": 0,
-                    "latest_content_at": None,
-                },
-            )
-            entry["folder_count"] += 1
-            entry["image_count"] += int(folder_assets.get("image_count") or int(bool(folder.get("has_images"))))
-            entry["livephoto_count"] += int(folder_assets.get("livephoto_count") or int(bool(folder.get("has_livephoto"))))
-            entry["asset_count"] += int(folder_assets.get("asset_count") or 0)
-            folder_pub_ts = _safe_int(folder.get("pub_ts"))
-            if folder_pub_ts >= _safe_int(entry.get("latest_content_ts")):
-                entry["latest_content_ts"] = folder_pub_ts
-                entry["latest_content_at"] = folder.get("pub_time") or (format_pub_time(folder_pub_ts) if folder_pub_ts else None)
+        stats_by_uid = {str(item["uid"]): item for item in db.subscription_stats_from_content()}
     site_stats_by_uid = {
         db.site_subscription_uid(source_id): stat
         for source_id, stat in db.site_source_content_stats().items()
@@ -961,7 +942,10 @@ def _sleep_before_avatar_refresh(index: int, previous_error: str | None = None) 
         delay += random.uniform(*AVATAR_REFRESH_LONG_PAUSE_RANGE)
     if previous_error and _looks_like_avatar_refresh_risk(previous_error):
         delay += random.uniform(*AVATAR_REFRESH_RISK_BACKOFF_RANGE)
-    time.sleep(delay)
+    deadline = time.monotonic() + delay
+    while time.monotonic() < deadline:
+        pull_manager._cooperate()
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
     return delay
 
 
@@ -1129,14 +1113,17 @@ def pull_status() -> dict[str, Any]:
 @app.get("/api/tasks/runs")
 def task_runs(limit: int = 50) -> dict[str, Any]:
     items = []
-    for item in db.list_task_runs(limit=limit):
+    for item in db.list_task_runs(limit=limit, summary=True):
+        details = loads_json(item.pop("details_json", None), {})
+        details["added_items_total"] = int(item.get("added_items_total") or 0)
         items.append(
             {
                 **item,
-                "details": loads_json(item["details_json"], {}),
+                "details": details,
             }
         )
-    return {"items": items, "current": pull_manager.status(), "queue": pull_manager.status().get("queue", [])}
+    current = pull_manager.status()
+    return {"items": items, "current": current, "queue": current.get("queue", [])}
 
 
 @app.get("/api/tasks/{task_id}")
@@ -1144,10 +1131,11 @@ def task_run_detail(task_id: int) -> dict[str, Any]:
     item = db.get_task_run(task_id)
     if not item:
         raise HTTPException(status_code=404, detail="任务不存在")
+    details = loads_json(item.pop("details_json", None), {})
     return {
         "item": {
             **item,
-            "details": loads_json(item["details_json"], {}),
+            "details": details,
         }
     }
 
@@ -1384,9 +1372,8 @@ def data_upgrade_status():
 
 @app.post('/api/settings/data-upgrade/start')
 def start_data_upgrade(payload: dict[str, Any] = Body(default={})):
-    # Profile/icon resets are independent background writers, outside task queue.
-    if any(lock.locked() for lock in (_icon_reset_lock, _subscription_icon_reset_lock, _site_icon_reset_lock, _xhs_icon_reset_lock)):
-        raise HTTPException(status_code=409, detail='请等待图标任务完成')
+    if pull_manager._cleanup_jobs.next_job() is not None:
+        raise HTTPException(status_code=409, detail="请先在任务队列中重试并完成文件清理，再开始数据维护")
     try:
         action = payload.get('action', data_upgrade.state.get('action', 'upgrade') if data_upgrade.blocked else 'upgrade')
         if action not in ('check', 'upgrade', 'repair', 'backup'):
@@ -1410,7 +1397,10 @@ def get_storage_stats() -> dict[str, Any]:
 
 @app.post("/api/settings/storage-stats/refresh")
 def refresh_storage_stats() -> dict[str, Any]:
-    return {"ok": True, "stats": pull_manager.refresh_storage_stats_cache()}
+    try:
+        return pull_manager.refresh_storage_stats_cache()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/settings/storage-cleanup")
@@ -1483,7 +1473,7 @@ def _execute_reset_subscription_icons(cookie: str | None) -> dict[str, Any]:
     errors = []
     previous_avatar_error: str | None = None
     for index, subscription in enumerate(db.list_subscriptions(include_paused=True)):
-        task_priority.background_checkpoint()
+        pull_manager._cooperate()
         summary["total"] += 1
         waited = _sleep_before_avatar_refresh(index, previous_avatar_error)
         summary["wait_seconds"] = round(float(summary.get("wait_seconds", 0)) + waited, 2)
@@ -1509,7 +1499,7 @@ def _execute_reset_site_icons() -> dict[str, Any]:
     summary = {"total": 0, "updated": 0, "fallback": 0, "failed": 0}
     errors = []
     for source in db.list_site_sources():
-        task_priority.background_checkpoint()
+        pull_manager._cooperate()
         summary["total"] += 1
         try:
             item = site_syncer.refresh_site_icon(int(source["id"]))
@@ -1544,7 +1534,7 @@ def _execute_reset_xhs_icons() -> dict[str, Any]:
         errors.append({"kind": "xhs", "message": str(exc)})
     else:
         for source in sources:
-            task_priority.background_checkpoint()
+            pull_manager._cooperate()
             refreshed = db.get_site_source(int(source["id"])) or {}
             if refreshed.get("icon_url"):
                 summary["updated"] += 1
@@ -1580,84 +1570,31 @@ def _execute_reset_all_icons(cookie: str | None) -> dict[str, Any]:
     return {"message": message, "result": summary}
 
 
-def _run_reset_all_icons_task(task_id: int, cookie: str | None) -> None:
+def _queue_icon_reset(kind: str, label: str, callback) -> dict[str, Any]:
     try:
-        details = _execute_reset_all_icons(cookie)
-        db.finish_task_run(task_id, "success", details["message"], details)
-    except Exception as exc:
-        db.finish_task_run(task_id, "failed", str(exc), {"error": str(exc)})
-    finally:
-        _icon_reset_lock.release()
-
-
-def _run_scoped_icon_reset_task(task_id: int, scope: str, cookie: str | None, lock: threading.Lock) -> None:
-    try:
-        details = _execute_reset_subscription_icons(cookie) if scope == "subscriptions" else _execute_reset_site_icons()
-        db.finish_task_run(task_id, "success", details["message"], details)
-    except Exception as exc:
-        db.finish_task_run(task_id, "failed", str(exc), {"error": str(exc), "scope": scope})
-    finally:
-        lock.release()
+        return pull_manager.start_background_action(kind, label, callback)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/settings/reset-icons")
 def reset_all_icons() -> dict[str, Any]:
-    if not _icon_reset_lock.acquire(blocking=False):
-        return {"ok": True, "queued": True, "message": "已有图标重置任务正在运行"}
-    cookie = auth.get_cookie_state().cookie
-    task_id = db.create_task_run("icons", "running", "开始重置所有图标")
-    thread = threading.Thread(target=_run_reset_all_icons_task, args=(task_id, cookie), daemon=True)
-    thread.start()
-    return {"ok": True, "queued": False, "message": "图标重置任务已提交，可在任务队列中查看进度"}
+    return _queue_icon_reset("icons", "重置所有图标", lambda: _execute_reset_all_icons(auth.get_cookie_state().cookie))
 
 
 @app.post("/api/settings/reset-icons/subscriptions")
 def reset_subscription_icons() -> dict[str, Any]:
-    if not _subscription_icon_reset_lock.acquire(blocking=False):
-        return {"ok": True, "queued": True, "message": "动态订阅图标重置任务正在运行"}
-    cookie = auth.get_cookie_state().cookie
-    task_id = db.create_task_run("subscription-icons", "running", "开始重置动态订阅图标")
-    thread = threading.Thread(
-        target=_run_scoped_icon_reset_task,
-        args=(task_id, "subscriptions", cookie, _subscription_icon_reset_lock),
-        daemon=True,
-    )
-    thread.start()
-    return {"ok": True, "queued": False, "message": "动态订阅图标重置已提交"}
+    return _queue_icon_reset("subscription-icons", "重置动态订阅图标", lambda: _execute_reset_subscription_icons(auth.get_cookie_state().cookie))
 
 
 @app.post("/api/settings/reset-icons/sites")
 def reset_site_icons() -> dict[str, Any]:
-    if not _site_icon_reset_lock.acquire(blocking=False):
-        return {"ok": True, "queued": True, "message": "站点订阅图标重置任务正在运行"}
-    task_id = db.create_task_run("site-icons", "running", "开始重置站点订阅图标")
-    thread = threading.Thread(
-        target=_run_scoped_icon_reset_task,
-        args=(task_id, "sites", None, _site_icon_reset_lock),
-        daemon=True,
-    )
-    thread.start()
-    return {"ok": True, "queued": False, "message": "站点订阅图标重置已提交"}
-
-
-def _run_reset_xhs_icons_task(task_id: int) -> None:
-    try:
-        details = _execute_reset_xhs_icons()
-        db.finish_task_run(task_id, "success", details["message"], details)
-    except Exception as exc:
-        db.finish_task_run(task_id, "failed", str(exc), {"error": str(exc)})
-    finally:
-        _xhs_icon_reset_lock.release()
+    return _queue_icon_reset("site-icons", "重置站点订阅图标", _execute_reset_site_icons)
 
 
 @app.post("/api/settings/reset-icons/xhs")
 def reset_xhs_icons() -> dict[str, Any]:
-    if not _xhs_icon_reset_lock.acquire(blocking=False):
-        return {"ok": True, "queued": True, "message": "小红书订阅图标重置任务正在运行"}
-    task_id = db.create_task_run("xhs-icons", "running", "开始重置小红书订阅图标")
-    thread = threading.Thread(target=_run_reset_xhs_icons_task, args=(task_id,), daemon=True)
-    thread.start()
-    return {"ok": True, "queued": False, "message": "小红书订阅图标重置已提交"}
+    return _queue_icon_reset("xhs-icons", "重置小红书订阅图标", _execute_reset_xhs_icons)
 
 
 @app.post("/api/auth/qr/start")

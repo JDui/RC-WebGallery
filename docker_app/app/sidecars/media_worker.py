@@ -5,7 +5,9 @@ import json
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
+
+from app.services.image_processing import save_webp_atomic, thumbnail_image
 
 
 def print_json(payload: dict) -> None:
@@ -25,7 +27,11 @@ def resize_to_short_edge(image: Image.Image, short_edge: int) -> Image.Image:
 def save_webp(image: Image.Image, target: Path, short_edge: int, quality: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     resized = resize_to_short_edge(image, short_edge)
-    resized.save(target, format="WEBP", quality=quality, method=6)
+    try:
+        save_webp_atomic(resized, target, quality)
+    finally:
+        if resized is not image:
+            resized.close()
 
 
 def probe_image(args: argparse.Namespace) -> None:
@@ -38,10 +44,8 @@ def probe_image(args: argparse.Namespace) -> None:
 def derive_image(args: argparse.Namespace) -> None:
     source = Path(args.source)
     small = Path(args.small)
-    with Image.open(source) as image:
-        normalized = ImageOps.exif_transpose(image).convert("RGB")
-        width, height = normalized.size
-        save_webp(normalized, small, args.small_edge, args.small_quality)
+    with thumbnail_image(source, args.small_edge) as (normalized, (width, height)):
+        save_webp_atomic(normalized, small, args.small_quality)
     print_json(
         {
             "ok": True,

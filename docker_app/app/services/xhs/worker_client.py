@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
@@ -28,6 +29,26 @@ ERRORS.update({'MEDIA_HOST_REJECTED', 'MEDIA_ADDRESS_REJECTED', 'MEDIA_REDIRECT_
                'MEDIA_MAGIC_REJECTED', 'MEDIA_DECODE_REJECTED', 'MEDIA_CANCELLED'})
 ERRORS.update(BROWSER_ERRORS)
 ERRORS.update({'LOGIN_FRAME_EXPIRED', 'LOGIN_INPUT_INVALID'})
+MAX_WORKER_JSON_BYTES = 4 * 1024 * 1024
+
+
+def _read_json_response(response):
+    """Bound decompressed RPC bytes, including error payloads, before parsing."""
+    try:
+        length = int(response.headers.get('Content-Length', '0'))
+    except (TypeError, ValueError):
+        length = 0
+    if length > MAX_WORKER_JSON_BYTES:
+        raise WorkerError('STRUCTURE_CHANGED')
+    body = bytearray()
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if len(body) + len(chunk) > MAX_WORKER_JSON_BYTES:
+            raise WorkerError('STRUCTURE_CHANGED')
+        body.extend(chunk)
+    result = json.loads(body)
+    if not isinstance(result, dict):
+        raise WorkerError('STRUCTURE_CHANGED')
+    return result
 
 
 class WorkerError(RuntimeError):
@@ -68,7 +89,7 @@ class XhsWorkerClient:
         token, nonce = self._token(), secrets.token_urlsafe(24)
         try:
             with direct_session() as session:
-                with session.request(method, self.base_url + path, json=payload, stream=stream,
+                with session.request(method, self.base_url + path, json=payload, stream=True,
                                      headers={'Authorization': 'Bearer ' + token, 'X-Request-Nonce': nonce},
                                      timeout=(5, 600 if stream else 90), allow_redirects=False) as response:
                     proof = hmac.new(token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
@@ -76,7 +97,7 @@ class XhsWorkerClient:
                         raise WorkerError('UNAUTHORIZED')
                     if response.status_code != 200:
                         try:
-                            failure = response.json()
+                            failure = _read_json_response(response)
                             error = failure.get('error_category')
                         except Exception:
                             error = 'WORKER_ERROR'
@@ -90,12 +111,10 @@ class XhsWorkerClient:
 
     def request(self, method, path, payload=None):
         with self.response(method, path, payload) as response:
-            if len(response.content) > 4 * 1024 * 1024:
+            try:
+                return _read_json_response(response)
+            except (ValueError, UnicodeError):
                 raise WorkerError('STRUCTURE_CHANGED')
-            result = response.json()
-            if not isinstance(result, dict):
-                raise WorkerError('STRUCTURE_CHANGED')
-            return result
 
     def status(self, *, check=False):
         if not self.configured:
@@ -106,9 +125,9 @@ class XhsWorkerClient:
     def session(self, owner_key, allowed_notes=()):
         result = self.request('POST', '/sessions', {'owner_key': identifier(owner_key, 8), 'allowed_notes': list(allowed_notes)})
         session_id = identifier(result.get('session_id'))
-        if result.get('owner_key') != owner_key:
-            raise WorkerError('NEEDS_REBIND')
         try:
+            if result.get('owner_key') != owner_key:
+                raise WorkerError('NEEDS_REBIND')
             yield session_id
         finally:
             try:

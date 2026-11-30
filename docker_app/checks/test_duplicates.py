@@ -167,7 +167,7 @@ def test_cleanup_does_not_certify_concurrent_library_changes(library, duplicate_
         service.cleanup_plan(groups[1]["signature"])
 
 
-def test_revisiting_results_and_presentation_updates_do_not_expire_cache(library):
+def test_presentation_updates_preserve_cached_results_until_background_verification(library):
     db, storage, service = library
     groups = two_duplicate_groups(library)
     db.set_folder_favorite("A", True)
@@ -179,9 +179,15 @@ def test_revisiting_results_and_presentation_updates_do_not_expire_cache(library
     db.list_folders()
     db.get_settings()
     db.get_sidebar_count_cache()
-    assert not service.list_groups()["cache_stale"]
+    page = service.list_groups()
+    assert page["cache_stale"]
+    assert {group["signature"] for group in page["items"]} == {group["signature"] for group in groups}
     restarted = DuplicateService(db, storage)
-    assert not restarted.list_groups()["cache_stale"]
+    assert restarted.list_groups()["cache_generation"] == page["cache_generation"]
+    refreshed = restarted.list_groups(force=True)
+    assert not refreshed["cache_stale"]
+    assert refreshed["scan_stats"]["reused"]
+    assert refreshed["cache_generation"] == page["cache_generation"]
     plan = restarted.cleanup_plan(groups[0]["signature"])
     restarted.validate_cleanup_targets(groups[0]["signature"], plan["targets"])
 

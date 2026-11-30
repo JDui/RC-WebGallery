@@ -105,7 +105,7 @@
   function preference(phase) {
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     const low = document.documentElement?.dataset?.performanceMode === "low";
-    return { spatial: !reduced && !low, duration: reduced ? (phase === "enter" ? 80 : 60)
+    return { spatial: !reduced && !low && !document.hidden, duration: document.hidden ? 0 : reduced ? (phase === "enter" ? 80 : 60)
       : low ? (phase === "enter" ? 140 : 120) : (phase === "enter" ? 300 : 240) };
   }
 
@@ -140,10 +140,10 @@
   }
 
   function settle(record, completed) {
-    if (record.settled) { if (!completed) release(record); return; }
+    if (record.settled) { if (!completed || document.hidden) release(record); return; }
     record.settled = true;
     if (record.timer !== null) { window.clearTimeout(record.timer); record.timer = null; }
-    if (!completed || record.phase === "enter") {
+    if (!completed || record.phase === "enter" || document.hidden) {
       release(record);
       record.resolve(completed);
       return;
@@ -161,12 +161,24 @@
     if (record) settle(record, false);
   }
 
+  function finishAll() {
+    // Preference changes complete the requested state. Cancelling would resolve
+    // an exit as interrupted and leave its dialog/scroll lock alive.
+    for (const record of [...active.values()]) {
+      record.animations.forEach(animation => {
+        try { animation.finish?.(); } catch (_) {}
+      });
+      settle(record, true);
+    }
+  }
+
   function play(phase, options) {
     const { key, element, backdrop, origin } = options || {};
     const previous = active.get(key);
     const interrupted = previous && previous.element === element ? sample(element) : null;
     const backdropInterrupted = previous && previous.backdrop === backdrop && backdrop ? sample(backdrop) : null;
     cancel(key);
+    if (document.hidden) return Promise.resolve(true);
     const destination = rectOf(element);
     if (!destination || typeof element.animate !== "function") return Promise.resolve(true);
     const settings = preference(phase);
@@ -216,6 +228,10 @@
     enter: options => play("enter", options),
     exit: options => play("exit", options),
     cancel,
+    finishAll,
     cancelAll() { [...active.keys()].forEach(cancel); },
   };
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  reducedMotion?.addEventListener?.("change", event => { if (event.matches) finishAll(); });
+  document.addEventListener?.("visibilitychange", () => { if (document.hidden) finishAll(); });
 })();

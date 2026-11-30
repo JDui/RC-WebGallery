@@ -1,12 +1,14 @@
-# RC-WebGallery｜Docker 部署说明 v12.14
+# RC-WebGallery｜Docker 部署说明 v12.15
 
 RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图库。当前来源包括 B 站动态与 Live Photo、小红书本人点赞笔记，以及 RSS、Sitemap 或 HTML 列表页形式的通用站点；不同来源共用任务中心、索引、筛选和图库界面。
 
-## v12.14 更新
+## v12.15 更新
 
-- 详情、图片查看器和视频弹层按来源位置进出，视频切换按浏览方向交接。
-- 修复动画中断、图片与视频帧交接、瀑布流重排和滚动锚点跳动。
-- 对齐顶栏与工作区，调整卡片操作、设置控件和弹层边界，修复详情图片删除确认。
+- 重复照片候选检索采用精确原生多索引，结果和指纹缓存持久化并分页；保留原图复核和整组操作安全检查。
+- 降低 JPEG 解码与视频倒放峰值，约束 HTTP 正文、浏览器捕获任务、缩略图 Future 和全库集合；文件清理合并为有持久化记录的单个工作任务。
+- 维护操作异步提交，有界队列按交互影响排序，后台等待有上限；普通列表、详情和随机续页可在备份期间只读访问。
+- 修复上下回弹中断、隐藏页指针残留、视频准备期间偏好变化、乱序响应以及快速任务完成反馈。
+- [验收记录](../docs/memory-pressure-review.md)区分状态测试、性能实测、真实浏览器与 Docker 验证。本轮尚未构建镜像；视频倒放以耗时换取更低峰值，首次完整重复检测尚未达到 100 倍加速。
 
 ## 启动
 
@@ -18,13 +20,13 @@ RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图
 
 AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-amd64.yml)。
 
-建议流程：
+先按照[项目 README 的构建命令](../README.md#amd64-nas-构建与导入镜像)生成 AMD64 镜像包，再执行：
 
-1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.14_amd64.tar`，并解压同版本部署包，保留其中目录关系。
-2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用随包的新版本 Compose。
-3. 在部署包根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
+1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.15_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
+2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用当前版本 Compose。
+3. 在仓库根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
 
-小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；当前 v12.14 本地包的镜像 tar 与镜像标签仍沿用历史名称 `zzs-bili-gallery`。本次产物在仓库 `dist/` 中，不创建新 Release。
+小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.15 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。本轮没有生成镜像产物，也不创建新 Release；构建后按前述步骤导入。
 
 默认挂载说明：
 
@@ -35,8 +37,8 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在本机关闭 Docker 前，可以先生成关键页面截图：
 
-1. 确保已经构建好镜像，例如 `zzs-bili-gallery:amd64`
-2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:amd64`
+1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.15-amd64`
+2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.15-amd64`
 3. 截图会输出到 `docker_app/review/<时间戳>/screens`
 
 ## 功能
@@ -68,9 +70,10 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 ## 任务优先级
 
-- 前台任务：页面、瀑布流、详情、缩略图及媒体内容加载
-- 后台任务：拉取、删除与文件清理、图标获取、重复检测、索引和缩略图重建
-- 前后台同时发生时，后台任务会在处理步骤之间等待前台请求完成；缩略图后台并发默认限制为 1
+- 交互 API 在等待写事务时优先；状态轮询、静态资源和媒体传输不持续占用前台优先级。
+- 拉取、清理、图标获取、重复检测、备份和索引维护共用后台队列，默认最多 64 个待执行任务；重复维护请求合并，旧任务随等待时间提升优先级。
+- 后台在协作点最多让行 50 毫秒，然后保留工作时间片，避免慢媒体或持续请求让后台永久等待。缩略图工作并发默认仍为 1。
+- 正在执行的数据库事务不会被强制中断；创建新随机快照遇到忙写入会快速返回可重试错误，已有随机快照续页仍可读取。
 
 ## 数据目录
 

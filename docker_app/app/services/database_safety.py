@@ -119,7 +119,7 @@ class DatabaseBackups:
         from app.services.content_shards import attach, check_database, check_catalog, checked_path, verify_identity
         root = self.db.db_path.parent
         parent = root / 'backups'
-        with self.lock, self.db._write_lock:
+        with self.lock:
             if parent.is_symlink() or (hasattr(parent, 'is_junction') and parent.is_junction()):
                 raise RuntimeError('备份目录不能是符号链接')
             parent.mkdir(exist_ok=True)
@@ -139,41 +139,44 @@ class DatabaseBackups:
             stage, target = parent / ('.pending-' + name), parent / name
             stage.mkdir()
             sync_directory(parent)
-            names = self.db.database_names()
-            # Never open a missing source using sqlite's create-if-missing mode.
-            with closing(sqlite3.connect(checked_path(root, 'app').resolve().as_uri() + '?mode=rw', uri=True, timeout=60)) as guard:
-                if self.db.shards_enabled:
-                    verify_identity(guard, 'main', self.db._dataset_id, 'app')
-                guard.execute('pragma journal_mode=delete')
-                guard.execute('pragma synchronous=extra')
-                for module in names[1:]:
-                    attach(guard, root, module, dataset_id=self.db._dataset_id)
-                guard.execute('begin immediate')
-                try:
-                    check_database(guard, ('main', *names[1:]))
+            with self.db._write_lock:
+                names = self.db.database_names()
+                # Never open a missing source using sqlite's create-if-missing mode.
+                with closing(sqlite3.connect(checked_path(root, 'app').resolve().as_uri() + '?mode=rw', uri=True, timeout=60)) as guard:
                     if self.db.shards_enabled:
-                        check_catalog(guard)
-                    for module in names:
-                        source = checked_path(root, module)
-                        destination = stage / source.name
-                        with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination)) as dst:
-                            src.backup(dst)
-                            if [r[0] for r in dst.execute('pragma quick_check')] != ['ok']:
-                                raise RuntimeError(f'备份校验失败：{source.name}')
-                        sync_file(destination)
-                    atomic_json(stage / 'manifest.json', {
-                        'version': 1, 'layout_version': self.db.layout_version,
-                        'dataset_id': self.db._dataset_id, 'reason': reason,
-                        'created_at': datetime.now(timezone.utc).isoformat(),
-                        'databases': [f'{module}.db' for module in names],
-                        'media_included': False,
-                    })
-                    self.validate(stage)
-                    sync_directory(stage)
-                    stage.rename(target)
-                    sync_directory(parent)
-                finally:
-                    guard.rollback()
+                        verify_identity(guard, 'main', self.db._dataset_id, 'app')
+                    guard.execute('pragma journal_mode=delete')
+                    guard.execute('pragma synchronous=extra')
+                    for module in names[1:]:
+                        attach(guard, root, module, dataset_id=self.db._dataset_id)
+                    guard.execute('begin immediate')
+                    try:
+                        check_database(guard, ('main', *names[1:]))
+                        if self.db.shards_enabled:
+                            check_catalog(guard)
+                        for module in names:
+                            source = checked_path(root, module)
+                            destination = stage / source.name
+                            with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination)) as dst:
+                                src.backup(dst)
+                                if [r[0] for r in dst.execute('pragma quick_check')] != ['ok']:
+                                    raise RuntimeError(f'备份校验失败：{source.name}')
+                            sync_file(destination)
+                        atomic_json(stage / 'manifest.json', {
+                            'version': 1, 'layout_version': self.db.layout_version,
+                            'dataset_id': self.db._dataset_id, 'reason': reason,
+                            'created_at': datetime.now(timezone.utc).isoformat(),
+                            'databases': [f'{module}.db' for module in names],
+                            'media_included': False,
+                        })
+                    finally:
+                        guard.rollback()
+            # All copied files are now independent of the live databases.
+            # Validation, publication and retention need only the backup lock.
+            self.validate(stage)
+            sync_directory(stage)
+            stage.rename(target)
+            sync_directory(parent)
             # Keep at least three completed snapshots AND the pre-upgrade one.
             # Only delete directories whose manifest belongs to this feature.
             import shutil

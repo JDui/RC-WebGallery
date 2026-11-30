@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
+import time
 import json
 import math
 import threading
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cmp_to_key
-from typing import Any, Iterator
+from pathlib import Path
+from typing import Any, Callable, Iterator
 
 from app.db import Database
+from app.services.duplicate_index import (CandidateSpool, DuplicateIndex, EquivalentAlbumLinks, GROUP_PREVIEW_SIZE, MAX_GROUP_ITEMS, MAX_PAGE_SIZE, file_identity, native_hash_pairs)
 from app.services.image_similarity import color_distance, hamming_distance, image_fingerprint, parse_fingerprint
 from app.services.storage import StorageService
 from app.services.task_priority import TaskPriorityCoordinator
-from app.services.thumb_chain import pick_thumb_url
 from app.services.utils import loads_json, now_iso
 
 
@@ -22,17 +26,17 @@ MAX_HASH_DISTANCE = 32
 MAX_ASPECT_LOG_DISTANCE = 0.24
 LOW_CONTRAST_LIMIT = 12
 LOW_CONTRAST_COLOR_DISTANCE = 36
-DUPLICATE_CACHE_VERSION = 8
+DUPLICATE_CACHE_VERSION = 9
 
 
 @dataclass
 class DuplicateDeletion:
     cache_key: str
     threshold: int
-    expected_content: dict[str, list[dict[str, Any]]]
+    expected_signature: str
 
 
-@dataclass
+@dataclass(slots=True)
 class DuplicateAsset:
     id: int
     folder_name: str
@@ -45,7 +49,7 @@ class DuplicateAsset:
     height: int
     file_size_bytes: int
     preview_url: str | None
-    tile: dict[str, Any]
+    tile: dict[str, Any] | None = None
 
     @property
     def aspect_ratio(self) -> float:
@@ -59,25 +63,27 @@ class BKNode:
     children: dict[int, "BKNode"] = field(default_factory=dict)
 
     def add(self, value: int, index: int) -> None:
-        distance = hamming_distance(self.value, value)
-        if distance == 0:
-            self.indexes.append(index)
-            return
-        child = self.children.get(distance)
-        if child is None:
-            self.children[distance] = BKNode(value=value, indexes=[index])
-            return
-        child.add(value, index)
+        node = self
+        while True:
+            distance = hamming_distance(node.value, value)
+            if distance == 0:
+                node.indexes.append(index)
+                return
+            child = node.children.get(distance)
+            if child is None:
+                node.children[distance] = BKNode(value=value, indexes=[index])
+                return
+            node = child
 
     def query(self, value: int, limit: int, output: list[int]) -> None:
-        distance = hamming_distance(self.value, value)
-        if distance <= limit:
-            output.extend(self.indexes)
-        minimum = max(1, distance - limit)
-        maximum = distance + limit
-        for edge, child in self.children.items():
-            if minimum <= edge <= maximum:
-                child.query(value, limit, output)
+        pending = [self]
+        while pending:
+            node = pending.pop()
+            distance = hamming_distance(node.value, value)
+            if distance <= limit:
+                output.extend(node.indexes)
+            minimum, maximum = max(1, distance - limit), distance + limit
+            pending.extend(child for edge, child in node.children.items() if minimum <= edge <= maximum)
 
 
 class DuplicateService:
@@ -90,154 +96,190 @@ class DuplicateService:
         self.db = db
         self.storage = storage
         self.priority = priority
-        self._cache_signature = ""
-        self._cached_groups: list[dict[str, Any]] = []
-        self._cache_updated_at: str | None = None
-        self._has_cache = False
-        self._cache_stale = True
-        self._signature_aliases: dict[str, str] = {}
+        self.index = DuplicateIndex(db.db_path)
+        self._signature_aliases: OrderedDict[str, str] = OrderedDict()
         self._cache_lock = threading.RLock()
         self._operation_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._scanning = False
+        self._scan_stats: dict[str, Any] = {}
+        self._fingerprints = None
+        self.scan_checkpoint: Callable[[], None] | None = None
 
     def invalidate_cache(self) -> None:
         """Drop derived URLs after a storage-layout change; keep ignore choices."""
-        with self._cache_lock:
-            self._cache_signature = ''
-            self._cached_groups = []
-            self._cache_updated_at = None
-            self._has_cache = False
-            self._cache_stale = True
-            self._signature_aliases = {}
+        with self._operation_lock:
+            self.index.invalidate()
+            self._signature_aliases.clear()
 
-    def list_groups(self, include_ignored: bool = False, force: bool = False) -> dict[str, Any]:
+    @property
+    def scanning(self) -> bool:
+        with self._state_lock:
+            return self._scanning
+
+    def _input_signature(self, threshold: int, source_signature: str) -> str:
+        digest = hashlib.sha256(f"{DUPLICATE_CACHE_VERSION}:{threshold}:{source_signature}".encode())
+        for row in self.db.iter_duplicate_assets():
+            self._background_checkpoint()
+            digest.update(str(row["id"]).encode())
+            for relative in dict.fromkeys((row.get("small_thumb_rel_path"), row.get("thumb_rel_path"), row.get("rel_path"))):
+                path = self.storage.resolve_storage_path(relative) if relative else None
+                digest.update(json.dumps(file_identity(path), ensure_ascii=False, separators=(",", ":")).encode())
+        return digest.hexdigest()
+
+    def _rebuild(self, threshold: int) -> None:
+        with self._operation_lock:
+            with self._state_lock:
+                self._scanning = True
+            started = time.perf_counter()
+            try:
+                source_signature = self.db.duplicate_content_signature(include_fingerprints=False)
+                input_signature = self._input_signature(threshold, source_signature)
+                previous = self.index.metadata()
+                cache_key = self._cache_key(threshold)
+                if previous and previous["input_signature"] == input_signature and previous["cache_key"] == cache_key:
+                    self.index.update_state(stats={**previous["stats"], "reused": True, "candidate_engine": "unchanged-input",
+                                                  "candidates": 0, "fingerprint_decodes": 0, "fingerprint_cache_hits": 0,
+                                                  "seconds": round(time.perf_counter() - started, 4)})
+                    return
+                generation = self.index.start_generation()
+                self._scan_stats = {"reused": False}
+                for group in self._build_groups(threshold):
+                    self.index.write_group(generation, group)
+                rebuilt_key = self._cache_key(threshold)
+                after_source = self.db.duplicate_content_signature(include_fingerprints=False)
+                # A scan never certifies changes made concurrently by another task.
+                if source_signature != after_source or input_signature != self._input_signature(threshold, after_source):
+                    rebuilt_key += ":stale"
+                self._scan_stats["seconds"] = round(time.perf_counter() - started, 4)
+                self.index.publish(generation, rebuilt_key, input_signature, self._scan_stats)
+                self._signature_aliases.clear()
+            finally:
+                with self._state_lock:
+                    self._scanning = False
+
+    def list_groups(self, include_ignored: bool = False, force: bool = False, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         threshold = self._image_threshold()
         if force:
-            # 检测与重复项删除串行，避免相互覆盖刚生成的缓存。
-            with self._operation_lock:
-                source_signature = self.db.duplicate_content_signature(include_fingerprints=False)
-                rebuilt_groups = self._build_groups(threshold)
-                rebuilt_key = self._cache_key(threshold)
-                if source_signature != self.db.duplicate_content_signature(include_fingerprints=False):
-                    rebuilt_key += ":stale"
-                with self._cache_lock:
-                    self._signature_aliases = {}
-                    self._cached_groups = rebuilt_groups
-                    self.db.set_duplicate_group_cache(rebuilt_key, self._cached_groups)
-                    self._cache_signature = rebuilt_key
-                    self._cache_updated_at = now_iso()
-                    self._has_cache = True
-
+            self._rebuild(threshold)
+        limit = max(1, min(MAX_PAGE_SIZE, int(limit)))
+        offset = max(0, int(offset))
+        # Only metadata/page reads enter this lock. A background scan builds a
+        # different generation and never holds it while waiting or doing I/O.
         with self._cache_lock:
-            # 等待检测完成后再读取当前标记，不能拿检测开始前的状态判定新结果过期。
-            cache_key = self._cache_key(self._image_threshold())
-            if not self._cache_signature:
-                cached = self.db.get_latest_duplicate_group_cache()
-                if cached and str(cached["cache_key"]).startswith(f"v{DUPLICATE_CACHE_VERSION}:"):
-                    self._cached_groups = list(cached["groups"])
-                    self._cache_signature = str(cached["cache_key"])
-                    self._cache_updated_at = cached.get("updated_at")
-                    self._has_cache = True
-                    self._cache_stale = self._cache_signature != cache_key
-                else:
-                    self._cached_groups = []
-                    self._cache_signature = cache_key
-                    self._cache_updated_at = None
-                    self._has_cache = False
-                    self._cache_stale = True
-            else:
-                self._cache_stale = not self._has_cache or self._cache_signature != cache_key
             ignored = self.db.list_ignored_duplicate_signatures()
-            groups = [
-                self._public_group(group, ignored=group["signature"] in ignored)
-                for group in self._cached_groups
-                if include_ignored or group["signature"] not in ignored
-            ]
-            active_total = sum(1 for group in self._cached_groups if group["signature"] not in ignored)
-            self.db.set_sidebar_count("duplicates", active_total, "重复内容")
-            return {
-                "items": groups,
-                "total": len(groups),
-                "active_total": active_total,
-                "image_threshold": threshold,
-                "has_cache": self._has_cache,
-                "cache_stale": self._cache_stale,
-                "cache_updated_at": self._cache_updated_at,
-            }
-
-    def get_group(self, signature: str, include_ignored: bool = False) -> dict[str, Any] | None:
-        self._ensure_operation_cache()
-        with self._cache_lock:
-            resolved = self._resolve_signature(signature)
-            group = next(
-                (item for item in self._cached_groups if str(item.get("signature")) == resolved),
-                None,
-            )
-            if not group:
-                return None
-            ignored = resolved in self.db.list_ignored_duplicate_signatures()
-            if ignored and not include_ignored:
-                return None
-            return self._public_group(group, ignored=ignored)
-
-    def ignore_group(self, signature: str) -> dict[str, Any]:
-        group = self.get_group(signature)
-        if not group:
-            raise RuntimeError("重复内容项不存在或已经处理")
-        folder_names = [str(item["folder_name"]) for item in group["items"]]
-        self.db.ignore_duplicate_group(signature, folder_names)
-        payload = self.list_groups()
+            metadata, groups, total, active = self.index.page(ignored, include_ignored, limit, offset)
+        scanning = self.scanning
+        # A foreground cache read never hashes the library. A changed revision
+        # leaves the committed result visible but conservatively stale until a
+        # background scan or destructive worker verifies the full digest.
+        signature = self.db.cached_duplicate_content_signature() if metadata is not None and not scanning else None
+        cache_key = f"v{DUPLICATE_CACHE_VERSION}:{threshold}:{signature}" if signature is not None else None
+        self.db.set_sidebar_count("duplicates", active, "重复内容")
         return {
-            "ok": True,
-            "message": "已忽略重复项",
-            "signature": signature,
-            "duplicates": payload,
-            "sidebar_counts": self.db.get_sidebar_count_cache(),
-            "remaining": payload["active_total"],
+            "items": [self._public_group(group, group["signature"] in ignored) for group in groups],
+            "total": total, "active_total": active, "offset": offset, "limit": limit,
+            "has_more": offset + len(groups) < total,
+            "image_threshold": threshold, "has_cache": metadata is not None,
+            "cache_stale": metadata is None or scanning or metadata["cache_key"] != cache_key,
+            "cache_updated_at": metadata["updated_at"] if metadata else None,
+            "cache_generation": metadata["revision"] if metadata else None,
+            "scanning": scanning,
+            "scan_stats": metadata["stats"] if metadata else {},
         }
 
+    def _internal_group(self, signature: str) -> dict[str, Any] | None:
+        return self.index.get_group(self._resolve_signature(signature))
+
+    def get_group(self, signature: str, include_ignored: bool = False) -> dict[str, Any] | None:
+        group = self._internal_group(signature)
+        if not group:
+            return None
+        ignored = group["signature"] in self.db.list_ignored_duplicate_signatures()
+        if ignored and not include_ignored:
+            return None
+        return self._public_group(group, ignored, full=True)
+
+    def action_summary(self, signature: str) -> dict[str, Any]:
+        if self.scanning:
+            raise RuntimeError("重复检测正在进行，请检测完成后再处理")
+        summary = self.index.action_summary(self._resolve_signature(signature))
+        if summary is None:
+            raise RuntimeError("重复内容项不存在或已经处理")
+        # The worker owns the full current-content digest and original-file
+        # validation. Request admission must not decode or load an entire group.
+        if not summary["cache_key"].startswith(f"v{DUPLICATE_CACHE_VERSION}:{self._image_threshold()}:"):
+            raise RuntimeError("检测设置已变化，请重新检测重复内容后再处理")
+        summary.pop("cache_key", None)
+        return summary
+
+    def group_member(self, signature: str, folder_name: str) -> dict[str, Any] | None:
+        return self.index.member(self._resolve_signature(signature), folder_name)
+
+    def group_page(self, signature: str, *, limit: int = GROUP_PREVIEW_SIZE, offset: int = 0) -> dict[str, Any] | None:
+        return self.index.item_page(self._resolve_signature(signature), max(1, min(MAX_GROUP_ITEMS, int(limit))), max(0, int(offset)))
+
+    def ignore_group(self, signature: str) -> dict[str, Any]:
+        # The scan's fingerprint transaction can hold the derived SQLite writer
+        # for a long time. Do not let an interactive ignore wait for that writer,
+        # including a scan that starts between the state check and this action.
+        if self.scanning or not self._operation_lock.acquire(blocking=False):
+            raise RuntimeError("重复检测或清理正在进行，请任务完成后再处理")
+        try:
+            resolved = self._resolve_signature(signature)
+            names = self.index.member_names(resolved)
+            if names is None or resolved in self.db.list_ignored_duplicate_signatures():
+                raise RuntimeError("重复内容项不存在或已经处理")
+            self.db.ignore_duplicate_group(resolved, names)
+            self.index.touch()
+            payload = self.list_groups()
+            return {"ok": True, "message": "已忽略重复项", "signature": signature,
+                    "duplicates": payload, "sidebar_counts": self.db.get_sidebar_count_cache(),
+                    "remaining": payload["active_total"]}
+        finally:
+            self._operation_lock.release()
+
+    def _alias(self, previous: str, current: str) -> None:
+        self._signature_aliases[previous] = current
+        while len(self._signature_aliases) > 256:
+            self._signature_aliases.popitem(last=False)
+
     def remove_folders(self, folder_names: list[str], change: DuplicateDeletion | None = None) -> dict[str, Any]:
-        self._ensure_operation_cache()
         removed = {str(name) for name in folder_names if str(name)}
         if not removed:
             return self.list_groups()
-        with self._cache_lock:
-            groups = []
-            for group in self._cached_groups:
-                if not any(str(item["folder_name"]) in removed for item in group["items"]):
-                    groups.append(group)
-                    continue
+        with self._operation_lock:
+            metadata = self.index.metadata()
+            if metadata is None:
+                return self.list_groups()
+            affected = self.index.affected_groups(removed)
+            for signature in affected:
+                group = self.index.get_group(signature)
                 remaining = {str(item["folder_name"]) for item in group["items"]} - removed
-                rebuilt = self._build_groups(self._image_threshold(), remaining) if len(remaining) >= 2 else []
-                groups.extend(rebuilt)
-                self._signature_aliases[str(group["signature"])] = (
-                    str(rebuilt[0]["signature"]) if len(rebuilt) == 1 else ""
-                )
-            self._cached_groups = groups
+                self.index.remove_groups([signature])
+                rebuilt_signatures = []
+                if len(remaining) >= 2:
+                    for rebuilt in self._build_groups(self._image_threshold(), remaining):
+                        self.index.write_group(metadata["generation"], rebuilt)
+                        rebuilt_signatures.append(rebuilt["signature"])
+                self._alias(signature, rebuilt_signatures[0] if len(rebuilt_signatures) == 1 else "")
             self._persist_incremental_cache(change)
             return self.list_groups()
 
     def cleanup_plan(self, signature: str) -> dict[str, Any]:
         self._require_fresh_cache()
-        with self._cache_lock:
-            resolved = self._resolve_signature(signature)
-            group = next(
-                (item for item in self._cached_groups if str(item.get("signature")) == resolved),
-                None,
-            )
-            if not group:
-                raise RuntimeError("重复内容项不存在或已经处理")
-            return {
-                "folder_names": [str(item["folder_name"]) for item in group.get("items", [])],
-                "targets": [dict(target) for target in group.get("_cleanup_targets", [])],
-            }
+        group = self._internal_group(signature)
+        if not group:
+            raise RuntimeError("重复内容项不存在或已经处理")
+        return {"folder_names": [str(item["folder_name"]) for item in group.get("items", [])],
+                "targets": [dict(target) for target in group.get("_cleanup_targets", [])]}
 
     def _require_fresh_cache(self) -> None:
-        self._ensure_operation_cache()
-        current_key = self._cache_key(self._image_threshold())
-        with self._cache_lock:
-            self._cache_stale = not self._has_cache or self._cache_signature != current_key
-            if self._cache_stale:
-                raise RuntimeError("图库或检测设置已变化，请重新检测重复内容后再处理")
+        if self.scanning:
+            raise RuntimeError("重复检测正在进行，请检测完成后再处理")
+        metadata = self.index.metadata()
+        if metadata is None or metadata["cache_key"] != self._cache_key(self._image_threshold()):
+            raise RuntimeError("图库或检测设置已变化，请重新检测重复内容后再处理")
 
     def resolve_plan(self, signature: str, keep_folder_name: str) -> list[str]:
         self._require_fresh_cache()
@@ -247,9 +289,7 @@ class DuplicateService:
         keep = next((item for item in group["items"] if item["folder_name"] == keep_folder_name), None)
         if not keep or not keep.get("can_keep_only"):
             raise RuntimeError("所选贴文未覆盖其余贴文的全部图片，或其余贴文含实况、视频；请使用仅清理重复或逐条处理")
-        with self._cache_lock:
-            internal = next(item for item in self._cached_groups if item["signature"] == group["signature"])
-            links = list(internal["_image_links"])
+        links = self.index.keeper_links(group["signature"], keep_folder_name)
         rows = self.db.list_assets_for_folders([str(item["folder_name"]) for item in group["items"]])
         by_id = {int(row["id"]): row for row in rows}
         if not any(row["folder_name"] == keep_folder_name for row in rows):
@@ -305,16 +345,12 @@ class DuplicateService:
         self._require_fresh_cache()
 
     def complete_cleanup(self, signature: str, change: DuplicateDeletion | None = None) -> dict[str, Any]:
-        self._ensure_operation_cache()
-        with self._cache_lock:
+        with self._operation_lock:
             resolved = self._resolve_signature(signature)
-            self._cached_groups = [
-                group for group in self._cached_groups
-                if str(group.get("signature")) != resolved
-            ]
-            self._signature_aliases[str(signature)] = ""
+            self.index.remove_groups([resolved])
+            self._alias(str(signature), "")
             if resolved and resolved != str(signature):
-                self._signature_aliases[resolved] = ""
+                self._alias(resolved, "")
             self._persist_incremental_cache(change)
             return self.list_groups()
 
@@ -323,37 +359,26 @@ class DuplicateService:
         self, *, asset_ids: list[int] | None = None, folder_names: list[str] | None = None,
     ) -> Iterator[DuplicateDeletion | None]:
         with self._operation_lock:
-            self._ensure_operation_cache()
-            with self._cache_lock:
-                threshold = self._image_threshold()
-                content = self.db.duplicate_content_snapshot()
-                key = self._cache_key(threshold, snapshot=content)
-                change = None
-                if self._has_cache and key == self._cache_signature:
-                    removed_ids, removed_folders = set(asset_ids or []), set(folder_names or [])
-                    expected = {
-                        table: [row for row in rows if row["folder_name"] not in removed_folders
-                                and (table != "assets" or int(row["id"]) not in removed_ids)]
-                        for table, rows in content.items()
-                    }
-                    change = DuplicateDeletion(key, threshold, expected)
+            threshold = self._image_threshold()
+            key = self._cache_key(threshold)
+            metadata = self.index.metadata()
+            change = None
+            if metadata and key == metadata["cache_key"]:
+                expected = self.db.duplicate_content_signature(
+                    exclude_asset_ids=asset_ids or (), exclude_folder_names=folder_names or (),
+                )
+                change = DuplicateDeletion(key, threshold, expected)
             yield change
 
     def _persist_incremental_cache(self, change: DuplicateDeletion | None = None) -> None:
-        # 只认可本次已确认删除的记录；外部新增、替换或设置变化仍使缓存过期。
-        if change and change.cache_key == self._cache_signature and change.threshold == self._image_threshold():
-            content = self.db.duplicate_content_snapshot()
-            if content == change.expected_content:
-                self._cache_signature = self._cache_key(change.threshold, snapshot=content)
-        self.db.set_duplicate_group_cache(self._cache_signature, self._cached_groups)
-        self._cache_updated_at = now_iso()
-        self._has_cache = True
-
-    def _ensure_operation_cache(self) -> None:
-        with self._cache_lock:
-            loaded = bool(self._cache_signature)
-        if not loaded:
-            self.list_groups(include_ignored=True)
+        metadata = self.index.metadata()
+        if metadata is None:
+            return
+        key = metadata["cache_key"]
+        if change and change.cache_key == key and change.threshold == self._image_threshold():
+            if self.db.duplicate_content_signature() == change.expected_signature:
+                key = self._cache_key(change.threshold)
+        self.index.update_state(cache_key=key)
 
     def _resolve_signature(self, signature: str) -> str:
         current = str(signature)
@@ -363,83 +388,150 @@ class DuplicateService:
             current = self._signature_aliases[current]
         return current
 
-    def _build_groups(self, threshold: int, folder_names: set[str] | None = None) -> list[dict[str, Any]]:
+    def _build_groups(self, threshold: int, folder_names: set[str] | None = None) -> Iterator[dict[str, Any]]:
         self._background_checkpoint()
-        folders = {
-            str(item["folder_name"]): item
-            for item in self.db.list_folders()
-            if folder_names is None or str(item["folder_name"]) in folder_names
-        }
-        assets = self._duplicate_assets(folders)
-        if len(assets) < 2:
-            return []
-        candidates: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
-        root: BKNode | None = None
-        for index, asset in enumerate(assets):
-            self._background_checkpoint()
-            matches: list[int] = []
-            if root is not None:
-                root.query(asset.hash_bits, MAX_HASH_DISTANCE, matches)
-            for other_index in matches:
-                other = assets[other_index]
-                if other.folder_name == asset.folder_name or not self._assets_similar(asset, other):
-                    continue
-                folder_pair = tuple(sorted((other.folder_name, asset.folder_name)))
-                left_index, right_index = (
-                    (other_index, index) if other.folder_name == folder_pair[0] else (index, other_index)
-                )
-                distance = hamming_distance(asset.hash_bits, other.hash_bits)
-                candidates[folder_pair].append((distance, left_index, right_index))
-            if root is None:
-                root = BKNode(value=asset.hash_bits, indexes=[index])
-            else:
-                root.add(asset.hash_bits, index)
+        folder_fields = ("folder_name", "title", "text_prefix", "pub_time", "pub_ts", "subscription_uid", "subscription_name", "has_livephoto", "is_favorite")
+        folders = {str(item["folder_name"]): {key: item.get(key) for key in folder_fields}
+                   for item in self.db.iter_folders()
+                   if folder_names is None or str(item["folder_name"]) in folder_names}
+        self.index._prepare()
+        with self.index.fingerprints(prune=folder_names is None) as fingerprints:
+            self._fingerprints = fingerprints
+            spool = CandidateSpool(self.index.root, self._background_checkpoint)
+            try:
+                assets = self._duplicate_assets(folders)
+                fingerprints.conn.commit()
+                self._scan_stats["assets"] = len(assets)
+                if len(assets) < 2:
+                    return
+                counts: dict[str, int] = defaultdict(int)
+                for asset in assets:
+                    counts[asset.folder_name] += 1
+                # A folder with fewer than threshold images cannot participate in
+                # any accepted maximum matching, regardless of candidate recall.
+                assets = [asset for asset in assets if counts[asset.folder_name] >= threshold]
+                if len(assets) < 2:
+                    return
+                assets_by_folder: dict[str, list[DuplicateAsset]] = defaultdict(list)
+                indices_by_folder: dict[str, list[int]] = defaultdict(list)
+                for index, asset in enumerate(assets):
+                    assets_by_folder[asset.folder_name].append(asset)
+                    indices_by_folder[asset.folder_name].append(index)
+                equivalent = self._equivalent_albums(assets, indices_by_folder)
+                if equivalent is not None:
+                    member_names = set(indices_by_folder)
+                    group = self._group_payload(member_names, equivalent, folders, assets, assets_by_folder)
+                    fingerprints.conn.commit()
+                    self._scan_stats.update(candidate_engine="compressed-equivalent-albums", candidates=0,
+                                            selected_matches=group["matched_image_count"],
+                                            unique_hashes=len({asset.hash_bits for asset in assets}),
+                                            fingerprint_cache_hits=fingerprints.hits, fingerprint_decodes=fingerprints.misses)
+                    yield group
+                    return
+                # Hash equality is indexed once; repeated images no longer add
+                # repeated BK nodes or native search records.
+                buckets: dict[int, list[int]] = defaultdict(list)
+                for index, asset in enumerate(assets):
+                    buckets[asset.hash_bits].append(index)
+                hashes = list(buckets)
+                indexes = list(buckets.values())
+                del buckets
 
-        accepted_links: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
-        for folder_pair, pair_matches in candidates.items():
-            self._background_checkpoint()
-            selected = self._maximum_matches(pair_matches)
-            if len(selected) >= threshold:
-                accepted_links[folder_pair] = selected
-        if not accepted_links:
-            return []
+                def add_pair(left_index: int, right_index: int, distance: int) -> None:
+                    left, right = assets[left_index], assets[right_index]
+                    if left.folder_name == right.folder_name or not self._assets_similar(left, right):
+                        return
+                    if left.folder_name > right.folder_name:
+                        left, right = right, left
+                        left_index, right_index = right_index, left_index
+                    spool.add((left.folder_name, right.folder_name), distance, left_index, right_index)
 
-        parent = {name: name for pair in accepted_links for name in pair}
+                for bucket in indexes:
+                    for left, right in itertools.combinations(bucket, 2):
+                        self._background_checkpoint()
+                        add_pair(left, right, 0)
+                pairs = native_hash_pairs(hashes, Path(spool.directory.name), self._background_checkpoint)
+                self._scan_stats["candidate_engine"] = "native-multi-index" if pairs is not None else "python-bk-tree"
+                if pairs is None:
+                    def fallback() -> Iterator[tuple[int, int, int]]:
+                        root = None
+                        for right, value in enumerate(hashes):
+                            self._background_checkpoint()
+                            matches: list[int] = []
+                            if root is not None:
+                                root.query(value, MAX_HASH_DISTANCE, matches)
+                            for left in matches:
+                                yield left, right, hamming_distance(hashes[left], value)
+                            if root is None:
+                                root = BKNode(value=value, indexes=[right])
+                            else:
+                                root.add(value, right)
+                    pairs = fallback()
+                try:
+                    for left_hash, right_hash, distance in pairs:
+                        self._background_checkpoint()
+                        for pair_number, (left, right) in enumerate(itertools.product(indexes[left_hash], indexes[right_hash])):
+                            if pair_number % 256 == 0:
+                                self._background_checkpoint()
+                            add_pair(left, right, distance)
+                finally:
+                    if hasattr(pairs, "close"):
+                        pairs.close()
+                parent: dict[str, str] = {}
 
-        def find(name: str) -> str:
-            while parent[name] != name:
-                parent[name] = parent[parent[name]]
-                name = parent[name]
-            return name
+                def find(name: str) -> str:
+                    parent.setdefault(name, name)
+                    while parent[name] != name:
+                        parent[name] = parent[parent[name]]
+                        name = parent[name]
+                    return name
 
-        def union(left: str, right: str) -> None:
-            left_root = find(left)
-            right_root = find(right)
-            if left_root != right_root:
-                parent[right_root] = left_root
+                for left, right in spool.select(threshold):
+                    lroot, rroot = find(left), find(right)
+                    if lroot != rroot:
+                        parent[rroot] = lroot
+                self._scan_stats.update(candidates=spool.candidate_count, selected_matches=spool.match_count, unique_hashes=len(hashes))
+                components: dict[str, set[str]] = defaultdict(set)
+                for name in parent:
+                    components[find(name)].add(name)
+                assets_by_folder: dict[str, list[DuplicateAsset]] = defaultdict(list)
+                for asset in assets:
+                    assets_by_folder[asset.folder_name].append(asset)
+                for member_names in components.values():
+                    self._background_checkpoint()
+                    if len(member_names) < 2:
+                        continue
+                    group = self._group_payload(member_names, spool.links(member_names), folders, assets, assets_by_folder)
+                    fingerprints.conn.commit()
+                    yield group
+                self._scan_stats.update(fingerprint_cache_hits=fingerprints.hits, fingerprint_decodes=fingerprints.misses)
+            finally:
+                self._fingerprints = None
+                spool.close()
 
-        for left, right in accepted_links:
-            union(left, right)
-        components: dict[str, set[str]] = defaultdict(set)
-        for name in parent:
-            components[find(name)].add(name)
-
-        groups = []
-        assets_by_folder: dict[str, list[DuplicateAsset]] = defaultdict(list)
-        for asset in assets:
-            assets_by_folder[asset.folder_name].append(asset)
-        for member_names in components.values():
-            self._background_checkpoint()
-            if len(member_names) < 2:
-                continue
-            links = {
-                pair: matches
-                for pair, matches in accepted_links.items()
-                if pair[0] in member_names and pair[1] in member_names
-            }
-            groups.append(self._group_payload(member_names, links, folders, assets, assets_by_folder))
-        groups.sort(key=lambda group: (group["latest_pub_ts"], group["similarity"]), reverse=True)
-        return groups
+    @staticmethod
+    def _equivalent_albums(assets: list[DuplicateAsset], by_folder: dict[str, list[int]]) -> EquivalentAlbumLinks | None:
+        if len(by_folder) < 2:
+            return None
+        ordered = {name: sorted(indexes, key=lambda index: (assets[index].fingerprint, assets[index].aspect_ratio, assets[index].id))
+                   for name, indexes in by_folder.items()}
+        signatures = {tuple((assets[index].fingerprint, assets[index].aspect_ratio) for index in indexes)
+                      for indexes in ordered.values()}
+        if len(signatures) == 1:
+            return EquivalentAlbumLinks(ordered)
+        # Different album lengths also form rank cliques if every image has the
+        # same hash and all cross-folder aspect/color checks are guaranteed true.
+        if len({asset.hash_bits for asset in assets}) != 1:
+            return None
+        aspects = [asset.aspect_ratio for asset in assets]
+        if abs(math.log(max(aspects) / min(aspects))) > MAX_ASPECT_LOG_DISTANCE:
+            return None
+        low = [asset.color for asset in assets if asset.contrast <= LOW_CONTRAST_LIMIT]
+        if low:
+            box_diagonal_squared = sum((max(color[c] for color in low) - min(color[c] for color in low)) ** 2 for c in range(3))
+            if box_diagonal_squared > LOW_CONTRAST_COLOR_DISTANCE ** 2:
+                return None
+        return EquivalentAlbumLinks({name: sorted(indexes) for name, indexes in by_folder.items()})
 
     def _image_threshold(self) -> int:
         value = self.db.get_settings().get("duplicate_image_threshold", 2)
@@ -454,19 +546,18 @@ class DuplicateService:
     def _duplicate_assets(self, folders: dict[str, dict[str, Any]]) -> list[DuplicateAsset]:
         output = []
         fingerprint_updates: dict[int, str] = {}
-        rows = (self.db.list_assets_for_folders(sorted(folders))
-                if len(folders) < 100 else self.db.list_all_assets(images_only=True))
+        rows = self.db.iter_duplicate_assets(sorted(folders))
         for row in rows:
             self._background_checkpoint()
             if row.get("media_type") != "image" or row.get("folder_name") not in folders:
                 continue
-            # 主动检测必须读取当前文件；旧索引指纹可能来自原图或重建前的缩略图。
-            # 从最小派生图开始尝试，路径失效或解码失败时回退，避免反复检测仍复用旧值。
+            # 主动检测核对当前文件身份；尺寸、纳秒时间戳或 inode 变化都会重新解码。
+            # 从最小派生图开始尝试，路径失效或解码失败时回退。
             fingerprint = None
             candidates = dict.fromkeys((row.get("small_thumb_rel_path"), row.get("thumb_rel_path"), row.get("rel_path")))
             for relative in candidates:
                 path = self.storage.resolve_storage_path(relative) if relative else None
-                fingerprint = image_fingerprint(path) if path else None
+                fingerprint = self._fingerprints.get(path) if self._fingerprints else (image_fingerprint(path) if path else None)
                 if fingerprint:
                     break
             parsed = parse_fingerprint(fingerprint)
@@ -474,8 +565,11 @@ class DuplicateService:
                 continue
             if fingerprint != row.get("duplicate_fingerprint") and row.get("id"):
                 fingerprint_updates[int(row["id"])] = fingerprint
+                if len(fingerprint_updates) >= 512:
+                    self.db.set_asset_duplicate_fingerprints(fingerprint_updates)
+                    fingerprint_updates.clear()
             hash_bits, color, contrast = parsed
-            tile = self._asset_tile(row)
+            preview_url = self.storage.storage_url(row.get("small_thumb_rel_path")) or self.storage.storage_url(row.get("rel_path")) or ""
             source_path = self.storage.resolve_storage_path(row.get("rel_path"))
             file_size_bytes = 0
             if source_path:
@@ -486,7 +580,7 @@ class DuplicateService:
             output.append(
                 DuplicateAsset(
                     id=int(row.get("id") or 0),
-                    folder_name=str(row["folder_name"]),
+                    folder_name=folders[str(row["folder_name"])]["folder_name"],
                     pair_index=int(row.get("pair_index") or 0),
                     fingerprint=fingerprint,
                     hash_bits=hash_bits,
@@ -495,8 +589,7 @@ class DuplicateService:
                     width=max(1, int(row.get("width") or 1)),
                     height=max(1, int(row.get("height") or 1)),
                     file_size_bytes=file_size_bytes,
-                    preview_url=pick_thumb_url([tile], original_last=True),
-                    tile=tile,
+                    preview_url=preview_url,
                 )
             )
         self.db.set_asset_duplicate_fingerprints(fingerprint_updates)
@@ -513,7 +606,9 @@ class DuplicateService:
         return True
 
     def _background_checkpoint(self) -> None:
-        if self.priority is not None:
+        if self.scan_checkpoint is not None and self.scanning:
+            self.scan_checkpoint()
+        elif self.priority is not None:
             self.priority.background_checkpoint()
 
     def _maximum_matches(self, matches: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
@@ -572,50 +667,63 @@ class DuplicateService:
         for row in self.db.list_assets_for_folders(sorted(member_names)):
             media_by_folder[str(row["folder_name"])].append(row)
         match_rows = []
-        link_summaries = []
+        match_serial = 0
+        covered_by_folder: dict[str, int] = defaultdict(int)
         total_distance = 0
         total_matches = 0
-        for pair, pair_matches in links.items():
-            link_similarity_total = 0
-            link_pair_indexes: dict[str, set[int]] = defaultdict(set)
-            for distance, left_index, right_index in pair_matches:
-                left = assets[left_index]
-                right = assets[right_index]
-                matched_by_folder[left.folder_name].add(left.id)
-                matched_by_folder[right.folder_name].add(right.id)
-                link_pair_indexes[left.folder_name].add(left.pair_index)
-                link_pair_indexes[right.folder_name].add(right.pair_index)
-                total_distance += distance
-                total_matches += 1
-                similarity = round((1 - distance / 256) * 100)
-                link_similarity_total += similarity
-                match_rows.append(
-                    {
-                        "left_folder_name": left.folder_name,
-                        "right_folder_name": right.folder_name,
-                        "left_pair_index": left.pair_index,
-                        "right_pair_index": right.pair_index,
-                        "left_url": left.preview_url,
-                        "right_url": right.preview_url,
-                        "similarity": similarity,
+        if isinstance(links, EquivalentAlbumLinks):
+            lengths = sorted(len(indexes) for indexes in links.by_folder.values())
+            total_matches = sum(length * (len(lengths) - position - 1) for position, length in enumerate(lengths))
+            eligible_sizes = sorted(len(media_by_folder[name]) for name in member_names
+                                    if len(media_by_folder[name]) == len(links.by_folder[name])
+                                    and all(row.get("media_type") == "image" for row in media_by_folder[name]))
+            import bisect
+            for name, indexes in links.by_folder.items():
+                other_max = lengths[-2] if len(indexes) == lengths[-1] else lengths[-1]
+                matched_by_folder[name].update(assets[index].id for index in indexes[:other_max])
+                own_is_eligible = (len(media_by_folder[name]) == len(indexes)
+                                   and all(row.get("media_type") == "image" for row in media_by_folder[name]))
+                covered_by_folder[name] = bisect.bisect_right(eligible_sizes, len(indexes)) - int(own_is_eligible)
+            for _, left_index, right_index in links.first_matches():
+                left, right = assets[left_index], assets[right_index]
+                match_rows.append((100, -match_serial, {
+                    "left_folder_name": left.folder_name, "right_folder_name": right.folder_name,
+                    "left_pair_index": left.pair_index, "right_pair_index": right.pair_index,
+                    "left_url": left.preview_url, "right_url": right.preview_url, "similarity": 100,
+                }))
+                match_serial += 1
+        else:
+            for pair, pair_matches in links.items():
+                for distance, left_index, right_index in pair_matches:
+                    left = assets[left_index]
+                    right = assets[right_index]
+                    matched_by_folder[left.folder_name].add(left.id)
+                    matched_by_folder[right.folder_name].add(right.id)
+                    total_distance += distance
+                    total_matches += 1
+                    similarity = round((1 - distance / 256) * 100)
+                    match = {
+                        "left_folder_name": left.folder_name, "right_folder_name": right.folder_name,
+                        "left_pair_index": left.pair_index, "right_pair_index": right.pair_index,
+                        "left_url": left.preview_url, "right_url": right.preview_url, "similarity": similarity,
                     }
-                )
-            link_summaries.append(
-                {
-                    "folders": list(pair),
-                    "match_count": len(pair_matches),
-                    "similarity_total": link_similarity_total,
-                    "pair_indexes": {
-                        name: sorted(indexes)
-                        for name, indexes in link_pair_indexes.items()
-                    },
-                }
-            )
+                    entry = (similarity, -match_serial, match)
+                    match_serial += 1
+                    if len(match_rows) < 64:
+                        heapq.heappush(match_rows, entry)
+                    elif entry[:2] > match_rows[0][:2]:
+                        heapq.heapreplace(match_rows, entry)
+                for keeper, other in (pair, tuple(reversed(pair))):
+                    media = media_by_folder[other]
+                    if len(pair_matches) == len(media) and all(row.get("media_type") == "image" for row in media):
+                        covered_by_folder[keeper] += 1
         cleanup_targets = self._safe_cleanup_targets(links, assets, folders, media_by_folder)
         items = []
         for name in sorted(member_names, key=lambda item: int(folders[item].get("pub_ts") or 0), reverse=True):
             folder = folders[name]
             folder_assets = sorted(assets_by_folder[name], key=lambda item: (item.pair_index, item.id))
+            preview_ids = {asset.id for asset in folder_assets[:4]}
+            previews = {int(row["id"]): self._asset_tile(row) for row in media_by_folder[name] if int(row["id"]) in preview_ids}
             items.append(
                 {
                     "folder_name": name,
@@ -628,18 +736,10 @@ class DuplicateService:
                     "has_images": True,
                     "has_livephoto": bool(folder.get("has_livephoto")),
                     "is_favorite": bool(folder.get("is_favorite")),
-                    "preview_tiles": [asset.tile for asset in folder_assets[:4]],
+                    "preview_tiles": [previews[asset.id] for asset in folder_assets[:4] if asset.id in previews],
                     "image_count": len(folder_assets),
                     "asset_count": len(folder_assets),
-                    "can_keep_only": all(
-                        all(row.get("media_type") == "image" for row in media_by_folder[other])
-                        and any(
-                            set(summary["folders"]) == {name, other}
-                            and summary["match_count"] == len(media_by_folder[other])
-                            for summary in link_summaries
-                        )
-                        for other in member_names if other != name
-                    ),
+                    "can_keep_only": covered_by_folder[name] == len(member_names) - 1,
                     "max_resolution_pixels": max(
                         (asset.width * asset.height for asset in folder_assets),
                         default=0,
@@ -652,13 +752,14 @@ class DuplicateService:
             )
         self._apply_feature_tags(items)
         similarity = round((1 - total_distance / max(total_matches * 256, 1)) * 100)
-        match_rows.sort(key=lambda item: item["similarity"], reverse=True)
+        best_matches = [entry[2] for entry in sorted(match_rows, key=lambda entry: entry[:2], reverse=True)]
         return {
             "signature": signature,
             "group_key": signature,
-            "_signature_source": signature_source,
-            "_link_summaries": link_summaries,
-            "_image_links": [(assets[left].id, assets[right].id) for matches in links.values() for _, left, right in matches],
+            "_image_links": (() if isinstance(links, EquivalentAlbumLinks) else
+                             ((assets[left].folder_name, assets[right].folder_name, assets[left].id, assets[right].id)
+                              for matches in links.values() for _, left, right in matches)),
+            "_cohort_links": links.cohort_rows(assets) if isinstance(links, EquivalentAlbumLinks) else (),
             "_cleanup_targets": sorted(
                 cleanup_targets,
                 key=lambda item: (item["folder_name"], item["pair_index"]),
@@ -669,7 +770,7 @@ class DuplicateService:
             "matched_image_count": total_matches,
             "similarity": similarity,
             "latest_pub_ts": max((int(item["pub_ts"]) for item in items), default=0),
-            "matches": match_rows[:64],
+            "matches": best_matches,
         }
 
     def _safe_cleanup_targets(
@@ -679,11 +780,8 @@ class DuplicateService:
         folders: dict[str, dict[str, Any]],
         media_by_folder: dict[str, list[dict[str, Any]]],
     ) -> list[dict[str, Any]]:
-        neighbors: dict[int, set[int]] = defaultdict(set)
-        for matches in links.values():
-            for _, left, right in matches:
-                neighbors[left].add(right)
-                neighbors[right].add(left)
+        # SelectedLinks queries adjacency from disk. Never materialize the
+        # complete image graph in a Python dictionary of sets.
         protected = {
             (name, int(row.get("pair_index") or 0))
             for name, rows in media_by_folder.items()
@@ -709,7 +807,7 @@ class DuplicateService:
             if asset.id not in source_fingerprints:
                 row = rows_by_id.get(asset.id, {})
                 path = self.storage.resolve_storage_path(row.get("rel_path"))
-                source_fingerprints[asset.id] = image_fingerprint(path) if path else None
+                source_fingerprints[asset.id] = self._fingerprints.get(path) if self._fingerprints else (image_fingerprint(path) if path else None)
             fingerprint = source_fingerprints[asset.id]
             parsed = parse_fingerprint(fingerprint)
             if parsed is None:
@@ -717,15 +815,21 @@ class DuplicateService:
             bits, color, contrast = parsed
             return replace(asset, fingerprint=fingerprint, hash_bits=bits, color=color, contrast=contrast)
 
-        for keep_index in sorted(neighbors, key=cmp_to_key(compare)):
+        ordered = sorted(links.asset_indexes(), key=cmp_to_key(compare))
+        possible_targets = {index for index in ordered if (assets[index].folder_name, assets[index].pair_index) not in protected}
+        for keep_index in ordered:
             self._background_checkpoint()
+            if not possible_targets:
+                break
             if keep_index in removed:
                 continue
             retained.add(keep_index)
+            possible_targets.discard(keep_index)
             keep = assets[keep_index]
-            for index in sorted(neighbors[keep_index]):
+            neighbors = links.possible_neighbors(keep_index, possible_targets) if isinstance(links, EquivalentAlbumLinks) else links.neighbors(keep_index)
+            for index in neighbors:
                 asset = assets[index]
-                if index in removed or index in retained or (asset.folder_name, asset.pair_index) in protected:
+                if index not in possible_targets:
                     continue
                 discarded, reason = self._cleanup_asset(asset, keep, folders)
                 if discarded is not asset:
@@ -734,6 +838,7 @@ class DuplicateService:
                 if not original_asset or not original_keep or not self._assets_similar(original_asset, original_keep):
                     continue
                 removed.add(index)
+                possible_targets.discard(index)
                 targets.append({
                     "folder_name": asset.folder_name,
                     "pair_index": asset.pair_index,
@@ -798,12 +903,18 @@ class DuplicateService:
                 tags.append("更早发布")
             item["feature_tags"] = tags
 
-    def _public_group(self, group: dict[str, Any], ignored: bool) -> dict[str, Any]:
-        return {
-            key: (value[:12] if key == "matches" else value)
-            for key, value in group.items()
-            if not key.startswith("_")
-        } | {"ignored": ignored}
+    def _public_group(self, group: dict[str, Any], ignored: bool, *, full: bool = False) -> dict[str, Any]:
+        payload = {key: (value[:12] if key == "matches" else value)
+                   for key, value in group.items() if not key.startswith("_")}
+        items = payload.get("items", [])
+        payload["group_items_total"] = int(group.get("post_count", len(items)))
+        payload["group_items_truncated"] = not full and payload["group_items_total"] > len(items)
+        if not full:
+            payload["items"] = items[:GROUP_PREVIEW_SIZE]
+            payload["group_items_limit"] = GROUP_PREVIEW_SIZE
+            payload["group_items_offset"] = 0
+        payload["ignored"] = ignored
+        return payload
 
     def _asset_tile(self, asset: dict[str, Any]) -> dict[str, Any]:
         return {

@@ -39,7 +39,7 @@ def attach_creators(db, items: list[dict], *, conn=None) -> None:
                 site_ids.add(int(value))
     authors, sites = {}, {}
     if notes or site_ids:
-        with (nullcontext(conn) if conn is not None else db.connect()) as conn:
+        with (nullcontext(conn) if conn is not None else db.read_connect()) as conn:
             for source_id, note_ids in notes.items():
                 keys = sorted(note_ids)
                 for offset in range(0, len(keys), 400):

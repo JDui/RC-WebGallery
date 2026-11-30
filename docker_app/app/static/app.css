@@ -3461,7 +3461,7 @@ html.is-interacting .detail-card {
 
 .viewer-stage-wrap {
     position: relative;
-    will-change: transform, opacity;
+    will-change: auto;
     backface-visibility: hidden;
     transition: transform var(--duration-base) var(--ease-fluid), opacity var(--duration-fast) var(--ease-soft);
 }
@@ -3613,9 +3613,13 @@ html.is-interacting .detail-card {
     height: 100%;
     object-fit: contain;
     transition: transform var(--duration-base) var(--ease-fluid), opacity var(--duration-fast) var(--ease-soft);
-    will-change: transform;
+    will-change: auto;
     user-select: none;
     -webkit-user-drag: none;
+}
+
+.viewer-media.dragging :is(.viewer-stage-image, .viewer-stage-preview, .viewer-video, .viewer-video-frame) {
+    will-change: transform;
 }
 
 .viewer-stage-handoff,

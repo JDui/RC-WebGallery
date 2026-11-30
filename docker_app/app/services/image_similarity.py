@@ -15,10 +15,12 @@ def image_fingerprint(path: Path) -> str | None:
         return None
     try:
         with Image.open(path) as image:
-            rgb = image.convert("RGB")
-            average_color = rgb.resize((1, 1), Image.Resampling.LANCZOS).getpixel((0, 0))
-            gray = rgb.convert("L").resize((17, 16), Image.Resampling.LANCZOS)
-            pixels = list(gray.getdata())
+            with image.convert("RGB") as rgb:
+                with rgb.resize((1, 1), Image.Resampling.LANCZOS) as average:
+                    average_color = average.getpixel((0, 0))
+                with rgb.convert("L") as grayscale:
+                    with grayscale.resize((17, 16), Image.Resampling.LANCZOS) as gray:
+                        pixels = list(gray.getdata())
     except Exception:
         return None
     if len(pixels) != 17 * 16:

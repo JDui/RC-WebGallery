@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 from app.services.utils import human_interval
-from app.services.xhs.models import XhsNote, identifier, note_url
+from app.services.xhs.models import MAX_ASSETS, MAX_NOTES, XhsNote, identifier, note_url
 from app.services.xhs.browser_errors import launch_diagnostic
 from xhs_worker.media import MediaRejected, download_public_media
 from xhs_worker.parser import extract_detail_note, normalize_note, response_page, media_url, extract_video_candidates, extract_live_candidates, live_photo_seen, video_diagnostic
@@ -34,6 +34,8 @@ ASSET_TOTAL_TIMEOUT = 480.0
 ASSET_ORIGIN_TIMEOUT = 45.0
 ASSET_ORIGIN_LIMIT = 3
 ASSET_CANDIDATE_LIMIT = 6
+CAPTURE_TASK_LIMIT = 8
+CAPTURE_BODY_LIMIT = 5 * 1024 * 1024
 
 # 登录二维码单独展示；安全验证通过同一登录会话的截图和操作回传完成。
 # 选择器按官方登录弹窗从精确到宽泛排列，命中第一个“可见 + 接近正方形”的元素即截图。
@@ -93,12 +95,16 @@ class BrowserRuntime:
         self.queue = deque(maxlen=12)
         self.assets = {}
         self.asset_candidates = {}
+        self.observed_motion = {}
         self.avatar_url = None
         self.note_links = {}
         self.seen = set()
         self.cursors = set()
         self.detail_payload = {}
         self.capture_tasks = set()
+        self._capture_epoch = 0
+        self._closing = False
+        self._detail_note_id = None
         self.cancel_event = threading.Event()
         self.last_launch_error = None
         # 二维码登录轮询的节流计数（仅在 LOGIN_IN_PROGRESS 期间使用）。
@@ -111,6 +117,7 @@ class BrowserRuntime:
         from playwright.async_api import async_playwright
         if self.context:
             return
+        self._closing = False
         handle = (self.root / '.profile.lock').open('a')
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -137,16 +144,25 @@ class BrowserRuntime:
             raise BrowserFault(self.state) from None
 
     async def _close(self):
-        for task in tuple(self.capture_tasks):
+        # Detach before cancelling: context.close() itself emits responses.
+        # An old body read must never repopulate a newly opened session.
+        self._closing = True
+        self._capture_epoch += 1
+        if self.context:
+            self.context.remove_listener('response', self._on_response)
+        pending = tuple(self.capture_tasks)
+        for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if self.context:
             try:
-                await self.context.close()
+                await asyncio.wait_for(self.context.close(), timeout=15)
             except Exception:
                 pass
         if self.playwright:
             try:
-                await self.playwright.stop()
+                await asyncio.wait_for(self.playwright.stop(), timeout=15)
             except Exception:
                 pass
         self.context = self.playwright = self.page = None
@@ -158,18 +174,46 @@ class BrowserRuntime:
             path.unlink(missing_ok=True)
         self.login_deadline = 0
         self.login_frames.clear()
+        self.capture_tasks.clear()
+        self._clear_session_data()
+
+    def _clear_session_data(self):
+        self.queue.clear()
+        self.assets.clear()
+        self.asset_candidates.clear()
+        self.observed_motion.clear()
+        self.note_links.clear()
+        self.seen.clear()
+        self.cursors.clear()
+        self.detail_payload.clear()
+        self._detail_note_id = None
+
+    @staticmethod
+    def _capture_path(response):
+        parsed = urlsplit(response.url)
+        if parsed.scheme != 'https' or not (parsed.hostname == 'xiaohongshu.com'
+                or (parsed.hostname or '').endswith('.xiaohongshu.com')):
+            return None
+        return parsed.path if '/note/like/page' in parsed.path or '/v1/feed' in parsed.path else None
 
     def _on_response(self, response):
-        task = asyncio.create_task(self._capture(response))
+        path = self._capture_path(response)
+        if self._closing or not path or ('/v1/feed' in path and self._detail_note_id is None):
+            return
+        if len(self.capture_tasks) >= CAPTURE_TASK_LIMIT:
+            # Fail this scan explicitly instead of dropping list pages and
+            # treating a partial feed as a complete deletion reconciliation.
+            self.state = 'STRUCTURE_CHANGED'
+            self.queue.clear()
+            return
+        task = asyncio.create_task(self._capture(response, self._capture_epoch))
         self.capture_tasks.add(task)
         task.add_done_callback(self.capture_tasks.discard)
 
-    async def _capture(self, response):
+    async def _capture(self, response, epoch=None):
         try:
-            parsed = urlsplit(response.url)
-            if parsed.scheme != 'https' or not (parsed.hostname == 'xiaohongshu.com' or (parsed.hostname or '').endswith('.xiaohongshu.com')):
-                return
-            if '/note/like/page' not in parsed.path and '/v1/feed' not in parsed.path:
+            path = self._capture_path(response)
+            if not path or self._closing:
                 return
             if response.status in (401, 403, 429):
                 # 扫码期间的匿名推荐请求不能覆盖交互登录状态。
@@ -178,11 +222,14 @@ class BrowserRuntime:
                 self.state = {401: 'NEEDS_REAUTH', 403: 'NEEDS_MANUAL_VERIFICATION', 429: 'RATE_LIMITED'}[response.status]
                 return
             headers = await response.all_headers()
-            if int(headers.get('content-length', '0')) > 5 * 1024 * 1024:
+            if int(headers.get('content-length', '0')) > CAPTURE_BODY_LIMIT:
                 self.state = 'STRUCTURE_CHANGED'
                 return
             body = await response.body()
-            if len(body) > 5 * 1024 * 1024:
+            if self._closing or (epoch is not None and epoch != self._capture_epoch):
+                return
+            if len(body) > CAPTURE_BODY_LIMIT:
+                self.state = 'STRUCTURE_CHANGED'
                 return
             import json
             payload = json.loads(body)
@@ -191,11 +238,11 @@ class BrowserRuntime:
             if payload.get('success') is False:
                 self.state = 'NEEDS_MANUAL_VERIFICATION'
                 return
-            if '/v1/feed' in parsed.path:
+            if '/v1/feed' in path:
                 for raw in (payload.get('data') or {}).get('items', [])[:100]:
                     card = raw.get('note_card') or raw.get('noteCard') or raw
                     key = raw.get('id') or card.get('note_id') or card.get('noteId')
-                    if key:
+                    if key and str(key) == self._detail_note_id:
                         self.detail_payload[str(key)] = raw
                 return
             page = response_page(payload)
@@ -208,6 +255,10 @@ class BrowserRuntime:
                         self.state = 'CURSOR_ERROR'
                         return
                     self.cursors.add(cursor_hash)
+                    if len(self.cursors) > MAX_NOTES:
+                        self.queue.clear()
+                        self.state = 'STRUCTURE_CHANGED'
+                        return
                 if len(self.queue) >= self.queue.maxlen:
                     self.queue.clear()
                     self.state = 'CURSOR_ERROR'
@@ -573,15 +624,9 @@ class BrowserRuntime:
                 raise BrowserFault('WORKER_BUSY')
             await self._launch()
             try:
-                self.queue.clear()
+                self._clear_session_data()
                 self.cancel_event.clear()
-                self.assets.clear()
-                self.asset_candidates.clear()
-                self.note_links.clear()
-                self.seen.clear()
-                self.cursors.clear()
                 self.seen.update(allowed_notes)
-                self.detail_payload.clear()
                 await self.page.goto('https://www.xiaohongshu.com/explore', wait_until='domcontentloaded')
                 await asyncio.sleep(human_interval())
                 actual = await self._identity()
@@ -633,10 +678,13 @@ class BrowserRuntime:
                     result = []
                     for raw in raws:
                         note, candidates = normalize_note(raw)
-                        self._register_assets(note['note_id'], raw.get('note_card') or raw.get('noteCard') or raw, candidates)
+                        self._remember_motion(note['note_id'], raw.get('note_card') or raw.get('noteCard') or raw, candidates)
                         safe_note = XhsNote.parse(note)
                         from dataclasses import asdict
                         self.seen.add(safe_note.note_id)
+                        if len(self.seen) > MAX_NOTES * 2:
+                            self.state = 'STRUCTURE_CHANGED'
+                            raise BrowserFault(self.state)
                         card = raw.get('note_card') or raw.get('noteCard') or raw
                         token = raw.get('xsec_token') or raw.get('xsecToken') or card.get('xsec_token') or card.get('xsecToken')
                         if isinstance(token, str) and re.fullmatch(r'[A-Za-z0-9_+/=-]{1,1024}', token):
@@ -645,6 +693,9 @@ class BrowserRuntime:
                             self.note_links[safe_note.note_id] = safe_note.url + '?' + urlencode({'xsec_token': token, 'xsec_source': source})
                         if safe_note.note_id in observed_links:
                             self.note_links[safe_note.note_id] = observed_links[safe_note.note_id]
+                        if len(self.note_links) > MAX_NOTES:
+                            self.state = 'STRUCTURE_CHANGED'
+                            raise BrowserFault(self.state)
                         public_note = asdict(safe_note)
                         public_note['url'] = note_url(self.note_links.get(safe_note.note_id, safe_note.url), safe_note.note_id)
                         public_note['assets'] = [asdict(asset) for asset in safe_note.assets]
@@ -661,8 +712,25 @@ class BrowserRuntime:
             raise BrowserFault('SESSION_EXPIRED')
         self.session_deadline = time.monotonic() + 1800
 
+    def _remember_motion(self, note_id, card, candidates):
+        # List pages are persisted by the main process. Their signed URLs are
+        # refreshed by resolve() before download; keeping all of those URLs
+        # during a 10,000-note scan wastes memory and they can already expire.
+        images = (card.get('image_list') or card.get('imageList') or []) if isinstance(card, dict) else []
+        mask = self.observed_motion.get(note_id, 0)
+        for ordinal, image in enumerate(images[:100]):
+            if live_photo_seen(image):
+                mask |= 1 << ordinal
+        for ordinal, kind, _ in candidates:
+            if kind == 'livephoto' and 0 <= ordinal < 100:
+                mask |= 1 << ordinal
+        if mask:
+            self.observed_motion[note_id] = mask
+
     def _register_assets(self, note_id, card, candidates):
         """记住每个媒体项的全部可选地址，让实况与视频共用同一套回退预算。"""
+        self.assets.clear()
+        self.asset_candidates.clear()
         images = card.get('image_list') if isinstance(card, dict) else None
         images = images or (card.get('imageList') if isinstance(card, dict) else None) or []
         if card.get('type') != 'video' and not card.get('video'):
@@ -676,6 +744,9 @@ class BrowserRuntime:
                 self.asset_candidates[key] = extract_video_candidates(card.get('video') if isinstance(card, dict) else None)
             elif kind == 'livephoto' and isinstance(images, list) and 0 <= ordinal < len(images):
                 self.asset_candidates[key] = extract_live_candidates(images[ordinal])
+        if len(self.assets) > MAX_ASSETS:
+            self.state = 'STRUCTURE_CHANGED'
+            raise BrowserFault(self.state)
 
     async def resolve(self, session_id, note_id):
         async with self.lock:
@@ -695,6 +766,7 @@ class BrowserRuntime:
                         player_responses.append(url)
             detail.on('response', capture_player)
             try:
+                self._detail_note_id = note_id
                 self.detail_payload.pop(note_id, None)
                 await detail.goto(self.note_links[note_id], wait_until='domcontentloaded')
                 await asyncio.sleep(human_interval())
@@ -703,7 +775,9 @@ class BrowserRuntime:
                 raw = None
                 state_fallback = None
                 state_waits = 0
-                expected_motion = {key[1] for key in self.assets if key[0] == note_id and key[2] == 'livephoto'}
+                motion_mask = self.observed_motion.get(note_id, 0)
+                expected_motion = {ordinal for ordinal in range(100)
+                                   if (motion_mask & (1 << ordinal)) or (note_id, ordinal, 'livephoto') in self.assets}
                 best_image_raw, best_image_score = None, (-1, -1)
                 last_video = False
                 last_video_fields = []
@@ -801,10 +875,7 @@ class BrowserRuntime:
                 safe_note['assets'] = [asdict(asset) for asset in parsed_note.assets]
                 # Never reuse an expired URL left over from list-page parsing or
                 # an earlier resolve when the refreshed detail omitted it.
-                for mapping in (self.assets, self.asset_candidates):
-                    for key in list(mapping):
-                        if key[0] == note_id:
-                            del mapping[key]
+                self._remember_motion(note_id, card, candidates)
                 self._register_assets(note_id, card, candidates)
                 motion_ordinals = {ordinal for ordinal, kind, _ in candidates if kind == 'livephoto'}
                 missing_motion = [asset['ordinal'] for asset in note['assets']
@@ -812,6 +883,9 @@ class BrowserRuntime:
                 return {'note_id': note_id, 'assets': note['assets'], 'note': safe_note,
                         'media_complete': not missing_motion, 'missing_livephoto_ordinals': missing_motion}
             finally:
+                self._detail_note_id = None
+                self.detail_payload.clear()
+                detail.remove_listener('response', capture_player)
                 await detail.close()
 
     async def unlike(self, session_id, note_id):
@@ -941,12 +1015,7 @@ class BrowserRuntime:
             self._require_session(session_id)
             await self._close()
             self.session_id = None
-            self.assets.clear()
-            self.asset_candidates.clear()
-            self.note_links.clear()
-            self.detail_payload.clear()
-            self.queue.clear()
-            self.seen.clear()
+            self.session_deadline = 0
             if self.state == 'RUNNING':
                 self.state = 'READY'
             for path in self.work.glob('*.media'):

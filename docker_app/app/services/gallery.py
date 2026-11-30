@@ -504,25 +504,24 @@ class GalleryService:
         order = f'folders.{column} {direction},folders.folder_name {direction}' + (',p.pair_index asc' if pair_mode else '')
         select = 'folders.*' + (',p.pair_index as selected_pair' if pair_mode else '')
         if sort_order == 'random':
-            with self.db.connect() as conn:
-                keys = [r[0] for r in conn.execute(f'select {key} from {source} where {where_sql}', params)]
             table = 'pair_index' if pair_mode else 'folder_index'
             canonical_where, canonical_params = self.db._gallery_index_where(
                 category=category, year=year, month=month, start_month=start_month, end_month=end_month,
                 subscription_uids=subscription_uids, source_kind=source_kind, search_query=search_query,
                 table_alias=table, pair_mode=pair_mode)
             snapshot = page_keys(self.db, table, canonical_where, canonical_params,
-                                 random_seed, page, page_size, fallback_keys=keys)
+                                 random_seed, page, page_size,
+                                 fallback_query=(f'select {key} as item_key from {source} where {where_sql}', params))
             total, keys = snapshot['total'], snapshot['keys']
             if keys:
-                with self.db.connect() as conn:
+                with self.db.read_connect() as conn:
                     rows = [dict(r) for r in conn.execute(f"select {select} from {source} where ({where_sql}) and ({key}) in ({','.join('?' for _ in keys)})", [*params, *keys])]
                 positions = {k: i for i, k in enumerate(keys)}
                 rows.sort(key=lambda r: positions[f"{r['folder_name']}::{r['selected_pair']}" if pair_mode else r['folder_name']])
             else:
                 rows = []
         else:
-            with self.db.connect() as conn:
+            with self.db.read_connect() as conn:
                 total = conn.execute(f'select count(*) from {source} where {where_sql}', params).fetchone()[0]
                 rows = [dict(r) for r in conn.execute(f'select {select} from {source} where {where_sql} order by {order} limit ? offset ?',
                                                      [*params, page_size, max(page-1, 0)*page_size])]
@@ -550,48 +549,37 @@ class GalleryService:
         }
 
     def _fallback_gallery_meta(self) -> dict:
-        with self.db.connect() as conn:
-            folders = [dict(row) for row in conn.execute('select folder_name,pub_time,has_images,has_livephoto,is_favorite,subscription_uid,subscription_name from folders')]
-            video_folders = {row[0] for row in conn.execute("select distinct folder_name from assets where media_type='video'")}
-        years: dict[str, list[str]] = {}
-        counts = {"all": 0, "images": 0, "video": 0, "livephoto": 0, "paired": 0, "unpaired": 0, "favorites": 0}
-        subscriptions: dict[str, dict] = {}
-        for folder in folders:
-            pub_time = folder.get("pub_time", "")
-            year = pub_time[:4] if pub_time else "未知"
-            month = pub_time[:7] if pub_time else "未知"
-            counts["all"] += 1
-            if folder['folder_name'] in video_folders:
-                counts["video"] += 1
-            if folder["has_images"]:
-                counts["images"] += 1
-            if folder["has_livephoto"]:
-                counts["livephoto"] += 1
-            if folder["has_images"] and folder["has_livephoto"]:
-                counts["paired"] += 1
-            if not folder["has_images"] or not folder["has_livephoto"]:
-                counts["unpaired"] += 1
-            if folder.get("is_favorite"):
-                counts["favorites"] += 1
-            subscription_uid = str(folder.get("subscription_uid") or "")
-            if subscription_uid:
-                bucket = subscriptions.setdefault(
-                    subscription_uid,
-                    {
-                        "uid": subscription_uid,
-                        "name": folder.get("subscription_name") or f"UID {subscription_uid}",
-                        "count": 0,
-                    },
-                )
-                bucket["count"] += 1
-            years.setdefault(year, [])
-            if month not in years[year]:
-                years[year].append(month)
-        return {
-            "counts": counts,
-            "years": {year: sorted(months, reverse=True) for year, months in sorted(years.items(), reverse=True)},
-            "subscriptions": sorted(subscriptions.values(), key=lambda item: item["name"]),
-        }
+        # A stale browsing index must not materialize every folder or video ID
+        # just to return a few counters, months and subscription names.
+        with self.db.read_connect() as conn:
+            conn.execute("begin")
+            row = conn.execute("""
+                select count(*) as all_count,
+                    sum(has_images != 0) as images,
+                    sum(exists(select 1 from assets a where a.folder_name = folders.folder_name and a.media_type = 'video')) as video,
+                    sum(has_livephoto != 0) as livephoto,
+                    sum(has_images != 0 and has_livephoto != 0) as paired,
+                    sum(has_images = 0 or has_livephoto = 0) as unpaired,
+                    sum(is_favorite != 0) as favorites
+                from folders
+            """).fetchone()
+            counts = {key: int(row['all_count' if key == 'all' else key] or 0)
+                      for key in ('all', 'images', 'video', 'livephoto', 'paired', 'unpaired', 'favorites')}
+            years: dict[str, list[str]] = {}
+            for item in conn.execute("""
+                select coalesce(nullif(substr(pub_time, 1, 4), ''), '未知') as year,
+                       coalesce(nullif(substr(pub_time, 1, 7), ''), '未知') as month
+                from folders group by year, month order by year desc, month desc
+            """):
+                years.setdefault(item['year'], []).append(item['month'])
+            subscriptions = [dict(item) for item in conn.execute("""
+                select subscription_uid as uid,
+                       coalesce(nullif(max(subscription_name), ''), 'UID ' || subscription_uid) as name,
+                       count(*) as count
+                from folders where coalesce(subscription_uid, '') != ''
+                group by subscription_uid order by name
+            """)]
+        return {"counts": counts, "years": years, "subscriptions": subscriptions}
 
     def _fallback_pair_items(self, folders: list[dict], category: str, sort_order: str = "desc", assets_by_folder=None) -> list[dict]:
         output: list[dict] = []

@@ -9,12 +9,14 @@ const fullTransform = 'translate3d(0px, 0px, 0) scale(1)';
 
 function setup({ reduced = false, low = false } = {}) {
   let id = 0;
-  const timers = new Map(), frames = new Map();
+  const timers = new Map(), frames = new Map(), listeners = new Map();
+  const query = { matches: reduced, addEventListener(name, callback) { listeners.set(`motion:${name}`, callback); } };
   const document = { documentElement: { dataset: { performanceMode: low ? 'low' : 'full' } }, body: {} };
+  document.addEventListener = (name, callback) => listeners.set(name, callback);
   const window = {
     innerWidth: 1600, innerHeight: 1000,
     getComputedStyle: element => element.computed,
-    matchMedia: () => ({ matches: reduced }),
+    matchMedia: () => query,
     setTimeout(fn) { timers.set(++id, fn); return id; },
     clearTimeout(key) { timers.delete(key); },
     requestAnimationFrame(fn) { frames.set(++id, fn); return id; },
@@ -63,7 +65,7 @@ function setup({ reduced = false, low = false } = {}) {
   const card = new Element({ left: 100, top: 200, width: 200, height: 120 }, { 'data-gallery-key': 'post-1' });
   const finish = (...elements) => elements.forEach(item => item.animations.forEach(animation => animation.finish()));
   const frame = () => { const pending = [...frames.values()]; frames.clear(); pending.forEach(fn => fn()); };
-  return { motion: window.galleryLayerMotion, window, document, Element, element, backdrop, card, finish, frame, timers };
+  return { motion: window.galleryLayerMotion, window, document, Element, element, backdrop, card, finish, frame, timers, listeners, query };
 }
 
 test('enter expands uniformly from the captured visible card and releases completed animations', async () => {
@@ -271,4 +273,46 @@ test('cancelAll settles every layer once and removes pending animation work', as
   assert.equal(timers.size, 0);
   assert.equal(element.getAttribute('data-layer-motion-active'), null);
   assert.equal(backdrop.getAttribute('data-layer-motion-active'), null);
+});
+
+
+test('enabling reduced motion during a layer exit completes its close lifecycle and releases the last frame', async () => {
+  const { motion, element, backdrop, card, frame, timers, listeners, query } = setup();
+  const pending = motion.exit({ key: 'detail', element, backdrop, origin: motion.capture(card) });
+  query.matches = true;
+  listeners.get('motion:change')({ matches: true });
+  assert.equal(await pending, true, 'closing is completed, not discarded as an interrupted operation');
+  assert.equal(element.computed.opacity, 0);
+  frame();
+  assert.equal(element.getAttribute('data-layer-motion-active'), null);
+  assert.equal(backdrop.getAttribute('data-layer-motion-active'), null);
+  assert.equal(timers.size, 0);
+});
+
+test('backgrounding an opening layer removes its spatial effects without replay on return', async () => {
+  const { motion, element, card, document, listeners, timers } = setup();
+  const pending = motion.enter({ key: 'viewer', element, origin: motion.capture(card) });
+  document.hidden = true; listeners.get('visibilitychange')();
+  assert.equal(await pending, true);
+  assert.equal(element.getAttribute('data-layer-motion-active'), null);
+  assert.equal(timers.size, 0);
+  const count = element.animations.length;
+  document.hidden = false; listeners.get('visibilitychange')();
+  assert.equal(element.animations.length, count);
+});
+
+test('hidden exits release their effects without waiting for a suspended animation frame', async () => {
+  for (const alreadyFinished of [false, true]) {
+    const { motion, element, card, document, listeners, timers, finish } = setup();
+    const pending = motion.exit({ key: 'viewer', element, origin: motion.capture(card) });
+    if (alreadyFinished) { finish(element); await pending; }
+    document.hidden = true; listeners.get('visibilitychange')();
+    assert.equal(await pending, true);
+    assert.equal(element.getAttribute('data-layer-motion-active'), null);
+    assert.equal(element.animations.at(-1).cancelled, true);
+    assert.equal(timers.size, 0);
+    const count = element.animations.length;
+    assert.equal(await motion.enter({ key: 'viewer', element, origin: motion.capture(card) }), true);
+    assert.equal(element.animations.length, count, 'hidden follow-up work commits without creating another player');
+  }
 });

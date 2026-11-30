@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
+import tempfile
 
-from PIL import Image, ImageOps
+from PIL import Image
 
+from app.services.image_processing import save_webp_atomic, thumbnail_image
+from app.services.media_process import reverse_video_to_file, run_media
 from app.services.utils import ensure_parent
 
 try:
@@ -30,6 +32,7 @@ class ThumbnailService:
         self.thumb_quality = thumb_quality
         self.small_thumb_quality = small_thumb_quality
         self.tiny_thumb_quality = tiny_thumb_quality
+        self.cooperate = None
 
     def apply_settings(self, settings: dict) -> None:
         self.small_thumb_size = self._edge_size(settings.get("small_thumb_edge"), 368)
@@ -82,10 +85,8 @@ class ThumbnailService:
         if target.exists() and target.stat().st_mtime >= source.stat().st_mtime and self._thumbnail_matches(target, source, target_size):
             return False
         ensure_parent(target)
-        with Image.open(source) as image:
-            normalized = ImageOps.exif_transpose(image).convert("RGB")
-            normalized = self._resize_to_short_edge(normalized, min(target_size))
-            normalized.save(target, format="WEBP", quality=self._quality(quality, self.thumb_quality), method=6)
+        with thumbnail_image(source, min(target_size)) as (normalized, _):
+            save_webp_atomic(normalized, target, self._quality(quality, self.thumb_quality))
         return True
 
     def ensure_small_image_thumbnail(self, source: Path, target: Path) -> bool:
@@ -125,18 +126,21 @@ class ThumbnailService:
         ffmpeg = self._resolve_ffmpeg()
         if not ffmpeg:
             return False
-        command = [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(source),
-            "-vf",
-            "thumbnail,scale=960:-1",
-            "-frames:v",
-            "1",
-            str(cover_target),
-        ]
-        subprocess.run(command, check=False, capture_output=True)
+        with tempfile.NamedTemporaryFile(dir=cover_target.parent, prefix='.cover-',
+                                         suffix=cover_target.suffix, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            # Scale before the thumbnail filter's frame batch, and bound its
+            # long side for portrait/ultrawide clips as well as landscape ones.
+            run_media([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+                '-threads', '1', '-filter_threads', '1', '-i', str(source), '-an',
+                '-vf', "scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease,thumbnail=30",
+                '-frames:v', '1', '-threads', '1', str(temporary)], timeout=90, work_dir=cover_target.parent,
+                cooperate=self.cooperate)
+            if temporary.stat().st_size:
+                temporary.replace(cover_target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return cover_target.exists()
 
     def ensure_reverse_video(self, source: Path, reverse_target: Path) -> bool:
@@ -146,16 +150,13 @@ class ThumbnailService:
         ffmpeg = self._resolve_ffmpeg()
         if not ffmpeg:
             return False
-        command = [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(source),
-            "-vf",
-            "reverse",
-            "-af",
-            "areverse",
-            str(reverse_target),
-        ]
-        subprocess.run(command, check=False, capture_output=True)
+        with tempfile.NamedTemporaryFile(dir=reverse_target.parent, prefix='.reverse-output-',
+                                         suffix=reverse_target.suffix, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            reverse_video_to_file(ffmpeg, source, temporary, cooperate=self.cooperate)
+            if temporary.stat().st_size:
+                temporary.replace(reverse_target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return reverse_target.exists()

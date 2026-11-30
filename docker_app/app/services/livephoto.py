@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from app.services.utils import loads_json, now_iso
 from app.services.database_safety import sync_file, sync_directory, durable_replace
@@ -23,6 +23,22 @@ PREFIX = re.compile(r'^(\d{3,})__')
 
 class LivePhotoError(RuntimeError):
     pass
+
+
+def _same_rgb_pixels(left: Image.Image, right: Image.Image) -> bool:
+    """Exact RGB equality without two full-size RGB/bytes conversion copies."""
+    if left.size != right.size:
+        return False
+    width, height = left.size
+    rows = max(1, min(256, 1024 * 1024 // max(1, width * 3)))
+    for top in range(0, height, rows):
+        box = (0, top, width, min(height, top + rows))
+        with left.crop(box) as left_part, right.crop(box) as right_part:
+            with left_part.convert('RGB') as left_rgb, right_part.convert('RGB') as right_rgb:
+                with ImageChops.difference(left_rgb, right_rgb) as difference:
+                    if difference.getbbox() is not None:
+                        return False
+    return True
 
 
 class LivePhotoService:
@@ -104,7 +120,7 @@ class LivePhotoService:
             cover = video.parent / '.source_covers' / f'{video.stem}.jpg'
             try:
                 with Image.open(image) as still, Image.open(cover) as source:
-                    certain = still.size == source.size and still.convert('RGB').tobytes() == source.convert('RGB').tobytes()
+                    certain = _same_rgb_pixels(still, source)
             except (OSError, ValueError):
                 certain = False
             if not certain:

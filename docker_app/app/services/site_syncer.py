@@ -20,7 +20,7 @@ from app.db import Database
 from app.services.media_indexer import MediaIndexer
 from app.services.site_downloader import MediaDownloader
 from app.services.site_filtering import RuleEngine
-from app.services.site_parser import PageFetcher, ParsedPost, SourceParser, browser_like_site_headers, parse_html
+from app.services.site_parser import PageFetcher, ParsedPost, PostSpool, SourceParser, browser_like_site_headers, parse_html
 from app.services.storage import StorageService
 from app.services.thumbnailer import ThumbnailService
 from app.services.utils import TIMEZONE, clean_filename, parse_date, safe_slug
@@ -50,8 +50,14 @@ class SiteSyncManager:
     def status(self) -> dict[str, Any]:
         return {
             **self._status,
-            "last_run": self.db.last_task_run("site-sync"),
+            "last_run": self.db.latest_task_run(["site-sync"], summary=True),
         }
+
+    @staticmethod
+    def _counter_summary(counters: dict[str, Any]) -> dict[str, Any]:
+        summary = {key: value for key, value in counters.items() if key != 'added_items'}
+        summary['added_items_total'] = len(counters.get('added_items') or [])
+        return summary
 
     def start_sync(self, source_id: int | None = None) -> dict[str, Any]:
         if self._task_queue is not None:
@@ -81,8 +87,11 @@ class SiteSyncManager:
             user_agent=str(source_settings.get("site_user_agent")),
             proxies=self._site_proxies(source_settings),
         )
-        parser = SourceParser(fetcher)
-        return [self._preview_dict(post) for post in parser.preview(source, limit=3)]
+        try:
+            parser = SourceParser(fetcher)
+            return [self._preview_dict(post) for post in parser.preview(source, limit=3)]
+        finally:
+            fetcher.close()
 
     def suggest_source(self, payload: dict[str, Any]) -> dict[str, Any]:
         settings = self.db.get_settings()
@@ -91,13 +100,16 @@ class SiteSyncManager:
             user_agent=str(settings.get("site_user_agent")),
             proxies=self._site_proxies(settings),
         )
-        parser = SourceParser(fetcher)
-        suggestion = parser.suggest(str(payload.get("entry_url") or ""))
         try:
-            suggestion["preview"] = [self._preview_dict(post) for post in parser.preview(suggestion, limit=3)]
-        except Exception:
-            suggestion["preview"] = suggestion.get("preview") or []
-        return suggestion
+            parser = SourceParser(fetcher)
+            suggestion = parser.suggest(str(payload.get("entry_url") or ""))
+            try:
+                suggestion["preview"] = [self._preview_dict(post) for post in parser.preview(suggestion, limit=3)]
+            except Exception:
+                suggestion["preview"] = suggestion.get("preview") or []
+            return suggestion
+        finally:
+            fetcher.close()
 
     def _run_sync_thread(self, source_id: int | None) -> None:
         task_id = self.db.create_task_run("site-sync", "running", "同步站点来源")
@@ -253,6 +265,7 @@ class SiteSyncManager:
             user_agent=str(source_settings.get("site_user_agent")),
             proxies=self._site_proxies(source_settings),
         )
+        fetcher.cooperate = cooperate
         parser = SourceParser(fetcher)
         engine = RuleEngine(self.db.get_site_rules())
         start_date = parse_date(source.get("start_date") or settings.get("site_default_start_date")) or date(2026, 4, 1)
@@ -273,160 +286,164 @@ class SiteSyncManager:
         parse_source = source
         if max_pages:
             parse_source = {**source, "max_pages": max(1, int(max_pages))}
-        posts = parser.discover(parse_source, parse_assets=True)
-        counters["discovered"] = len(posts)
-        self._status = {
-            **self._status,
-            "running": True,
-            "message": f"已发现 {len(posts)} 条，开始处理：{source.get('name') or source.get('slug') or source['id']}",
-            "discovered": len(posts),
-            "processed": 0,
-            "progress": 0,
-            "counters": dict(counters),
-        }
-        if not posts:
-            return counters
-
-        def mark_processed(processed: int) -> None:
-            self._status = {
-                **self._status,
-                "processed": processed,
-                "progress": int((processed / len(posts)) * 100) if posts else 100,
-                "counters": dict(counters),
-            }
-
-        for index, parsed in enumerate(posts, start=1):
-            if cooperate:
-                cooperate()
+        try:
+            posts = PostSpool(parser.iter_discover(parse_source, parse_assets=True), self.storage.config.data_dir)
+        finally:
+            fetcher.close()
+        with posts:
+            counters["discovered"] = len(posts)
             self._status = {
                 **self._status,
                 "running": True,
-                "message": f"正在处理 {index}/{len(posts)}：{parsed.title or parsed.url}",
-                "current_post": parsed.title or parsed.url,
-                "processed": index - 1,
-                "total": len(posts),
-                "progress": int(((index - 1) / len(posts)) * 100) if posts else 0,
-                "counters": dict(counters),
+                "message": f"已发现 {len(posts)} 条，开始处理：{source.get('name') or source.get('slug') or source['id']}",
+                "discovered": len(posts),
+                "processed": 0,
+                "progress": 0,
+                "counters": self._counter_summary(counters),
             }
-            pub_date, date_fallback_reason = self._resolve_post_date(source, parsed, start_date)
-            if date_fallback_reason:
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "date-fallback", date_fallback_reason)
-            if pub_date and pub_date < start_date:
-                counters["skipped"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于起始日期")
-                mark_processed(index)
-                continue
-            if incremental_cutoff_date and pub_date and pub_date < incremental_cutoff_date:
-                counters["skipped"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于本地最新时间")
-                mark_processed(index)
-                continue
-            if self.db.is_site_post_in_active_trash(source["id"], parsed.url):
-                counters["skipped"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "仍在内容垃圾桶")
-                mark_processed(index)
-                continue
-            decision = engine.evaluate(parsed.title, parsed.tags)
-            if not decision.allowed:
-                existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
-                if existing_post:
-                    self.db.set_site_post_status(existing_post["id"], "blocked", decision.reason)
-                    self.db.set_site_post_flag(existing_post["id"], "is_blocked", True)
-                    self._remove_post_from_gallery(source, existing_post)
-                counters["blocked"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, decision.decision, decision.reason)
-                mark_processed(index)
-                continue
-            counters["posts"] += 1
-            existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
-            post = self.db.upsert_site_post(source["id"], self._post_payload(parsed))
-            dynamic_id = f"site:{source['id']}:{post['id']}"
-            if self.db.is_blacklisted(dynamic_id, dynamic_id):
-                self.db.set_site_post_status(post["id"], "blocked", "仍在黑名单")
-                self.db.set_site_post_flag(post["id"], "is_blocked", True)
-                counters["blocked"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "blocked", "仍在黑名单")
-                mark_processed(index)
-                continue
-            self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, decision.decision, decision.reason)
-            if post.get("is_blocked"):
-                if post.get("filter_reason") == "手动屏蔽":
-                    self._remove_post_from_gallery(source, post)
-                    mark_processed(index)
-                    continue
-                self.db.set_site_post_flag(post["id"], "is_blocked", False)
-                self.db.set_site_post_status(post["id"], "discovered", None)
-                post = self.db.get_site_post(post["id"]) or {**post, "is_blocked": False, "filter_reason": None}
+            if not posts:
+                return counters
 
-            post_folder = self.storage.site_post_folder(source["slug"], parsed.pub_date, post["slug"])
-            download_assets = self._apply_image_skip(parsed.assets, source)[:max_media]
-            if not download_assets:
-                counters["no_media"] += 1
-                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "no-media", "未发现可下载媒体")
-            download_jobs = []
-            saved_files = 0
-            seen_urls: set[str] = set()
-            existing_assets = {asset["url"]: asset for asset in self.db.list_site_assets(post["id"])}
-            used_filenames = {asset["filename"] for asset in existing_assets.values()}
-            for index, asset in enumerate(download_assets, start=1):
+            def mark_processed(processed: int) -> None:
+                self._status = {
+                    **self._status,
+                    "processed": processed,
+                    "progress": int((processed / len(posts)) * 100) if posts else 100,
+                    "counters": self._counter_summary(counters),
+                }
+
+            for post_index, parsed in enumerate(posts, start=1):
                 if cooperate:
                     cooperate()
-                asset_url = str(asset.url or "").strip()
-                if not asset_url or asset_url in seen_urls:
+                self._status = {
+                    **self._status,
+                    "running": True,
+                    "message": f"正在处理 {post_index}/{len(posts)}：{parsed.title or parsed.url}",
+                    "current_post": parsed.title or parsed.url,
+                    "processed": post_index - 1,
+                    "total": len(posts),
+                    "progress": int(((post_index - 1) / len(posts)) * 100) if posts else 0,
+                    "counters": self._counter_summary(counters),
+                }
+                pub_date, date_fallback_reason = self._resolve_post_date(source, parsed, start_date)
+                if date_fallback_reason:
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "date-fallback", date_fallback_reason)
+                if pub_date and pub_date < start_date:
+                    counters["skipped"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于起始日期")
+                    mark_processed(post_index)
                     continue
-                seen_urls.add(asset_url)
-                filename = existing_assets.get(asset.url, {}).get("filename")
-                if not filename:
-                    filename = clean_filename(asset.url, parsed.title, index, asset.media_type)
-                    if filename in used_filenames:
-                        path = Path(filename)
-                        suffix = hashlib.sha256(asset_url.encode()).hexdigest()[:12]
-                        filename = f"{path.stem}-{suffix}{path.suffix}"
-                used_filenames.add(filename)
-                db_asset = self.db.upsert_site_asset(post["id"], {"url": asset.url, "media_type": asset.media_type, "filename": filename})
-                target = post_folder / filename
-                if db_asset.get("status") == "duplicate":
+                if incremental_cutoff_date and pub_date and pub_date < incremental_cutoff_date:
+                    counters["skipped"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于本地最新时间")
+                    mark_processed(post_index)
                     continue
-                if db_asset.get("status") == "ready":
-                    # 同帖同素材优先复用已记录的文件，日期、标题或排序变化不应触发重新下载。
-                    try:
-                        saved_path = self.storage.resolve_storage_path(db_asset.get("rel_path"))
-                    except ValueError:
-                        saved_path = None
-                    if saved_path and saved_path.is_file() and saved_path.stat().st_size > 0:
+                if self.db.is_site_post_in_active_trash(source["id"], parsed.url):
+                    counters["skipped"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "仍在内容垃圾桶")
+                    mark_processed(post_index)
+                    continue
+                decision = engine.evaluate(parsed.title, parsed.tags)
+                if not decision.allowed:
+                    existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
+                    if existing_post:
+                        self.db.set_site_post_status(existing_post["id"], "blocked", decision.reason)
+                        self.db.set_site_post_flag(existing_post["id"], "is_blocked", True)
+                        self._remove_post_from_gallery(source, existing_post)
+                    counters["blocked"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, decision.decision, decision.reason)
+                    mark_processed(post_index)
+                    continue
+                counters["posts"] += 1
+                existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
+                post = self.db.upsert_site_post(source["id"], self._post_payload(parsed))
+                dynamic_id = f"site:{source['id']}:{post['id']}"
+                if self.db.is_blacklisted(dynamic_id, dynamic_id):
+                    self.db.set_site_post_status(post["id"], "blocked", "仍在黑名单")
+                    self.db.set_site_post_flag(post["id"], "is_blocked", True)
+                    counters["blocked"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "blocked", "仍在黑名单")
+                    mark_processed(post_index)
+                    continue
+                self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, decision.decision, decision.reason)
+                if post.get("is_blocked"):
+                    if post.get("filter_reason") == "手动屏蔽":
+                        self._remove_post_from_gallery(source, post)
+                        mark_processed(post_index)
                         continue
-                    if target.is_file() and target.stat().st_size > 0:
-                        self.db.set_site_asset_result(db_asset["id"], "ready", self.storage.relative_to_storage(target))
-                        continue
-                download_jobs.append({"asset_id": db_asset["id"], "url": asset.url, "target": target})
-            for result in self._download_assets(download_jobs, source_settings, request_sleep):
-                try:
+                    self.db.set_site_post_flag(post["id"], "is_blocked", False)
+                    self.db.set_site_post_status(post["id"], "discovered", None)
+                    post = self.db.get_site_post(post["id"]) or {**post, "is_blocked": False, "filter_reason": None}
+
+                post_folder = self.storage.site_post_folder(source["slug"], parsed.pub_date, post["slug"])
+                download_assets = self._apply_image_skip(parsed.assets, source)[:max_media]
+                if not download_assets:
+                    counters["no_media"] += 1
+                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "no-media", "未发现可下载媒体")
+                download_jobs = []
+                saved_files = 0
+                seen_urls: set[str] = set()
+                existing_assets = {asset["url"]: asset for asset in self.db.list_site_assets(post["id"])}
+                used_filenames = {asset["filename"] for asset in existing_assets.values()}
+                for index, asset in enumerate(download_assets, start=1):
                     if cooperate:
                         cooperate()
-                    if result.get("error"):
-                        raise result["error"]
-                    target = result["target"]
-                    self.db.set_site_asset_result(result["asset_id"], "ready", self.storage.relative_to_storage(target))
-                    counters["downloaded"] += 1
-                    saved_files += 1
-                except Exception as exc:
-                    self.db.set_site_asset_result(result["asset_id"], "failed", error=str(exc))
-                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "download-error", f"下载失败: {exc}")
-                    counters["errors"] += 1
-            self.dedupe_post_images(post["id"])
-            self.db.update_site_post_counts(post["id"])
-            mirrored = self._mirror_post_to_gallery(source, self.db.get_site_post(post["id"]) or post, parsed)
-            self._record_added_item(
-                counters,
-                source,
-                self.db.get_site_post(post["id"]) or post,
-                parsed,
-                saved_files,
-                existing_post is None,
-                mirrored,
-            )
-            mark_processed(index)
-        return counters
+                    asset_url = str(asset.url or "").strip()
+                    if not asset_url or asset_url in seen_urls:
+                        continue
+                    seen_urls.add(asset_url)
+                    filename = existing_assets.get(asset.url, {}).get("filename")
+                    if not filename:
+                        filename = clean_filename(asset.url, parsed.title, index, asset.media_type)
+                        if filename in used_filenames:
+                            path = Path(filename)
+                            suffix = hashlib.sha256(asset_url.encode()).hexdigest()[:12]
+                            filename = f"{path.stem}-{suffix}{path.suffix}"
+                    used_filenames.add(filename)
+                    db_asset = self.db.upsert_site_asset(post["id"], {"url": asset.url, "media_type": asset.media_type, "filename": filename})
+                    target = post_folder / filename
+                    if db_asset.get("status") == "duplicate":
+                        continue
+                    if db_asset.get("status") == "ready":
+                        # 同帖同素材优先复用已记录的文件，日期、标题或排序变化不应触发重新下载。
+                        try:
+                            saved_path = self.storage.resolve_storage_path(db_asset.get("rel_path"))
+                        except ValueError:
+                            saved_path = None
+                        if saved_path and saved_path.is_file() and saved_path.stat().st_size > 0:
+                            continue
+                        if target.is_file() and target.stat().st_size > 0:
+                            self.db.set_site_asset_result(db_asset["id"], "ready", self.storage.relative_to_storage(target))
+                            continue
+                    download_jobs.append({"asset_id": db_asset["id"], "url": asset.url, "target": target})
+                for result in self._download_assets(download_jobs, source_settings, request_sleep):
+                    try:
+                        if cooperate:
+                            cooperate()
+                        if result.get("error"):
+                            raise result["error"]
+                        target = result["target"]
+                        self.db.set_site_asset_result(result["asset_id"], "ready", self.storage.relative_to_storage(target))
+                        counters["downloaded"] += 1
+                        saved_files += 1
+                    except Exception as exc:
+                        self.db.set_site_asset_result(result["asset_id"], "failed", error=str(exc))
+                        self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "download-error", f"下载失败: {exc}")
+                        counters["errors"] += 1
+                self.dedupe_post_images(post["id"])
+                self.db.update_site_post_counts(post["id"])
+                mirrored = self._mirror_post_to_gallery(source, self.db.get_site_post(post["id"]) or post, parsed)
+                self._record_added_item(
+                    counters,
+                    source,
+                    self.db.get_site_post(post["id"]) or post,
+                    parsed,
+                    saved_files,
+                    existing_post is None,
+                    mirrored,
+                )
+                mark_processed(post_index)
+            return counters
 
     def _record_added_item(
         self,
@@ -518,8 +535,8 @@ class SiteSyncManager:
         last_error: Exception | None = None
         for attempt in range(SITE_MEDIA_DOWNLOAD_RETRIES):
             try:
-                downloader = self._new_media_downloader(settings)
-                downloader.download(job["url"], target)
+                with self._new_media_downloader(settings) as downloader:
+                    downloader.download(job["url"], target)
                 if request_sleep:
                     time.sleep(request_sleep)
                 return {**job, "target": target, "error": None}
@@ -695,6 +712,7 @@ class SiteSyncManager:
         settings = self._settings_for_source(self.db.get_settings(), source)
         candidates: list[str] = []
         homepage_candidates: list[str] = []
+        fetcher = None
         try:
             fetcher = PageFetcher(
                 timeout=self._page_request_timeout(settings),
@@ -717,6 +735,9 @@ class SiteSyncManager:
                 candidates.extend(self._manifest_icon_candidates(fetcher, homepage, homepage_text))
         except Exception:
             pass
+        finally:
+            if fetcher is not None:
+                fetcher.close()
         candidates.extend(self._fallback_icon_candidates(entry_url))
         for homepage in homepage_candidates:
             candidates.extend(self._fallback_icon_candidates(homepage))

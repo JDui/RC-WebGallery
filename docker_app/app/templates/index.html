@@ -515,17 +515,23 @@
                     <div class="button-row">
                         <span class="inline-tag" x-text="`至少 ${duplicateImageThreshold} 张相似图片`"></span>
                         <span class="inline-tag" x-show="duplicateHasCache && duplicateCacheStale" x-cloak>检测结果已过期</span>
-                        <button class="secondary-button" @click="refreshDuplicates(true)" :disabled="duplicateLoading" x-text="duplicateLoading ? '检测中' : (duplicateHasCache ? '重新检测' : '开始检测')"></button>
+                        <button class="secondary-button" @click="refreshDuplicates(true).catch(() => {})" :disabled="duplicateLoading || duplicateScanning || duplicateScanQueued" x-text="duplicateScanning ? '正在检测' : duplicateScanQueued ? '等待检测' : duplicateLoading ? '读取中' : (duplicateHasCache ? '重新检测' : '开始检测')"></button>
+                        <span role="status" x-show="duplicateScanning || duplicateScanQueued" x-text="duplicateScanning ? '检测正在后台进行' : '检测已进入任务队列'" x-cloak></span>
+                        <button type="button" class="help-button" aria-label="后台检测说明" data-tooltip="检测使用后台任务队列。检测期间可继续浏览，完成后自动更新结果；已有结果按每页 50 组显示。">?</button>
                     </div>
                 </div>
-                <div class="empty-card compact-empty" x-show="!duplicateHasCache && !duplicateLoading" x-cloak>
+                <div class="panel-load-status" x-show="duplicateError" x-cloak>
+                    <span role="alert" x-text="duplicateError"></span>
+                    <button class="secondary-button" @click="refreshDuplicates().catch(() => {})" :disabled="duplicateLoading">重试</button>
+                </div>
+                <div class="empty-card compact-empty" x-show="!duplicateHasCache && !duplicateLoading && !duplicateScanning && !duplicateScanQueued && !duplicateError" x-cloak>
                     <strong>尚未执行重复内容检测</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="系统不会自动扫描图库。需要时请点击“开始检测”。">?</button>
                 </div>
                 <template x-for="(group, groupIndex) in duplicateGroups" :key="group.group_key || group.signature">
-                    <article class="duplicate-group-card" x-transition.opacity.duration.180ms>
+                    <article class="duplicate-group-card" :data-duplicate-signature="group.signature" x-transition.opacity.duration.180ms>
                         <header class="duplicate-group-head">
                             <div>
-                                <p x-text="`重复内容 ${groupIndex + 1}`"></p>
+                                <p x-text="`重复内容 ${duplicateOffset + groupIndex + 1}`"></p>
                                 <div class="heading-with-help">
                                     <h3 x-text="`${group.post_count} 条贴文拥有相似图片`"></h3>
                                     <button type="button" class="help-button" aria-label="仅保留贴文的条件说明" data-tooltip="仅当所选贴文直接覆盖其余贴文的全部图片，且其余贴文不含实况或视频时，才能仅保留该贴文。链式相似不代表所有内容重复；不满足条件时，可使用仅清理重复或逐条处理。结果过期时请先重新检测。">?</button>
@@ -537,18 +543,18 @@
                             </div>
                             <div class="duplicate-group-actions" @click.stop>
                                 <div class="button-row" x-show="duplicateIgnoreConfirmSignature !== group.signature && duplicateCleanupConfirmSignature !== group.signature">
-                                    <button class="secondary-button" @click="askCleanupDuplicate(group.signature)" :disabled="duplicateActionPending('cleanup', group.signature)" :title="group.cleanup_candidate_count ? `可清理 ${group.cleanup_candidate_count} 张重复图片` : '点击查看无法清理的原因'">仅清理重复</button>
-                                    <button class="secondary-button" @click="askIgnoreDuplicate(group.signature)">忽略此重复项</button>
+                                    <button class="secondary-button" @click="askCleanupDuplicate(group.signature)" :disabled="duplicateGroupPending(group.signature)" :title="group.cleanup_candidate_count ? `可清理 ${group.cleanup_candidate_count} 张重复图片` : '点击查看无法清理的原因'">仅清理重复</button>
+                                    <button class="secondary-button" @click="askIgnoreDuplicate(group.signature)" :disabled="duplicateGroupPending(group.signature)">忽略此重复项</button>
                                 </div>
                                 <div class="duplicate-confirm-box duplicate-cleanup-confirm" x-show="duplicateCleanupConfirmSignature === group.signature" x-cloak>
-                                    <span x-text="group.cleanup_candidate_count ? `将按分辨率、发布时间和文件大小规则删除 ${group.cleanup_candidate_count} 张重复图片，所有贴文都会保留。确定继续？` : '这一组没有可安全清理的重复图片。'"></span>
+                                    <span x-text="group.cleanup_candidate_count ? `将按分辨率、发布时间和文件大小规则删除 ${group.cleanup_candidate_count} 张重复图片，整组 ${group.post_count} 条贴文都会保留。确定继续？` : '这一组没有可安全清理的重复图片。'"></span>
                                     <button class="secondary-button" @click="cancelCleanupDuplicate()" x-text="group.cleanup_candidate_count ? '取消' : '知道了'"></button>
-                                    <button class="primary-button danger-confirm" x-show="group.cleanup_candidate_count" @click="confirmCleanupDuplicate(group)" :disabled="duplicateActionPending('cleanup', group.signature)">二次确认，仅清理重复</button>
+                                    <button class="primary-button danger-confirm" x-show="group.cleanup_candidate_count" @click="confirmCleanupDuplicate(group)" :disabled="duplicateGroupPending(group.signature)">二次确认，仅清理重复</button>
                                 </div>
                                 <div class="duplicate-confirm-box" x-show="duplicateIgnoreConfirmSignature === group.signature" x-cloak>
-                                    <span>忽略后此组将不再出现，确定继续？</span>
+                                    <span x-text="`忽略后整组 ${group.post_count} 条贴文的重复关系将不再出现，确定继续？`"></span>
                                     <button class="secondary-button" @click="cancelIgnoreDuplicate()">取消</button>
-                                    <button class="primary-button danger-confirm" @click="confirmIgnoreDuplicate(group)" :disabled="duplicateActionPending('ignore', group.signature)">再次确认忽略</button>
+                                    <button class="primary-button danger-confirm" @click="confirmIgnoreDuplicate(group)" :disabled="duplicateGroupPending(group.signature)">再次确认忽略</button>
                                 </div>
                             </div>
                         </header>
@@ -590,20 +596,28 @@
                                         </div>
                                     </div>
                                     <div class="duplicate-post-actions" @click.stop>
-                                        <button class="primary-button" @click="selectDuplicateKeep(group, item)" :disabled="!item.can_keep_only || duplicateCacheStale" x-text="duplicateKeepSelection(group.signature) === item.folder_name ? '已选择仅保留' : '仅保留此贴文'"></button>
-                                        <button class="secondary-button danger-button" @click="deleteDuplicateFolder(group, item)" :disabled="duplicateActionPending('trash', group.signature, item.folder_name)">删除此贴文</button>
+                                        <button class="primary-button" @click="selectDuplicateKeep(group, item)" :disabled="!item.can_keep_only || duplicateCacheStale || duplicateGroupPending(group.signature)" x-text="duplicateKeepSelection(group.signature) === item.folder_name ? '已选择仅保留' : '仅保留此贴文'"></button>
+                                        <button class="secondary-button danger-button" @click="deleteDuplicateFolder(group, item)" :disabled="duplicateGroupPending(group.signature)">删除此贴文</button>
                                     </div>
                                 </article>
                             </template>
                         </div>
 
+                        <nav class="button-row duplicate-member-pagination" aria-label="相似贴文分页" x-show="duplicateMemberTotal(group) > duplicateMemberPageSize(group)" x-cloak>
+                            <button class="secondary-button" @click="changeDuplicateMemberPage(group, -1)" :disabled="duplicateGroupLoading[group.signature] || duplicateGroupPending(group.signature) || !(group.group_items_offset > 0)">上一批贴文</button>
+                            <span role="status" x-text="`${(group.group_items_offset || 0) + 1}–${(group.group_items_offset || 0) + group.items.length} / ${duplicateMemberTotal(group)} 条`"></span>
+                            <button class="secondary-button" @click="changeDuplicateMemberPage(group, 1)" :disabled="duplicateGroupLoading[group.signature] || duplicateGroupPending(group.signature) || (group.group_items_offset || 0) + group.items.length >= duplicateMemberTotal(group)">下一批贴文</button>
+                            <span role="alert" x-show="duplicateGroupErrors[group.signature]" x-text="duplicateGroupErrors[group.signature]"></span>
+                            <button type="button" class="help-button" aria-label="相似贴文分页说明" :data-tooltip="`同组贴文每批显示 ${duplicateMemberPageSize(group)} 条。仅保留、清理重复和忽略均作用于整组；确认前请核对整组数量和处理范围。`">?</button>
+                        </nav>
+
                         <div class="duplicate-keep-confirm" x-show="duplicateKeepSelection(group.signature)" x-cloak>
                             <div>
-                                <strong>仅保留此贴文</strong>
-                                <span x-text="`其余 ${Math.max(0, group.post_count - 1)} 条重复贴文会移入垃圾桶。`"></span>
+                                <strong x-text="`仅保留：${duplicateKeepLabels[group.signature] || duplicateKeepSelection(group.signature)}`"></strong>
+                                <span x-text="`整组其余 ${Math.max(0, group.post_count - 1)} 条重复贴文会移入垃圾桶，包含其他批次的贴文。`"></span>
                             </div>
                             <button class="secondary-button" @click="cancelDuplicateKeep(group.signature)">取消</button>
-                            <button class="primary-button danger-confirm" @click="resolveDuplicateGroup(group)" :disabled="duplicateActionPending('resolve', group.signature)">二次确认，仅保留并删除其余贴文</button>
+                            <button class="primary-button danger-confirm" @click="resolveDuplicateGroup(group)" :disabled="duplicateGroupPending(group.signature)">二次确认，仅保留并删除其余贴文</button>
                         </div>
 
                         <section class="duplicate-match-detail">
@@ -626,12 +640,17 @@
                         </section>
                     </article>
                 </template>
-                <div class="empty-state" x-show="duplicateHasCache && !duplicateLoading && duplicateGroups.length === 0" x-cloak>
+                <nav class="load-footer" aria-label="重复内容分页" x-show="duplicateTotal > duplicatePageSize || duplicateOffset > 0" x-cloak>
+                    <button class="secondary-button" @click="changeDuplicatePage(-1)" :disabled="duplicateLoading || duplicateOffset <= 0">上一页</button>
+                    <span role="status" x-text="`${duplicateTotal ? duplicateOffset + 1 : 0}–${duplicateOffset + duplicateGroups.length} / ${duplicateTotal} 组`"></span>
+                    <button class="secondary-button" @click="changeDuplicatePage(1)" :disabled="duplicateLoading || !duplicateHasMore">下一页</button>
+                </nav>
+                <div class="empty-state" x-show="duplicateHasCache && !duplicateLoading && !duplicateScanning && !duplicateScanQueued && !duplicateError && duplicateGroups.length === 0" x-cloak>
                     <strong>没有待处理的重复内容</strong>
                     <button type="button" class="help-button" aria-label="重复检测说明" :data-tooltip="`两条贴文至少命中 ${duplicateImageThreshold} 张相似图片时，会出现在这里。`">?</button>
                 </div>
-                <div class="empty-state" x-show="duplicateLoading && duplicateGroups.length === 0" x-cloak>
-                    <strong>正在检测重复内容</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="首次检测会为旧图片补充感知指纹，请稍候。">?</button>
+                <div class="empty-state" x-show="(duplicateLoading || duplicateScanning || duplicateScanQueued) && duplicateGroups.length === 0" x-cloak>
+                    <strong x-text="duplicateScanning ? '正在检测重复内容' : duplicateScanQueued ? '等待后台检测' : '正在读取检测结果'"></strong>
                 </div>
             </section>
 
@@ -800,7 +819,7 @@
                         <div class="panel-card-actions">
                             <button class="secondary-button" @click="openTaskInspector(item, $event)" data-tooltip="查看任务日志与详情" aria-label="查看任务日志与详情">日志</button>
                             <button class="secondary-button" x-show="taskHasAddedItems(item)" @click="openTaskAddedItems(item, $event)" x-cloak data-tooltip="查看本次任务新增的内容" aria-label="查看本次任务新增的内容">新增内容</button>
-                            <button class="secondary-button" x-show="canRetryTask(item)" x-cloak @click="retryTask(item)">重试</button>
+                            <button class="secondary-button" x-show="canRetryTask(item)" x-cloak @click="retryTask(item)" :disabled="taskRetryPending[item.id]" x-text="taskRetryPending[item.id] ? '提交中' : '重试'"></button>
                         </div>
                     </article>
                 </template>
@@ -1188,13 +1207,13 @@
                         <details class="settings-card danger-sub-card" @toggle="if (!$el.open) clearDataConfirmStep = 0">
                             <summary class="heading-with-help">清空内容<button type="button" class="help-button" @click.stop aria-label="清空内容说明" data-tooltip="会清空资料库、待审核、过滤日志、任务记录、垃圾桶和黑名单，但会保留当前 Cookie 登录状态与设置。">?</button></summary>
                             <div class="button-row confirm-row" x-show="clearDataConfirmStep === 0">
-                                <button class="secondary-button danger-button confirm-anchor" @click="askClearAllData()" x-text="clearDataButtonLabel()"></button>
+                                <button class="secondary-button danger-button confirm-anchor" @click="askClearAllData()" :disabled="clearDataSubmitting" x-text="clearDataSubmitting ? '提交中' : clearDataButtonLabel()"></button>
                             </div>
                             <div class="button-row confirm-row" x-show="clearDataConfirmStep > 0 && clearDataConfirmStep < 3" x-cloak>
                                 <button class="secondary-button danger-button confirm-anchor" @click="askClearAllData()" x-text="clearDataButtonLabel()"></button>
                             </div>
                             <div class="button-row confirm-row" x-show="clearDataConfirmStep >= 3" x-cloak>
-                                <button class="primary-button danger-confirm confirm-anchor" @click="confirmClearAllData()">确认清空全部内容</button>
+                                <button class="primary-button danger-confirm confirm-anchor" @click="confirmClearAllData()" :disabled="clearDataSubmitting">确认清空全部内容</button>
                             </div>
                         </details>
                     </details>
@@ -1235,7 +1254,7 @@
                         <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.auto_storage_cleanup"> 定期清理垃圾文件</label>
 
                         <div class="button-row">
-                            <button class="secondary-button" :data-tooltip="`最近统计：${storageStatsUpdatedText()}`" @click="refreshStorageStats(true)" :disabled="storageStatsLoading" x-text="storageStatsLoading ? '统计中' : '重新统计'"></button>
+                            <button class="secondary-button" :data-tooltip="`最近统计：${storageStatsUpdatedText()}`" @click="refreshStorageStats(true)" :disabled="storageStatsLoading || storageStatsQueued" x-text="storageStatsLoading ? '读取中' : (storageStatsQueued ? (pullStatus.running &amp;&amp; pullStatus.mode === 'storage-stats' ? '正在统计' : '统计已排队') : '重新统计')"></button>
                             <button class="secondary-button danger-button" @click="cleanupStorageTrash()" :disabled="storageCleanupRunning || !(storageStats.trash_files > 0)" x-text="storageCleanupRunning ? '提交中' : '清理垃圾文件'"></button>
                         </div>
                     </article>

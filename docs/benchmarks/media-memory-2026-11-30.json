@@ -1,0 +1,32 @@
+{
+  "date": "2026-11-30",
+  "baseline_commit": "764c56e35af21bb8b15e68c7b350c7357b0c658e",
+  "baseline_version": "12.14",
+  "environment": {
+    "platform": "Linux-6.18.57-x86_64-with-glibc2.41",
+    "python": "3.12.14",
+    "pillow": "11.3.0",
+    "ffmpeg": "7.1.5-0+deb13u1",
+    "ffprobe": "7.1.5-0+deb13u1"
+  },
+  "fixtures": {
+    "image": "Synthetic solid RGB 6000x4000 JPEG quality 95; output short edge 368, WebP quality 50, method 6",
+    "video": "Synthetic testsrc2 1920x1080 at 30 fps for 3 seconds plus 48 kHz 440 Hz sine, x264/AAC source"
+  },
+  "results": [
+    {"mode": "image-old", "seconds": 0.6966, "python_peak_mib": 292.55, "native_child_peak_mib": 0.0},
+    {"mode": "image-new", "seconds": 0.0410, "python_peak_mib": 26.43, "native_child_peak_mib": 0.0},
+    {"mode": "video-old", "seconds": 1.3189, "python_peak_mib": 16.5, "native_child_peak_mib": 1017.02},
+    {"mode": "video-new", "seconds": 17.6170, "python_peak_mib": 17.81, "native_child_peak_mib": 418.84}
+  ],
+  "measurement": "Linux resource.getrusage peak RSS; each case and fixture generation use separate processes. Native field is RUSAGE_CHILDREN high water, not concurrent summed RSS or cgroup memory.",
+  "benchmark_note": "Measured before final cancellation callback/FFprobe polling plumbing. Media transform settings are unchanged; control-path overhead was not separately benchmarked.",
+  "tests": {"passed": 51, "failed": 0, "skipped": 0, "seconds": 5.91},
+  "limits": [
+    "Synthetic single-run development-host comparison; CPU quotas and OS caches were not controlled.",
+    "No production NAS, Docker cgroup, or Chromium peak measurement.",
+    "64 MiB is the reverse frame-window estimate, not an FFmpeg process limit.",
+    "Disk-spooled reverse is substantially slower in this three-second fixture.",
+    "Final Docker bookworm FFmpeg version may differ from the measured host."
+  ]
+}

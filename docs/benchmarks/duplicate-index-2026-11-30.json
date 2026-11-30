@@ -1,0 +1,29 @@
+{
+  "date": "2026-11-30",
+  "environment": {
+    "os": "Linux 6.18.57 x86_64 GNU/Linux",
+    "python": "3.12.14",
+    "compiler": "g++ (Debian 14.2.0-19) 14.2.0",
+    "native_flags": "-O3 -std=c++17",
+    "baseline_commit": "764c56e35af21bb8b15e68c7b350c7357b0c658e",
+    "seed": 913,
+    "notes": "Shared development container; CPU allocation and OS file cache are not controlled. Synthetic inputs, not production NAS telemetry. Child RSS is resource.RUSAGE_CHILDREN high-water mark, not an independently sampled incremental worker budget."
+  },
+  "exact_candidate_search": [
+    {"engine":"baseline","size":20000,"seconds":64.137769,"matches":400,"checksum":4009216037200,"parent_peak_rss_mib":27.28,"child_peak_rss_mib":19.83},
+    {"engine":"native","size":20000,"seconds":0.117986,"matches":400,"checksum":4009216037200,"parent_peak_rss_mib":19.83,"child_peak_rss_mib":19.83},
+    {"engine":"native","size":100000,"seconds":1.572568,"matches":2000,"checksum":100046400186000,"parent_peak_rss_mib":27.99,"child_peak_rss_mib":27.99}
+  ],
+  "full_scan_isolated_config": [
+    {"engine":"baseline","size":128,"run":"cold","seconds":2.942359,"groups":12,"parent_peak_rss_mib":33.69,"child_peak_rss_mib":19.65},
+    {"engine":"baseline","size":128,"run":"unchanged","seconds":3.048085,"groups":12,"parent_peak_rss_mib":33.77,"child_peak_rss_mib":19.65},
+    {"engine":"native","size":128,"run":"cold","seconds":2.546122,"groups":12,"parent_peak_rss_mib":32.0,"child_peak_rss_mib":57.27,"fingerprint_decodes":128},
+    {"engine":"native","size":128,"run":"unchanged","seconds":0.007338,"groups":12,"parent_peak_rss_mib":32.0,"child_peak_rss_mib":57.27,"fingerprint_decodes":0}
+  ],
+  "exploratory_full_scan_before_isolated_config": [
+    {"engine":"baseline","run":"cold","seconds":2.822939,"parent_peak_rss_mib":38.52},
+    {"engine":"baseline","run":"unchanged","seconds":2.832273,"parent_peak_rss_mib":38.52},
+    {"engine":"native","run":"cold","seconds":2.252124,"parent_peak_rss_mib":33.22},
+    {"engine":"native","run":"unchanged","seconds":0.007061,"parent_peak_rss_mib":33.22}
+  ]
+}

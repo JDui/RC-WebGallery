@@ -2,6 +2,7 @@ from __future__ import annotations
 from app.services.database_safety import durable_replace
 
 from pathlib import Path
+import shutil
 from urllib.parse import urlparse
 
 import requests
@@ -27,12 +28,11 @@ class MediaDownloader:
         temp_target = target.with_suffix(f"{target.suffix}.part")
         if temp_target.exists():
             temp_target.unlink(missing_ok=True)
-        if url.startswith("file://"):
-            source = Path(urlparse(url).path)
-            temp_target.write_bytes(source.read_bytes())
-            durable_replace(temp_target, target)
-            return
         try:
+            if url.startswith("file://"):
+                shutil.copyfile(Path(urlparse(url).path), temp_target)
+                durable_replace(temp_target, target)
+                return
             with self.session.get(url, timeout=self.timeout, stream=True) as response:
                 response.raise_for_status()
                 with temp_target.open("wb") as handle:
@@ -43,3 +43,12 @@ class MediaDownloader:
         except Exception:
             temp_target.unlink(missing_ok=True)
             raise
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

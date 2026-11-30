@@ -225,6 +225,23 @@ function galleryApp(initialSettings = {}) {
   const layerMotionGenerations = {};
   const cardLayoutAnimations = new Map();
   const cardLayoutGenerations = {};
+  const lifecycleCleanups = [];
+  const activeApiRequests = new Set();
+  let appDestroyed = false;
+  let statusRefreshPromise = null;
+  let statusObserved = false;
+  let completedTaskSignature = null;
+  let completedSiteTaskSignature = null;
+  let submittedTaskStatusPending = false;
+  let qrStatusPromise = null;
+  let qrStatusRevision = 0;
+  let xhsPollGeneration = 0;
+  let duplicateRequestToken = 0;
+  let duplicateFetchController = null;
+  const duplicateMemberTokens = new Map();
+  let duplicateMemberRequestId = 0;
+  let performanceSampleFrame = null;
+  let viewportSize = null;
   return {
     layerMotionPending: {},
     panelLoading: {},
@@ -391,6 +408,17 @@ function galleryApp(initialSettings = {}) {
     reviewActionId: null,
     duplicateGroups: [],
     duplicateLoading: false,
+    duplicateScanning: false,
+    duplicateScanQueued: false,
+    duplicateError: "",
+    duplicateOffset: 0,
+    duplicatePageSize: 50,
+    duplicateTotal: 0,
+    duplicateHasMore: false,
+    duplicateGeneration: null,
+    duplicatePollTimer: null,
+    duplicateGroupLoading: {},
+    duplicateGroupErrors: {},
     duplicateImageThreshold: 2,
     duplicateHasCache: false,
     duplicateCacheStale: false,
@@ -399,8 +427,10 @@ function galleryApp(initialSettings = {}) {
     duplicateIgnoreConfirmSignature: null,
     duplicateCleanupConfirmSignature: null,
     duplicateKeepSelections: {},
+    duplicateKeepLabels: {},
     logs: [],
     taskRuns: [],
+    taskRetryPending: {},
     queuedTasks: [],
     trashItems: [],
     trashGroupExpanded: {},
@@ -477,7 +507,9 @@ function galleryApp(initialSettings = {}) {
     dataCheckReportPage: 1,
     storageStats: {},
     storageStatsLoading: false,
+    storageStatsQueued: false,
     storageCleanupRunning: false,
+    clearDataSubmitting: false,
     newSubscriptionUid: "",
     keywordText: "",
     pullStatus: {},
@@ -651,6 +683,7 @@ function galleryApp(initialSettings = {}) {
     toast: { open: false, tone: "info", title: "", message: "" },
     toastTimer: null,
     statusRefreshTimer: null,
+    qrStatusTimer: null,
     lastTaskId: null,
     lastRunning: false,
     taskHistoryExpanded: false,
@@ -669,6 +702,137 @@ function galleryApp(initialSettings = {}) {
       trash: false,
       sites: false,
       settings: false,
+    },
+
+    listenLifecycle(target, name, listener, options) {
+      if (!target?.addEventListener) return;
+      target.addEventListener(name, listener, options);
+      lifecycleCleanups.push(() => target.removeEventListener?.(name, listener, options));
+    },
+
+    installMotionLifecycle() {
+      const preference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+      const settle = () => {
+        if (preference?.matches || this.resolvedPerformanceMode === "low" || document.hidden) {
+          this.settleSpatialMotion();
+        }
+      };
+      this.listenLifecycle(preference, "change", settle);
+      this.$watch("resolvedPerformanceMode", settle);
+      this.listenLifecycle(document, "visibilitychange", () => {
+        settle();
+        this.scheduleStatusRefresh();
+        this.scheduleQrStatusRefresh();
+        this.scheduleDuplicateRefresh();
+        if (document.hidden) {
+          this.stopPerformanceSampling();
+          this.stopXhsQrPolling();
+          this.cancelMediaLongPress();
+          this.cancelTouchBack();
+          this.cancelRandomPull();
+        } else if (this.xhsLoginSession && this.xhsQrErrors < 8) {
+          this.scheduleXhsQrPoll(0);
+        }
+      });
+      this.listenLifecycle(window, "pagehide", event => {
+        this.settleSpatialMotion();
+        this.stopBackgroundRefresh();
+        if (!event.persisted) this.destroy();
+      });
+      this.listenLifecycle(window, "pageshow", () => {
+        if (appDestroyed || document.hidden) return;
+        this.scheduleStatusRefresh();
+        this.scheduleQrStatusRefresh();
+        this.scheduleDuplicateRefresh();
+        if (this.xhsLoginSession && this.xhsQrErrors < 8) this.scheduleXhsQrPoll(0);
+      });
+    },
+
+    settleSpatialMotion() {
+      this.layerMotionEngine()?.finishAll?.();
+      if (this.viewerSwipeFinish) this.viewerSwipeFinish();
+      this.cancelViewerEdgeBounce();
+      this.cancelViewerGesture();
+      this.cancelVideoFeedGesture();
+      if (this.videoFeedMotionToken !== null) this.finishVideoFeedMotion(this.videoFeedMotionToken);
+      window.clearTimeout(this.viewerSwitchTimer);
+      this.viewerSwitchTimer = null;
+      this.viewerSwitchDirection = "";
+      this.viewerVerticalDragging = false;
+      if (this.viewerZoom <= 1.02) this.viewerOffsetX = this.viewerOffsetY = 0;
+      settingsGroupAnimation?.cancel();
+      settingsGroupAnimation = null;
+      for (const record of [...cardLayoutAnimations.values()]) record.release();
+    },
+
+    cancelViewerGesture() {
+      const stage = document.querySelector(".viewer-media.stage");
+      const pointers = Object.keys(this.viewerGesture.pointers || {});
+      for (const id of pointers) {
+        try { stage?.releasePointerCapture?.(Number(id)); } catch (_) {}
+      }
+      this.viewerGesture = { ...this.viewerGesture, pointers: {}, active: false,
+        isPinch: false, dismissAxis: "", startDistance: 0, moved: true };
+      if (pointers.length) this.viewerSyntheticTapUntil = Date.now() + 450;
+      this.viewerVerticalDragging = false;
+      this.viewerTransitionEnabled = true;
+      this.trackpadGesture = null;
+      for (const key of ["viewerClickTimer", "viewerWheelTimer", "viewerEdgeWheelTimer"]) {
+        window.clearTimeout(this[key]);
+        this[key] = null;
+      }
+    },
+
+    stopPerformanceSampling() {
+      window.clearTimeout(this.performanceSampleTimer);
+      this.performanceSampleTimer = null;
+      if (performanceSampleFrame !== null) window.cancelAnimationFrame?.(performanceSampleFrame);
+      performanceSampleFrame = null;
+    },
+
+    stopBackgroundRefresh() {
+      for (const key of ["statusRefreshTimer", "qrStatusTimer", "duplicatePollTimer"]) {
+        window.clearTimeout(this[key]);
+        this[key] = null;
+      }
+      this.stopXhsQrPolling();
+      this.stopPerformanceSampling();
+    },
+
+    destroy() {
+      if (appDestroyed) return;
+      appDestroyed = true;
+      duplicateRequestToken += 1;
+      qrStatusRevision += 1;
+      this.xhsLoginRevision += 1;
+      this.videoFeedToken += 1;
+      this.viewerToken += 1;
+      this.stopBackgroundRefresh();
+      lifecycleCleanups.splice(0).forEach(cleanup => cleanup());
+      galleryFetchController?.abort();
+      detailFetchController?.abort();
+      for (const controller of activeApiRequests) controller.abort();
+      activeApiRequests.clear();
+      this.cancelViewerOriginal();
+      this.cancelPendingViewerEntry();
+      this.cancelViewerSwipe();
+      this.cancelViewerEdgeBounce();
+      this.cancelViewerGesture();
+      this.cancelVideoFeedMotion();
+      this.cancelMediaLongPress();
+      this.layerMotionEngine()?.cancelAll?.();
+      settingsGroupAnimation?.cancel();
+      for (const record of [...cardLayoutAnimations.values()]) record.release();
+      for (const observer of [masonryObserver, detailResizeObserver, this.layoutResizeObserver,
+        this.gallerySmallObserver, this.galleryLoadObserver]) observer?.disconnect();
+      masonryElements.clear();
+      for (const id of Object.keys(this.idleTaskHandles)) this.cancelIdleWork(id);
+      for (const key of Object.keys(this)) {
+        if (key.endsWith("Timer")) { window.clearTimeout(this[key]); this[key] = null; }
+        if (key.endsWith("Raf")) { window.cancelAnimationFrame?.(this[key]); this[key] = null; }
+      }
+      Object.values(this.deletedGalleryTimers).forEach(timer => window.clearTimeout(timer));
+      this.deletedGalleryTimers = {};
     },
 
     async init() {
@@ -693,29 +857,30 @@ function galleryApp(initialSettings = {}) {
       ["videoNote.open", "detail.open", "viewer.open", "taskInspector.open", "sourcePreview.open", "mediaContextMenu.open", "sidebarDrawerOpen", "compactViewport"].forEach((key) => {
         this.$watch(key, () => this.$nextTick(() => this.syncModalAccessibility()));
       });
-      window.addEventListener("beforeunload", (event) => {
+      this.listenLifecycle(window, "beforeunload", (event) => {
         if (this.settingsDirty()) { event.preventDefault(); event.returnValue = ""; }
       });
       this.resetSiteSourceForm();
-      window.addEventListener("scroll", () => this.scheduleScrollEffects(), { passive: true });
-      window.addEventListener("keydown", (event) => this.handleKeydown(event));
-      window.addEventListener("resize", () => this.updateViewportMode(), { passive: true });
-      window.addEventListener("orientationchange", () => this.updateViewportMode(), { passive: true });
+      this.listenLifecycle(window, "scroll", () => this.scheduleScrollEffects(), { passive: true });
+      this.listenLifecycle(window, "keydown", (event) => this.handleKeydown(event));
+      this.listenLifecycle(window, "resize", () => this.updateViewportMode(), { passive: true });
+      this.listenLifecycle(window, "orientationchange", () => this.updateViewportMode(), { passive: true });
       document.documentElement.style.setProperty("--sidebar-state", this.sidebarCollapsed ? "collapsed" : "expanded");
       this.$nextTick(() => this.installFixedLayoutObservers());
-      window.addEventListener("pointermove", (event) => this.timeFilterPointerMove(event));
-      window.addEventListener("pointerup", () => this.finishTimeFilterDrag());
-      window.addEventListener("pointercancel", () => this.finishTimeFilterDrag());
+      this.listenLifecycle(window, "pointermove", (event) => this.timeFilterPointerMove(event));
+      this.listenLifecycle(window, "pointerup", () => this.finishTimeFilterDrag());
+      this.listenLifecycle(window, "pointercancel", () => this.finishTimeFilterDrag());
       this.updateHeaderState();
       // First paint must not wait for account checks, metadata or subscriptions.
       this.refreshGallery(true).catch(() => {}).finally(() => this.loadBootstrap().catch(() => {}));
       this.scheduleStatusRefresh();
       this.startPerformanceSampling();
-      window.setInterval(() => {
-        if (this.qr.image_data_url && this.currentView === "settings") {
-          this.pollQrStatus();
-        }
-      }, 3000);
+      this.installMotionLifecycle();
+      this.$watch("currentView", () => {
+        this.scheduleQrStatusRefresh();
+        this.scheduleDuplicateRefresh();
+      });
+      this.scheduleQrStatusRefresh();
     },
 
     setInteracting(duration = 320) {
@@ -805,14 +970,17 @@ function galleryApp(initialSettings = {}) {
     },
 
     startPerformanceSampling() {
+      this.stopPerformanceSampling();
       this.resolvePerformanceMode();
-      if (this.performanceMode !== "auto" || typeof window.requestAnimationFrame !== "function") {
+      if (appDestroyed || document.hidden || this.performanceMode !== "auto" || typeof window.requestAnimationFrame !== "function") {
         return;
       }
       const frameTimes = [];
       let previous = 0;
       let samples = 0;
       const sample = (now) => {
+        performanceSampleFrame = null;
+        if (appDestroyed || document.hidden || this.performanceMode !== "auto") return;
         if (previous) {
           frameTimes.push(now - previous);
         }
@@ -824,9 +992,12 @@ function galleryApp(initialSettings = {}) {
           this.performanceSampleTimer = null;
           return;
         }
-        window.requestAnimationFrame(sample);
+        performanceSampleFrame = window.requestAnimationFrame(sample);
       };
-      this.performanceSampleTimer = window.setTimeout(() => window.requestAnimationFrame(sample), 900);
+      this.performanceSampleTimer = window.setTimeout(() => {
+        this.performanceSampleTimer = null;
+        if (!appDestroyed && !document.hidden) performanceSampleFrame = window.requestAnimationFrame(sample);
+      }, 900);
     },
 
     scheduleDeferredGalleryRefresh(reset = true, delay = 220) {
@@ -1079,6 +1250,15 @@ function galleryApp(initialSettings = {}) {
 
     updateViewportMode() {
       if (this.mediaContextMenu.open) this.closeMediaContextMenu();
+      const nextSize = [window.innerWidth, window.innerHeight];
+      if (viewportSize && nextSize.some((value, index) => value !== viewportSize[index])) {
+        // The old percentage travel and origin geometry no longer refer to the
+        // resized surface. Finish that state before accepting another gesture.
+        this.settleSpatialMotion();
+        this.cancelTouchBack();
+        this.cancelRandomPull();
+      }
+      viewportSize = nextSize;
       const nextCompact = window.matchMedia("(max-width: 1100px), (max-aspect-ratio: 11/10)").matches;
       this.compactViewport = nextCompact;
       this.narrowViewport = window.matchMedia("(max-width: 760px), (max-width: 1100px) and (orientation: portrait)").matches;
@@ -1096,6 +1276,7 @@ function galleryApp(initialSettings = {}) {
         this.refreshDetailTextOverflow();
         this.scheduleRecentUpdatesMeasure();
         this.scheduleDetailWindowShift();
+        if (this.viewer.open && this.viewerZoom > 1.02) this.clampViewerTransform();
       });
     },
 
@@ -1209,32 +1390,32 @@ function galleryApp(initialSettings = {}) {
 
     installTouchNavigation() {
       this.installMediaContextMenu();
-      document.addEventListener("wheel", event => this.compactTrackpadWheel(event), { capture: true, passive: false });
-      document.addEventListener("touchstart", event => this.startRandomPull(event), { capture: true, passive: true });
-      document.addEventListener("touchmove", event => this.moveRandomPull(event), { capture: true, passive: false });
-      document.addEventListener("touchend", event => this.endRandomPull(event), { capture: true, passive: false });
-      document.addEventListener("touchcancel", () => this.cancelRandomPull(), { capture: true, passive: true });
+      this.listenLifecycle(document, "wheel", event => this.compactTrackpadWheel(event), { capture: true, passive: false });
+      this.listenLifecycle(document, "touchstart", event => this.startRandomPull(event), { capture: true, passive: true });
+      this.listenLifecycle(document, "touchmove", event => this.moveRandomPull(event), { capture: true, passive: false });
+      this.listenLifecycle(document, "touchend", event => this.endRandomPull(event), { capture: true, passive: false });
+      this.listenLifecycle(document, "touchcancel", () => this.cancelRandomPull(), { capture: true, passive: true });
       const fullscreenChanged = () => {
         this.videoNoteFullscreen = !!this.currentFullscreenElement()?.classList?.contains('xhs-video-shell');
         this.cancelTouchBack();
         this.syncModalAccessibility();
       };
-      document.addEventListener("fullscreenchange", fullscreenChanged);
-      document.addEventListener("webkitfullscreenchange", fullscreenChanged);
-      document.addEventListener("webkitbeginfullscreen", event => {
+      this.listenLifecycle(document, "fullscreenchange", fullscreenChanged);
+      this.listenLifecycle(document, "webkitfullscreenchange", fullscreenChanged);
+      this.listenLifecycle(document, "webkitbeginfullscreen", event => {
         webkitFullscreenVideo = event.target;
         fullscreenChanged();
       }, true);
-      document.addEventListener("webkitendfullscreen", () => {
+      this.listenLifecycle(document, "webkitendfullscreen", () => {
         webkitFullscreenVideo = null;
         fullscreenChanged();
       }, true);
       // Capture sees gestures even inside drawers that stop touchmove propagation.
-      document.addEventListener("touchstart", event => this.startTouchBack(event), { capture: true, passive: true });
-      document.addEventListener("touchmove", event => this.moveTouchBack(event), { capture: true, passive: false });
-      document.addEventListener("touchend", event => this.endTouchBack(event), { capture: true, passive: false });
-      document.addEventListener("touchcancel", () => this.cancelTouchBack(), { capture: true, passive: true });
-      document.addEventListener("click", event => {
+      this.listenLifecycle(document, "touchstart", event => this.startTouchBack(event), { capture: true, passive: true });
+      this.listenLifecycle(document, "touchmove", event => this.moveTouchBack(event), { capture: true, passive: false });
+      this.listenLifecycle(document, "touchend", event => this.endTouchBack(event), { capture: true, passive: false });
+      this.listenLifecycle(document, "touchcancel", () => this.cancelTouchBack(), { capture: true, passive: true });
+      this.listenLifecycle(document, "click", event => {
         if (Date.now() >= this.touchBackClickUntil || event.detail === 0 || event.target?.closest?.(".media-context-menu")) return;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -1402,13 +1583,13 @@ function galleryApp(initialSettings = {}) {
     },
 
     installMediaContextMenu() {
-      document.addEventListener("contextmenu", event => {
+      this.listenLifecycle(document, "contextmenu", event => {
         const element = this.mediaMenuTarget(event.target);
         if (!element) return;
         event.preventDefault();
         this.openMediaContextMenu(element, event.clientX, event.clientY);
       }, true);
-      document.addEventListener("touchstart", event => {
+      this.listenLifecycle(document, "touchstart", event => {
         this.cancelMediaLongPress();
         mediaLongPressOpened = false;
         if (event.touches.length !== 1) return;
@@ -1423,12 +1604,12 @@ function galleryApp(initialSettings = {}) {
           this.openMediaContextMenu(element, touch.clientX, touch.clientY);
         }, 550);
       }, { capture: true, passive: true });
-      document.addEventListener("touchmove", event => {
+      this.listenLifecycle(document, "touchmove", event => {
         if (!mediaLongPressStart) return;
         const touch = event.touches[0];
         if (event.touches.length !== 1 || Math.hypot(touch.clientX - mediaLongPressStart.x, touch.clientY - mediaLongPressStart.y) > 10) this.cancelMediaLongPress();
       }, { capture: true, passive: true });
-      document.addEventListener("touchend", event => {
+      this.listenLifecycle(document, "touchend", event => {
         this.cancelMediaLongPress();
         if (mediaLongPressOpened) {
           this.touchBackClickUntil = Date.now() + 450;
@@ -1436,13 +1617,13 @@ function galleryApp(initialSettings = {}) {
           mediaLongPressOpened = false;
         }
       }, { capture: true, passive: false });
-      document.addEventListener("touchcancel", () => this.cancelMediaLongPress(), { capture: true, passive: true });
-      document.addEventListener("scroll", () => this.cancelMediaLongPress(), { capture: true, passive: true });
+      this.listenLifecycle(document, "touchcancel", () => this.cancelMediaLongPress(), { capture: true, passive: true });
+      this.listenLifecycle(document, "scroll", () => this.cancelMediaLongPress(), { capture: true, passive: true });
       const dismissMovedMenu = () => {
         if (this.mediaContextMenu.open) this.closeMediaContextMenu();
       };
-      window.visualViewport?.addEventListener("resize", dismissMovedMenu, { passive: true });
-      window.visualViewport?.addEventListener("scroll", dismissMovedMenu, { passive: true });
+      this.listenLifecycle(window.visualViewport, "resize", dismissMovedMenu, { passive: true });
+      this.listenLifecycle(window.visualViewport, "scroll", dismissMovedMenu, { passive: true });
     },
 
     cancelMediaLongPress() {
@@ -1815,19 +1996,43 @@ function galleryApp(initialSettings = {}) {
     },
 
     async api(url, options = {}) {
-      const response = await fetch(url, {
-        headers: { "Content-Type": "application/json" },
-        ...options,
-      });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => ({}));
-        if (payload.maintenance) window.location.reload();
-        const error = new Error(payload.detail || payload.message || "请求失败");
-        error.randomFeedExpired = !!payload.random_feed_expired;
-        this.notify("error", "请求失败", error.message);
-        throw error;
+      const { timeoutMs = (options.method || "GET").toUpperCase() === "GET" ? 30000 : 0, ...requestOptions } = options;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const callerSignal = requestOptions.signal;
+      const cancel = () => controller?.abort();
+      if (controller) {
+        activeApiRequests.add(controller);
+        if (callerSignal?.aborted || appDestroyed) controller.abort();
+        else callerSignal?.addEventListener("abort", cancel, { once: true });
       }
-      return response.json();
+      let timedOut = false;
+      const timeout = controller && timeoutMs > 0 ? window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs) : null;
+      try {
+        const response = await fetch(url, {
+          ...requestOptions,
+          headers: { "Content-Type": "application/json", ...(requestOptions.headers || {}) },
+          signal: controller?.signal || callerSignal,
+        });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          if (payload.maintenance) window.location.reload();
+          const error = new Error(payload.detail || payload.message || "请求失败");
+          error.randomFeedExpired = !!payload.random_feed_expired;
+          this.notify("error", "请求失败", error.message);
+          throw error;
+        }
+        return await response.json();
+      } catch (error) {
+        if (timedOut) throw new Error("读取超时，请重试");
+        throw error;
+      } finally {
+        if (timeout !== null) window.clearTimeout(timeout);
+        callerSignal?.removeEventListener?.("abort", cancel);
+        if (controller) activeApiRequests.delete(controller);
+      }
     },
 
     setImmediateTaskFeedback(message, extras = {}) {
@@ -2289,6 +2494,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async loadBootstrap() {
+      if (appDestroyed) return;
       await Promise.allSettled([
         this.api("/api/settings").then(settings => {
           // The settings page may already have loaded and accepted edits while
@@ -2308,12 +2514,17 @@ function galleryApp(initialSettings = {}) {
       if (this.statusRefreshTimer) {
         window.clearTimeout(this.statusRefreshTimer);
       }
-      const running = !!this.pullStatus?.running || !!this.siteStatus?.running;
+      this.statusRefreshTimer = null;
+      if (appDestroyed || document.hidden) return;
+      const running = !!this.pullStatus?.running || !!this.siteStatus?.running || !!this.pullStatus?.queue?.length;
       const delay = running ? 3000 : 20000;
       this.statusRefreshTimer = window.setTimeout(async () => {
         this.statusRefreshTimer = null;
         try {
           await this.refreshStatus();
+        } catch (_) {
+          // The next poll retries; an unavailable background read must not
+          // leave an unhandled rejection or stall navigation.
         } finally {
           this.scheduleStatusRefresh();
         }
@@ -2349,16 +2560,16 @@ function galleryApp(initialSettings = {}) {
           this.refreshMeta().catch(() => {}),
           this.refreshSidebarCounts().catch(() => {}),
         ];
-        if (extras.trash || this.currentView === "trash" || this.lazyLoaded.trash) {
+        if (extras.trash || this.currentView === "trash") {
           tasks.push(this.refreshTrash().catch(() => {}));
         }
-        if (extras.tasks || this.currentView === "tasks" || this.lazyLoaded.tasks) {
+        if (extras.tasks || this.currentView === "tasks") {
           tasks.push(this.refreshTasks().catch(() => {}));
         }
-        if (extras.recentUpdates || this.currentView === "recent-updates" || this.lazyLoaded.recentUpdates) {
+        if (extras.recentUpdates || this.currentView === "recent-updates") {
           tasks.push(this.refreshRecentUpdates().catch(() => {}));
         }
-        if (this.currentView === "duplicates" || this.lazyLoaded.duplicates) {
+        if (this.currentView === "duplicates") {
           tasks.push(this.refreshDuplicates().catch(() => {}));
         }
         Promise.all(tasks).catch(() => {});
@@ -3041,7 +3252,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     fadeContent(element, from = 0.35) {
-      if (!element?.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || this.resolvedPerformanceMode === 'low') return null;
+      if (!element?.animate || document.hidden || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || this.resolvedPerformanceMode === 'low') return null;
       try {
         const animation = element.animate([{ opacity: from }, { opacity: 1 }], { duration: 180, easing: 'ease-out' });
         animation.finished?.catch(() => {});
@@ -3905,7 +4116,7 @@ function galleryApp(initialSettings = {}) {
       this.currentView = "duplicates";
       this.closeSidebarDrawer();
       this.scrollViewTop();
-      this.refreshDuplicates();
+      this.refreshDuplicates().catch(() => {});
     },
 
     openLogs() {
@@ -4320,7 +4531,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     videoFeedMotionPreference() {
-      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return 'none';
+      if (document.hidden || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return 'none';
       return this.performanceMode === 'low' || document.documentElement?.dataset?.performanceMode === 'low'
         ? 'fade' : 'slide';
     },
@@ -4409,10 +4620,11 @@ function galleryApp(initialSettings = {}) {
       pending.committing = true;
       window.clearTimeout(this.videoFeedReadyTimer);
       this.videoFeedReadyTimer = null;
-      const motion = this.videoFeedMotionPreference();
+      let motion = this.videoFeedMotionPreference();
       this.videoFeedSwitching = motion !== 'none';
       if (motion !== 'none') await new Promise(resolve => window.setTimeout(resolve, 70));
       if (pending.token !== this.videoFeedToken || this.videoFeedPending !== pending || !this.videoNote.open) return;
+      motion = this.videoFeedMotionPreference();
       const current = this.currentVideoNotePlayer();
       this.videoFeedMotionFromY = motion === 'slide' ? this.videoFeedPlayerOffset(current) : 0;
       this.videoFeedDragY = 0;
@@ -4431,7 +4643,12 @@ function galleryApp(initialSettings = {}) {
       if (pending.token !== this.videoFeedToken || !this.videoNote.open) return;
       this.videoFeedSwitching = false;
       if (motion === 'none') this.videoFeed.busy = false;
-      this.startVideoNote();
+      if (!document.hidden) this.startVideoNote();
+      if (this.videoFeedMotionToken !== pending.token) return;
+      if (document.hidden || this.videoFeedMotionPreference() !== motion) {
+        this.finishVideoFeedMotion(pending.token);
+        return;
+      }
       if (this.narrowViewport) this.showVideoFeedHint();
       window.clearTimeout(this.videoFeedRetireTimer);
       // Keep both keyed players until the slide ends; the timeout also covers
@@ -4673,7 +4890,7 @@ function galleryApp(initialSettings = {}) {
 
     startVideoNote() {
       const video = this.currentVideoNotePlayer();
-      if (!video || !this.videoNote.open) return;
+      if (!video || !this.videoNote.open || document.hidden || appDestroyed) return;
       const configuredVolume = Number(this.settings?.video_default_volume);
       const volumePercent = Number.isFinite(configuredVolume) ? configuredVolume : 0;
       const volume = Math.max(0, Math.min(100, volumePercent)) / 100;
@@ -6313,6 +6530,8 @@ function galleryApp(initialSettings = {}) {
       if (this.viewerSwitchTimer) {
         window.clearTimeout(this.viewerSwitchTimer);
       }
+      if (document.hidden || this.resolvedPerformanceMode === "low"
+          || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
       const token = this.viewerToken;
       this.$nextTick(() => {
         if (!this.viewer.open || token !== this.viewerToken) return;
@@ -6707,7 +6926,8 @@ function galleryApp(initialSettings = {}) {
       this.$nextTick(() => {
         if (this.viewerSwipeFinish !== finish) return;
         try {
-          if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+          if (!document.hidden && this.resolvedPerformanceMode !== "low"
+              && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
             const current = document.querySelector(".viewer-current-frame");
             const next = document.querySelector(`.viewer-stage-neighbor[data-neighbor="${direction}"]`);
             if (current?.animate && next?.animate) {
@@ -6750,20 +6970,44 @@ function galleryApp(initialSettings = {}) {
       this.viewerEdgeCancel = null;
     },
 
+    viewerRenderedOffsetY() {
+      const media = this.viewerVisibleMedia();
+      const transform = media && window.getComputedStyle?.(media)?.transform;
+      const match = transform?.match(/^matrix(3d)?\(([^)]+)\)$/);
+      if (!match) return this.viewerOffsetY;
+      const values = match[2].split(",").map(Number);
+      const offset = values[match[1] ? 13 : 5];
+      return Number.isFinite(offset) ? offset : this.viewerOffsetY;
+    },
+
     springViewerEdge() {
-      const offset = this.viewerOffsetY;
+      const offset = this.viewerEdgeCancel ? this.viewerRenderedOffsetY() : this.viewerOffsetY;
+      this.cancelViewerEdgeBounce();
       this.viewerOffsetX = 0;
       this.viewerOffsetY = 0;
       this.viewerTransitionEnabled = true;
-      if (!offset || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-      const animations = Array.from(document.querySelectorAll(
-        ".viewer-stage-image, .viewer-stage-preview, .viewer-stage-handoff, .viewer-video, .viewer-video-frame",
-      )).filter(node => typeof node.animate === "function").map(node => node.animate([
-        { transform: `translate3d(0, ${offset}px, 0) scale(1)`, offset: 0 },
-        { transform: `translate3d(0, ${-offset * 0.12}px, 0) scale(1)`, offset: 0.65 },
-        { transform: "translate3d(0, 0, 0) scale(1)", offset: 1 },
-      ], { duration: 460, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" }));
-      const cancel = () => animations.forEach(animation => animation.cancel());
+      if (!offset || document.hidden || this.resolvedPerformanceMode === "low"
+          || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+      const animations = [];
+      const cancel = () => animations.forEach(animation => {
+        animation.finished?.catch?.(() => {});
+        try { animation.cancel(); } catch (_) {}
+      });
+      try {
+        for (const node of document.querySelectorAll(
+          ".viewer-stage-image, .viewer-stage-preview, .viewer-stage-handoff, .viewer-video, .viewer-video-frame",
+        )) {
+          if (typeof node.animate !== "function") continue;
+          animations.push(node.animate([
+            { transform: `translate3d(0, ${offset}px, 0) scale(1)`, offset: 0 },
+            { transform: `translate3d(0, ${-offset * 0.12}px, 0) scale(1)`, offset: 0.65 },
+            { transform: "translate3d(0, 0, 0) scale(1)", offset: 1 },
+          ], { duration: 460, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" }));
+        }
+      } catch (_) {
+        cancel();
+        return;
+      }
       this.viewerEdgeCancel = cancel;
       if (animations.length) animations.at(-1).onfinish = () => {
         if (this.viewerEdgeCancel === cancel) this.viewerEdgeCancel = null;
@@ -6890,8 +7134,10 @@ function galleryApp(initialSettings = {}) {
 
     viewerPointerDown(event) {
       if (this.viewerSwipeFinish) this.viewerSwipeFinish();
+      const springOffset = this.viewerEdgeCancel && this.viewerZoom <= 1.02 ? this.viewerRenderedOffsetY() : null;
       this.cancelViewerEdgeBounce();
       if (event.pointerType === "mouse" && event.button !== 0) return;
+      if (springOffset !== null) this.viewerOffsetY = springOffset;
       if (event.currentTarget?.setPointerCapture) {
         event.currentTarget.setPointerCapture(event.pointerId);
       }
@@ -6957,9 +7203,10 @@ function galleryApp(initialSettings = {}) {
       this.viewerVerticalDragging = this.viewerGesture.dismissAxis === "vertical";
       this.viewerOffsetX = this.viewerGesture.dismissAxis === "vertical" ? 0
         : deltaX * (this.viewerGesture.dismissAxis === "horizontal" && deltaX > 0 ? 0.65 : 0.35);
-      const canMove = deltaY < 0 ? this.canShowNextPair() : this.canShowPreviousPair();
+      const dragY = this.viewerGesture.startOffsetY + deltaY;
+      const canMove = dragY < 0 ? this.canShowNextPair() : this.canShowPreviousPair();
       this.viewerOffsetY = this.viewerGesture.dismissAxis === "vertical"
-        ? (canMove ? deltaY : this.viewerEdgeOffset(deltaY)) : deltaY * 0.25;
+        ? (canMove ? dragY : this.viewerGesture.startOffsetY + this.viewerEdgeOffset(deltaY)) : deltaY * 0.25;
     },
 
     viewerPointerUp(event) {
@@ -7043,30 +7290,166 @@ function galleryApp(initialSettings = {}) {
       });
     },
 
-    async refreshDuplicates(force = false) {
-      if (this.duplicateLoading) {
-        return;
-      }
+    scheduleDuplicateRefresh() {
+      window.clearTimeout(this.duplicatePollTimer);
+      this.duplicatePollTimer = null;
+      if (appDestroyed || document.hidden || this.currentView !== "duplicates"
+          || (!this.duplicateScanning && !this.duplicateScanQueued)) return;
+      this.duplicatePollTimer = window.setTimeout(() => {
+        this.duplicatePollTimer = null;
+        this.refreshDuplicates().catch(() => {});
+      }, this.duplicateScanQueued ? 4000 : 2000);
+    },
+
+    invalidateDuplicateReads() {
+      duplicateRequestToken += 1;
+      duplicateFetchController?.abort();
+      duplicateFetchController = null;
+      duplicateMemberTokens.clear();
+      this.duplicateLoading = false;
+      this.duplicateGroupLoading = {};
+    },
+
+    async refreshDuplicates(force = false, offset = this.duplicateOffset) {
+      if (appDestroyed || this.duplicateLoading) return;
+      const token = ++duplicateRequestToken;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      duplicateFetchController = controller;
       this.duplicateLoading = true;
+      this.duplicateError = "";
       try {
-        const payload = await this.api(force ? "/api/duplicates/items?force=true" : "/api/duplicates/items");
+        let nextOffset = force ? 0 : Math.max(0, Number(offset) || 0);
+        const readPage = async (forceScan = false) => {
+          const params = new URLSearchParams({ limit: String(this.duplicatePageSize), offset: String(nextOffset) });
+          if (forceScan) params.set("force", "true");
+          return this.api(`/api/duplicates/items?${params}`, { signal: controller?.signal });
+        };
+        let payload = await readPage(force);
+        if (token !== duplicateRequestToken || appDestroyed) return;
+        const generation = payload.cache_generation || payload.cache_updated_at || null;
+        // A rebuilt cache has a new order. Never show an old page cursor as if
+        // it still referred to the same result window.
+        if (nextOffset > 0 && this.duplicateGeneration && generation !== this.duplicateGeneration) {
+          nextOffset = 0;
+          payload = await readPage();
+        } else if (nextOffset > 0 && !(payload.items || []).length && Number(payload.active_total) > 0) {
+          nextOffset = Math.floor((Number(payload.active_total) - 1) / this.duplicatePageSize) * this.duplicatePageSize;
+          payload = await readPage();
+        }
+        if (token !== duplicateRequestToken || appDestroyed) return;
         this.applyDuplicatePayload(payload);
+        if (force) this.scheduleStatusRefresh();
+      } catch (error) {
+        if (token !== duplicateRequestToken || appDestroyed) return;
+        this.duplicateError = error.message || "读取检测结果失败，请重试";
+        throw error;
       } finally {
-        this.duplicateLoading = false;
+        if (token === duplicateRequestToken) {
+          duplicateFetchController = null;
+          this.duplicateLoading = false;
+          this.scheduleDuplicateRefresh();
+        }
+      }
+    },
+
+    async changeDuplicatePage(direction) {
+      if (this.duplicateLoading || (direction < 0 ? this.duplicateOffset <= 0 : !this.duplicateHasMore)) return;
+      const nextOffset = Math.max(0, this.duplicateOffset + Math.sign(direction) * this.duplicatePageSize);
+      try {
+        await this.refreshDuplicates(false, nextOffset);
+        if (!this.duplicateError && this.currentView === "duplicates") this.scrollViewTop();
+      } catch (_) { /* Keep the current result page visible and retryable. */ }
+    },
+
+    duplicateMemberTotal(group) {
+      return Math.max(group?.items?.length || 0, Number(group?.group_items_total ?? group?.post_count) || 0);
+    },
+
+    duplicateMemberPageSize(group) {
+      return Math.max(1, Math.min(8, Number(group?.group_items_limit) || 8));
+    },
+
+    async changeDuplicateMemberPage(group, direction) {
+      const signature = group?.signature;
+      if (!signature || this.duplicateGroupLoading[signature]) return;
+      const currentOffset = Math.max(0, Number(group.group_items_offset) || 0);
+      const limit = this.duplicateMemberPageSize(group);
+      const nextOffset = Math.max(0, currentOffset + Math.sign(direction) * limit);
+      if (nextOffset === currentOffset || nextOffset >= this.duplicateMemberTotal(group)) return;
+      const token = ++duplicateMemberRequestId;
+      duplicateMemberTokens.set(signature, token);
+      const generation = this.duplicateGeneration;
+      this.duplicateGroupLoading = { ...this.duplicateGroupLoading, [signature]: true };
+      this.duplicateGroupErrors = { ...this.duplicateGroupErrors, [signature]: "" };
+      try {
+        const payload = await this.api(`/api/duplicates/groups/${encodeURIComponent(signature)}?limit=${limit}&offset=${nextOffset}`);
+        if (appDestroyed || duplicateMemberTokens.get(signature) !== token || generation !== this.duplicateGeneration) return;
+        if (payload.cache_generation && payload.cache_generation !== generation) {
+          this.invalidateDuplicateReads();
+          await this.refreshDuplicates(false, 0);
+          return;
+        }
+        this.duplicateGroups = this.duplicateGroups.map(current => current.signature === signature ? {
+          ...current, items: (payload.items || []).slice(0, limit), group_items_offset: Number(payload.offset) || 0,
+          group_items_limit: limit,
+          group_items_total: Number(payload.group_items_total ?? payload.total) || this.duplicateMemberTotal(current),
+          group_items_truncated: Number(payload.group_items_total ?? payload.total) > (payload.items || []).length,
+        } : current);
+        if (this.currentView === "duplicates") this.$nextTick(() => {
+          document.querySelector(`[data-duplicate-signature="${this.cssEscape(signature)}"]`)?.scrollIntoView?.({ block: "start", behavior: "instant" });
+        });
+      } catch (error) {
+        if (duplicateMemberTokens.get(signature) === token && generation === this.duplicateGeneration) {
+          this.duplicateGroupErrors = { ...this.duplicateGroupErrors, [signature]: error.message || "读取贴文失败，请重试" };
+        }
+      } finally {
+        if (duplicateMemberTokens.get(signature) === token) {
+          this.duplicateGroupLoading = { ...this.duplicateGroupLoading, [signature]: false };
+        }
       }
     },
 
     applyDuplicatePayload(payload) {
-      this.duplicateGroups = payload?.items || [];
+      const generation = payload?.cache_generation || payload?.cache_updated_at || null;
+      const previousGroups = generation === this.duplicateGeneration
+        ? new Map(this.duplicateGroups.map(group => [group.signature, group])) : new Map();
+      this.duplicateGroups = (payload?.items || []).map(group => {
+        const previous = previousGroups.get(group.signature);
+        const limit = this.duplicateMemberPageSize(group);
+        const bounded = { ...group, items: (group.items || []).slice(0, limit), group_items_limit: limit };
+        return previous?.group_items_offset ? { ...bounded, items: previous.items,
+          group_items_offset: previous.group_items_offset, group_items_total: previous.group_items_total,
+          group_items_truncated: previous.group_items_truncated } : bounded;
+      });
+      this.duplicateOffset = Math.max(0, Number(payload?.offset) || 0);
+      this.duplicateTotal = Math.max(0, Number(payload?.total ?? payload?.active_total) || 0);
+      this.duplicateHasMore = !!payload?.has_more;
+      if (generation !== this.duplicateGeneration) {
+        duplicateMemberTokens.clear();
+        this.duplicateGroupLoading = {};
+        this.duplicateGroupErrors = {};
+      }
+      this.duplicateGeneration = generation;
+      this.duplicateScanning = !!payload?.scanning;
+      this.duplicateScanQueued = !!payload?.scan_queued;
+      this.duplicateError = payload?.scan_error || "";
       this.duplicateImageThreshold = Math.max(1, Number(payload?.image_threshold) || 2);
       this.duplicateHasCache = !!payload?.has_cache;
       this.duplicateCacheStale = !!payload?.cache_stale;
       this.duplicateCacheUpdatedAt = payload?.cache_updated_at || null;
-      this.sidebarCounts = { ...this.sidebarCounts, duplicates: Number(payload?.active_total) || 0 };
+      this.sidebarCounts = { ...this.sidebarCounts, duplicates: Math.max(0, Number(payload?.active_total ?? this.duplicateTotal) || 0) };
       this.lazyLoaded.duplicates = true;
       const signatures = new Set(this.duplicateGroups.map((group) => group.signature));
+      for (const signature of duplicateMemberTokens.keys()) {
+        if (!signatures.has(signature)) duplicateMemberTokens.delete(signature);
+      }
+      this.duplicateGroupLoading = Object.fromEntries(Object.entries(this.duplicateGroupLoading).filter(([signature]) => signatures.has(signature)));
+      this.duplicateGroupErrors = Object.fromEntries(Object.entries(this.duplicateGroupErrors).filter(([signature]) => signatures.has(signature)));
       this.duplicateKeepSelections = Object.fromEntries(
         Object.entries(this.duplicateKeepSelections || {}).filter(([signature]) => signatures.has(signature)),
+      );
+      this.duplicateKeepLabels = Object.fromEntries(
+        Object.entries(this.duplicateKeepLabels || {}).filter(([signature]) => signatures.has(signature)),
       );
       if (this.duplicateIgnoreConfirmSignature && !signatures.has(this.duplicateIgnoreConfirmSignature)) {
         this.duplicateIgnoreConfirmSignature = null;
@@ -7106,6 +7489,29 @@ function galleryApp(initialSettings = {}) {
       return !!this.duplicatePendingActions[this.duplicatePendingKey(kind, signature, suffix)];
     },
 
+    duplicateGroupPending(signature) {
+      return Object.entries(this.duplicatePendingActions).some(([key, pending]) => pending && key.split(":")[1] === String(signature));
+    },
+
+    duplicateMutationSnapshot(signature) {
+      const index = this.duplicateGroups.findIndex(group => group.signature === signature);
+      return { group: this.duplicateGroups[index], index, offset: this.duplicateOffset, generation: this.duplicateGeneration };
+    },
+
+    restoreDuplicateMutation(snapshot) {
+      if (!snapshot?.group || snapshot.offset !== this.duplicateOffset || snapshot.generation !== this.duplicateGeneration) return;
+      const index = this.duplicateGroups.findIndex(group => group.signature === snapshot.group.signature);
+      if (index >= 0) {
+        this.duplicateGroups = this.duplicateGroups.map((group, current) => current === index ? snapshot.group : group);
+      } else {
+        const groups = [...this.duplicateGroups];
+        groups.splice(Math.max(0, Math.min(snapshot.index, groups.length)), 0, snapshot.group);
+        this.duplicateGroups = groups;
+        this.duplicateTotal += 1;
+        this.sidebarCounts = { ...this.sidebarCounts, duplicates: Number(this.sidebarCounts.duplicates || 0) + 1 };
+      }
+    },
+
     setDuplicateActionPending(kind, signature, suffix, pending) {
       const key = this.duplicatePendingKey(kind, signature, suffix);
       const next = { ...(this.duplicatePendingActions || {}) };
@@ -7119,8 +7525,12 @@ function galleryApp(initialSettings = {}) {
 
     removeDuplicateGroupLocally(signature) {
       const normalized = String(signature || "");
+      const removed = (this.duplicateGroups || []).some(group => String(group.signature) === normalized);
       this.duplicateGroups = (this.duplicateGroups || []).filter((group) => String(group.signature) !== normalized);
-      this.sidebarCounts = { ...this.sidebarCounts, duplicates: this.duplicateGroups.length };
+      if (removed) {
+        this.duplicateTotal = Math.max(0, this.duplicateTotal - 1);
+        this.sidebarCounts = { ...this.sidebarCounts, duplicates: Math.max(0, Number(this.sidebarCounts.duplicates || 0) - 1) };
+      }
       this.cancelDuplicateKeep(normalized);
       if (this.duplicateCleanupConfirmSignature === normalized) {
         this.duplicateCleanupConfirmSignature = null;
@@ -7140,7 +7550,8 @@ function galleryApp(initialSettings = {}) {
           continue;
         }
         const items = (group.items || []).filter((item) => !removed.has(String(item.folder_name)));
-        if (items.length < 2) {
+        const postCount = Math.max(0, this.duplicateMemberTotal(group) - ((group.items || []).length - items.length));
+        if (postCount < 2) {
           continue;
         }
         const matches = (group.matches || []).filter(
@@ -7150,30 +7561,41 @@ function galleryApp(initialSettings = {}) {
           ...group,
           items,
           matches,
-          post_count: items.length,
-          matched_image_count: matches.length,
+          post_count: postCount,
+          group_items_total: postCount,
         });
       }
+      const removedGroups = this.duplicateGroups.length - nextGroups.length;
       this.duplicateGroups = nextGroups;
-      this.sidebarCounts = { ...this.sidebarCounts, duplicates: nextGroups.length };
+      this.duplicateTotal = Math.max(0, this.duplicateTotal - removedGroups);
+      this.sidebarCounts = { ...this.sidebarCounts, duplicates: Math.max(0, Number(this.sidebarCounts.duplicates || 0) - removedGroups) };
     },
 
-    applyDuplicateQueueFeedback(result) {
+    taskWasSubmitted(result) {
+      // queued=false means the worker started immediately, not that it finished.
+      return typeof result?.queued === "boolean";
+    },
+
+    applyQueuedTaskFeedback(result) {
+      submittedTaskStatusPending = true;
       const taskCount = Number(result?.sidebar_counts?.counts?.tasks);
       if (Number.isFinite(taskCount)) {
         this.sidebarCounts = { ...this.sidebarCounts, tasks: taskCount };
       }
       this.scheduleIdleWork(() => this.refreshTasks().catch(() => {}), 120);
+      this.refreshStatus().catch(() => {}).finally(() => this.scheduleStatusRefresh());
+      this.scheduleStatusRefresh();
     },
 
     selectDuplicateKeep(group, item) {
-      if (!group?.signature || !item?.folder_name) {
+      if (!group?.signature || !item?.folder_name || this.duplicateGroupPending(group.signature)) {
         return;
       }
       this.duplicateKeepSelections = {
         ...this.duplicateKeepSelections,
         [String(group.signature)]: String(item.folder_name),
       };
+      this.duplicateKeepLabels = { ...this.duplicateKeepLabels, [String(group.signature)]: String(item.title || item.folder_name) };
       this.duplicateCleanupConfirmSignature = null;
       this.duplicateIgnoreConfirmSignature = null;
     },
@@ -7182,6 +7604,9 @@ function galleryApp(initialSettings = {}) {
       const next = { ...this.duplicateKeepSelections };
       delete next[String(signature)];
       this.duplicateKeepSelections = next;
+      const labels = { ...this.duplicateKeepLabels };
+      delete labels[String(signature)];
+      this.duplicateKeepLabels = labels;
     },
 
     askIgnoreDuplicate(signature) {
@@ -7205,16 +7630,15 @@ function galleryApp(initialSettings = {}) {
     async confirmCleanupDuplicate(group) {
       const signature = String(group?.signature || "");
       const candidateCount = Math.max(0, Number(group?.cleanup_candidate_count) || 0);
-      if (!signature || !candidateCount || this.duplicateCleanupConfirmSignature !== signature || this.duplicateActionPending("cleanup", signature)) {
+      if (!signature || !candidateCount || this.duplicateCleanupConfirmSignature !== signature || this.duplicateGroupPending(signature)) {
         return;
       }
-      const previousGroups = [...(this.duplicateGroups || [])];
-      const previousDuplicateCount = Number(this.sidebarCounts.duplicates || 0);
+      const snapshot = this.duplicateMutationSnapshot(signature);
+      this.invalidateDuplicateReads();
       const affectedFolders = (group.items || []).map((item) => String(item.folder_name));
       this.setDuplicateActionPending("cleanup", signature, "", true);
       this.duplicateCleanupConfirmSignature = null;
       this.removeDuplicateGroupLocally(signature);
-      this.notify("info", "已提交删除", "");
       try {
         const result = await this.api(`/api/duplicates/${encodeURIComponent(signature)}/cleanup`, {
           method: "POST",
@@ -7224,10 +7648,10 @@ function galleryApp(initialSettings = {}) {
           this.invalidateDetailCache(folderName);
         }
         this.clearLocalGalleryCaches();
-        this.applyDuplicateQueueFeedback(result);
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "删除任务已提交", result.message || "");
       } catch (error) {
-        this.duplicateGroups = previousGroups;
-        this.sidebarCounts = { ...this.sidebarCounts, duplicates: previousDuplicateCount };
+        this.restoreDuplicateMutation(snapshot);
         this.notify("error", "清理失败", error.message || "请稍后重试。");
       } finally {
         this.setDuplicateActionPending("cleanup", signature, "", false);
@@ -7236,7 +7660,7 @@ function galleryApp(initialSettings = {}) {
 
     async confirmIgnoreDuplicate(group) {
       const signature = String(group?.signature || "");
-      if (!signature || this.duplicateIgnoreConfirmSignature !== signature || this.duplicateActionPending("ignore", signature)) {
+      if (!signature || this.duplicateIgnoreConfirmSignature !== signature || this.duplicateGroupPending(signature)) {
         return;
       }
       this.setDuplicateActionPending("ignore", signature, "", true);
@@ -7246,9 +7670,9 @@ function galleryApp(initialSettings = {}) {
           body: JSON.stringify({ confirmed: true }),
         });
         this.duplicateIgnoreConfirmSignature = null;
-        if (result.duplicates) {
-          this.applyDuplicatePayload(result.duplicates);
-        }
+        this.invalidateDuplicateReads();
+        this.removeDuplicateGroupLocally(signature);
+        await this.refreshDuplicates().catch(() => {});
         if (result.sidebar_counts) {
           this.applySidebarCounts(result.sidebar_counts);
         }
@@ -7263,34 +7687,27 @@ function galleryApp(initialSettings = {}) {
     async resolveDuplicateGroup(group) {
       const signature = String(group?.signature || "");
       const keepFolderName = this.duplicateKeepSelection(signature);
-      if (!signature || !keepFolderName || this.duplicateActionPending("resolve", signature)) {
+      if (!signature || !keepFolderName || this.duplicateGroupPending(signature)) {
         return;
       }
-      const previousGroups = [...(this.duplicateGroups || [])];
-      const previousDuplicateCount = Number(this.sidebarCounts.duplicates || 0);
-      const previousGallery = { ...this.gallery, items: [...(this.gallery.items || [])] };
-      const previousRecentUpdates = this.cloneRecentUpdates();
-      const previousRecentUpdateDisclosure = this.cloneRecentUpdateDisclosure();
+      const snapshot = this.duplicateMutationSnapshot(signature);
+      this.invalidateDuplicateReads();
       const removedFolders = (group.items || [])
         .map((item) => String(item.folder_name))
         .filter((folderName) => folderName !== keepFolderName);
       this.setDuplicateActionPending("resolve", signature, "", true);
       this.removeDuplicateGroupLocally(signature);
-      this.removeFoldersFromLocalGallery(removedFolders);
-      this.notify("info", "已提交删除", "");
       try {
         const result = await this.api(`/api/duplicates/${encodeURIComponent(signature)}/resolve`, {
           method: "POST",
           body: JSON.stringify({ keep_folder_name: keepFolderName, confirmed: true }),
         });
         this.cancelDuplicateKeep(signature);
-        this.applyDuplicateQueueFeedback(result);
+        this.removeFoldersFromLocalGallery(removedFolders);
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "删除任务已提交", result.message || "");
       } catch (error) {
-        this.duplicateGroups = previousGroups;
-        this.sidebarCounts = { ...this.sidebarCounts, duplicates: previousDuplicateCount };
-        this.gallery = previousGallery;
-        this.recentUpdates = previousRecentUpdates;
-        this.restoreRecentUpdateDisclosure(previousRecentUpdateDisclosure);
+        this.restoreDuplicateMutation(snapshot);
         this.clearLocalGalleryCaches();
         this.notify("error", "重复内容处理失败", error.message || "请稍后重试。");
       } finally {
@@ -7301,29 +7718,22 @@ function galleryApp(initialSettings = {}) {
     async deleteDuplicateFolder(group, item) {
       const signature = String(group?.signature || "");
       const folderName = String(item?.folder_name || "");
-      if (!signature || !folderName || this.duplicateActionPending("trash", signature, folderName)) {
+      if (!signature || !folderName || this.duplicateGroupPending(signature)) {
         return;
       }
-      const previousGroups = [...(this.duplicateGroups || [])];
-      const previousDuplicateCount = Number(this.sidebarCounts.duplicates || 0);
-      const previousGallery = { ...this.gallery, items: [...(this.gallery.items || [])] };
-      const previousRecentUpdates = this.cloneRecentUpdates();
-      const previousRecentUpdateDisclosure = this.cloneRecentUpdateDisclosure();
+      const snapshot = this.duplicateMutationSnapshot(signature);
+      this.invalidateDuplicateReads();
       this.setDuplicateActionPending("trash", signature, folderName, true);
       this.removeDuplicateFoldersLocally(signature, [folderName]);
-      this.removeFoldersFromLocalGallery([folderName]);
-      this.notify("info", "已提交删除", "");
       try {
         const result = await this.api(`/api/duplicates/${encodeURIComponent(signature)}/folders/${encodeURIComponent(folderName)}/trash`, {
           method: "POST",
         });
-        this.applyDuplicateQueueFeedback(result);
+        this.removeFoldersFromLocalGallery([folderName]);
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "删除任务已提交", result.message || "");
       } catch (error) {
-        this.duplicateGroups = previousGroups;
-        this.sidebarCounts = { ...this.sidebarCounts, duplicates: previousDuplicateCount };
-        this.gallery = previousGallery;
-        this.recentUpdates = previousRecentUpdates;
-        this.restoreRecentUpdateDisclosure(previousRecentUpdateDisclosure);
+        this.restoreDuplicateMutation(snapshot);
         this.clearLocalGalleryCaches();
         this.notify("error", "删除失败", error.message || "请稍后重试。");
       } finally {
@@ -7662,9 +8072,8 @@ function galleryApp(initialSettings = {}) {
         lines.push("", "量化统计：");
         counters.forEach((item) => lines.push(`${item.label}：${item.value}`));
       }
-      if (Array.isArray(stats.added_items) && stats.added_items.length) {
-        lines.push("", `本次新增：${stats.added_items.length} 条`);
-      }
+      const addedCount = Number(stats.added_items_total) || stats.added_items?.length || 0;
+      if (addedCount) lines.push("", `本次新增：${addedCount} 条`);
       if (Array.isArray(stats.resolution_diagnostics) && stats.resolution_diagnostics.length) {
         lines.push("", "解析诊断：", this.formatInspectorJson(stats.resolution_diagnostics));
       }
@@ -7779,7 +8188,8 @@ function galleryApp(initialSettings = {}) {
         open: true,
         title: "本次新增内容",
         subtitle: this.pullStatus.message || "当前任务",
-        body: this.formatAddedItems(items),
+        body: this.formatAddedItems(items) + (Number(this.pullStatus?.stats?.added_items_total) > items.length
+          ? `\n\n共 ${this.pullStatus.stats.added_items_total} 条，当前显示最近 ${items.length} 条；完整记录可在任务结束后打开任务详情。` : ""),
       };
       this.taskInspectorLoading = false;
       this.syncBodyLock();
@@ -7903,11 +8313,13 @@ function galleryApp(initialSettings = {}) {
     },
 
     taskHasAddedItems(item) {
-      return Array.isArray(item?.details?.added_items) && item.details.added_items.length > 0;
+      return Number(item?.details?.added_items_total || item?.added_items_total) > 0
+        || (Array.isArray(item?.details?.added_items) && item.details.added_items.length > 0);
     },
 
     currentTaskHasAddedItems() {
-      return Array.isArray(this.pullStatus?.stats?.added_items) && this.pullStatus.stats.added_items.length > 0;
+      return Number(this.pullStatus?.stats?.added_items_total) > 0
+        || (Array.isArray(this.pullStatus?.stats?.added_items) && this.pullStatus.stats.added_items.length > 0);
     },
 
     taskModeLabel(mode) {
@@ -7932,9 +8344,15 @@ function galleryApp(initialSettings = {}) {
         "livephoto-manual": "确认实况配对",
         "site-validate": "站点校验",
         "storage-cleanup": "存储清理",
+        "storage-stats": "存储统计",
+        "file-cleanup": "文件清理",
+        clear: "清空内容",
+        unsubscribe: "退订并删除",
+        restore: "恢复内容",
         icons: "图标刷新",
         "subscription-icons": "动态图标",
         "site-icons": "站点图标",
+        "duplicate-scan": "重复内容检测",
         "duplicate-trash": "重复贴文删除",
         "xhs-unlike": "小红书取消点赞",
         "duplicate-resolve": "仅保留贴文",
@@ -8497,19 +8915,20 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.cancelSubscriptionDelete();
-      const previousSubscriptions = [...(this.subscriptions || [])];
-      const previousSelected = [...(this.selectedSubscriptionUids || [])];
-      this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((item) => item !== String(uid));
-      this.subscriptions = (this.subscriptions || []).filter((item) => String(item.uid) !== String(uid));
-      this.notify("info", "正在退订", "页面已先更新，后台正在删除相关内容。");
+      this.notify("info", "正在提交退订任务", "");
       try {
         const result = await this.api(`/api/subscriptions/${encodeURIComponent(uid)}`, { method: "DELETE" });
-        await Promise.all([this.loadSubscriptions(), this.refreshMeta(), this.refreshGallery(true), this.refreshTrash()]);
-        this.notify("success", "已退订", result.message);
+        if (this.taskWasSubmitted(result)) {
+          this.applyQueuedTaskFeedback(result);
+          this.notify("info", "退订任务已提交", result.message || "完成后更新订阅列表，可在任务页面查看进度。");
+        } else {
+          this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((item) => item !== String(uid));
+          this.subscriptions = (this.subscriptions || []).filter((item) => String(item.uid) !== String(uid));
+          await Promise.allSettled([this.loadSubscriptions(), this.refreshMeta(), this.refreshGalleryAfterTask()]);
+          this.notify("success", "已退订", result.message);
+        }
       } catch (error) {
-        this.subscriptions = previousSubscriptions;
-        this.selectedSubscriptionUids = previousSelected;
-        this.notify("error", "退订失败", error.message || "订阅列表已恢复。");
+        this.notify("error", "退订提交失败", error.message || "请稍后重试。");
       }
     },
 
@@ -8683,17 +9102,29 @@ function galleryApp(initialSettings = {}) {
       if (!normalized || this.queuedCancelConfirmId !== normalized) {
         return;
       }
-      const previousQueue = [...(this.queuedTasks || [])];
+      const index = (this.queuedTasks || []).findIndex(item => Number(item.queue_id) === normalized);
+      const previousItem = this.queuedTasks[index];
+      const requestToken = panelRequestTokens.tasks || 0;
       this.queuedCancelConfirmId = null;
       this.queuedTasks = (this.queuedTasks || []).filter((item) => Number(item.queue_id) !== normalized);
       this.notify("info", "正在撤销排队任务", "页面已先更新，后台正在处理。");
       try {
         const result = await this.api(`/api/tasks/queue/${normalized}/cancel`, { method: "POST" });
-        await Promise.all([this.refreshTasks(), this.refreshReview(), this.refreshStatus()]);
+        await Promise.allSettled([
+          this.refreshTasks(), this.refreshStatus(),
+          this.currentView === "review" ? this.refreshReview() : Promise.resolve(),
+          this.currentView === "trash" ? this.refreshTrash() : Promise.resolve(),
+        ]);
         this.notify("success", "已撤销排队任务", result.message);
       } catch (error) {
-        this.queuedTasks = previousQueue;
-        this.notify("error", "撤销失败", error.message || "排队任务已恢复。");
+        if (previousItem && requestToken === (panelRequestTokens.tasks || 0)
+            && !this.queuedTasks.some(item => Number(item.queue_id) === normalized)) {
+          const items = [...this.queuedTasks];
+          items.splice(Math.max(0, Math.min(index, items.length)), 0, previousItem);
+          this.queuedTasks = items;
+        }
+        this.notify("error", "撤销未确认", error.message || "请刷新任务状态后重试。");
+        this.refreshTasks().catch(() => {});
       }
     },
 
@@ -8704,17 +9135,25 @@ function galleryApp(initialSettings = {}) {
       }
       return (item?.status === "failed" || (["partial", "cancelled"].includes(item?.status)
         && ["xhs-sync", "xhs-verify", "xhs-authors", "livephoto-check", "livephoto-repair", "livephoto-repair-errors",
-          "livephoto-manual"].includes(item?.task_type))) && !!item?.details?.retry_action?.kind;
+          "livephoto-manual", "file-cleanup", "restore"].includes(item?.task_type))) && !!item?.details?.retry_action?.kind;
     },
 
     async retryTask(item) {
-      if (!this.canRetryTask(item)) {
+      if (!this.canRetryTask(item) || this.taskRetryPending[item.id]) {
         return;
       }
-      this.notify("info", "正在重试任务", `任务 #${item.id} 已开始重新提交。`);
-      const result = await this.api(`/api/tasks/${item.id}/retry`, { method: "POST" });
-      await Promise.all([this.refreshTasks(), this.refreshStatus(), this.refreshReview()]);
-      this.notify("info", "任务已重新提交", result.message);
+      this.taskRetryPending = { ...this.taskRetryPending, [item.id]: true };
+      try {
+        const result = await this.api(`/api/tasks/${item.id}/retry`, { method: "POST" });
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "任务已重新提交", result.message);
+      } catch (error) {
+        this.notify("error", "重试提交失败", error.message || "请检查连接后重试。");
+      } finally {
+        const pending = { ...this.taskRetryPending };
+        delete pending[item.id];
+        this.taskRetryPending = pending;
+      }
     },
 
     reviewApproveLabel(item) {
@@ -8932,6 +9371,13 @@ function galleryApp(initialSettings = {}) {
         const endpoint = force ? "/api/settings/storage-stats/refresh" : "/api/settings/storage-stats";
         const result = await this.api(endpoint, { method: force ? "POST" : "GET" });
         this.storageStats = result.stats || {};
+        if (force && this.taskWasSubmitted(result)) {
+          this.storageStatsQueued = true;
+          this.applyQueuedTaskFeedback(result);
+          this.notify("info", "统计任务已提交", result.message || "完成后更新统计数据，可在任务页面查看进度。");
+        }
+      } catch (error) {
+        this.notify("error", force ? "统计提交失败" : "统计读取失败", error.message || "请稍后重试。");
       } finally {
         this.storageStatsLoading = false;
       }
@@ -9545,57 +9991,62 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmClearAllData() {
-      if (this.clearDataConfirmStep < 3) {
+      if (this.clearDataConfirmStep < 3 || this.clearDataSubmitting) {
         return;
       }
-      const previousState = {
-        gallery: {
-          ...this.gallery,
-          items: [...(this.gallery.items || [])],
-        },
-        reviewItems: [...(this.reviewItems || [])],
-        logs: [...(this.logs || [])],
-        taskRuns: [...(this.taskRuns || [])],
-        queuedTasks: [...(this.queuedTasks || [])],
-        trashItems: [...(this.trashItems || [])],
-        recentUpdates: this.cloneRecentUpdates(),
-        recentUpdateDisclosure: this.cloneRecentUpdateDisclosure(),
-      };
+      this.clearDataSubmitting = true;
       this.clearDataConfirmStep = 0;
+      try {
+        const result = await this.api("/api/settings/clear-data", { method: "POST" });
+        this.clearLocalGalleryCaches();
+        if (this.taskWasSubmitted(result)) {
+          this.applyQueuedTaskFeedback(result);
+          this.notify("info", "清空任务已提交", result.message || "完成后更新内容，可在任务页面查看进度。");
+        } else {
+          this.applyClearedContent();
+          await Promise.allSettled([this.refreshMeta(), this.refreshStatus()]);
+          this.notify("success", "内容已清空", result.message);
+        }
+      } catch (error) {
+        this.notify("error", "清空提交失败", error.message || "请稍后重试。");
+      } finally {
+        this.clearDataSubmitting = false;
+      }
+    },
+
+    applyClearedContent() {
       this.closeGalleryLayers();
       this.clearLocalGalleryCaches();
+      this.galleryRequestId += 1;
+      this.galleryRenderToken += 1;
+      galleryFetchController?.abort();
+      this.cancelGalleryBatchWork();
+      this.galleryLoading = false;
+      this.galleryHasLocalEdits = false;
       this.gallery = { ...this.gallery, items: [], total: 0, page: 1 };
       this.reviewItems = [];
       this.logs = [];
       this.taskRuns = [];
       this.queuedTasks = [];
       this.trashItems = [];
+      this.duplicateGroups = [];
+      this.invalidateDuplicateReads();
+      this.duplicateKeepSelections = {};
+      this.duplicateKeepLabels = {};
+      this.duplicateGroupLoading = {};
+      this.duplicateGroupErrors = {};
+      this.duplicateTotal = 0;
+      this.duplicateOffset = 0;
+      this.duplicateHasMore = false;
+      for (const key of ["review", "logs", "tasks", "trash"]) {
+        panelRequestTokens[key] = (panelRequestTokens[key] || 0) + 1;
+        this.panelLoading = { ...this.panelLoading, [key]: false };
+      }
+      this.recentUpdatesRequestId += 1;
+      this.recentUpdatesLoading = false;
+      this.recentUpdatesPendingRefresh = false;
       this.resetRecentUpdateDisclosure();
       this.recentUpdates = { groups: [], total_groups: 0, total_items: 0 };
-      this.notify("info", "正在清空全部内容", "页面已先清空，后台正在处理。");
-      try {
-        const result = await this.api("/api/settings/clear-data", { method: "POST" });
-        await Promise.all([
-          this.refreshMeta(),
-          this.refreshGallery(true),
-          this.refreshReview(),
-          this.refreshLogs(),
-          this.refreshTasks(),
-          this.refreshTrash(),
-          this.refreshStatus(),
-        ]);
-        this.notify("success", "内容已清空", result.message);
-      } catch (error) {
-        this.gallery = previousState.gallery;
-        this.reviewItems = previousState.reviewItems;
-        this.logs = previousState.logs;
-        this.taskRuns = previousState.taskRuns;
-        this.queuedTasks = previousState.queuedTasks;
-        this.trashItems = previousState.trashItems;
-        this.recentUpdates = previousState.recentUpdates;
-        this.restoreRecentUpdateDisclosure(previousState.recentUpdateDisclosure);
-        this.notify("error", "清空失败", error.message || "页面内容已恢复。");
-      }
     },
 
     async pullAllSubscriptions() {
@@ -9642,12 +10093,26 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    async refreshStatus() {
+    refreshStatus() {
+      if (appDestroyed) return Promise.resolve();
+      if (statusRefreshPromise) return statusRefreshPromise;
+      const pending = this.refreshStatusNow();
+      const result = Promise.resolve(pending).finally(() => {
+        if (statusRefreshPromise === result) statusRefreshPromise = null;
+      });
+      statusRefreshPromise = result;
+      return result;
+    },
+
+    async refreshStatusNow() {
       const previousRunning = this.lastRunning;
       const previousTaskId = this.lastTaskId;
       const previousSiteRunning = this.lastSiteRunning;
       const previousSiteTaskId = this.lastSiteTaskId;
       const health = await this.api("/api/health");
+      if (appDestroyed) return;
+      const submittedTask = submittedTaskStatusPending;
+      submittedTaskStatusPending = false;
       this.pullStatus = health.status || {};
       this.siteStatus = health.site_status || {};
       this.siteStats = health.site_stats || {};
@@ -9655,47 +10120,52 @@ function galleryApp(initialSettings = {}) {
       if (health.sidebar_counts) {
         this.applySidebarCounts(health.sidebar_counts);
       }
+      const hadStatus = statusObserved || previousTaskId != null || previousSiteTaskId != null;
+      statusObserved = true;
+      const completed = status => status.last_completed || (
+        status.last_run && !["running", "queued", "pending"].includes(status.last_run.status)
+          && (status.last_run.status || !status.running) ? status.last_run : null
+      );
+      const signature = task => task?.id ? JSON.stringify([task.id, task.status || "", task.finished_at || ""]) : null;
+      const task = completed(this.pullStatus), siteTask = completed(this.siteStatus);
+      const taskSignature = signature(task), siteSignature = signature(siteTask);
+      const taskChanged = hadStatus && !!taskSignature && taskSignature !== completedTaskSignature;
+      const siteChanged = hadStatus && !!siteSignature && siteSignature !== completedSiteTaskSignature;
+      if (taskSignature) completedTaskSignature = taskSignature;
+      if (siteSignature) completedSiteTaskSignature = siteSignature;
       const currentTaskId = this.pullStatus.last_run?.id || null;
       const currentSiteTaskId = this.siteStatus.last_run?.id || null;
       this.lastRunning = !!this.pullStatus.running;
       this.lastTaskId = currentTaskId;
       this.lastSiteRunning = !!this.siteStatus.running;
       this.lastSiteTaskId = currentSiteTaskId;
-      if (currentTaskId && currentTaskId !== previousTaskId && !this.pullStatus.running) {
-        await Promise.all([
-          this.refreshMeta(),
-          this.loadSubscriptions(),
-          this.lazyLoaded.review || this.currentView === "review" ? this.refreshReview() : Promise.resolve(),
-          this.lazyLoaded.duplicates || this.currentView === "duplicates" ? this.refreshDuplicates() : Promise.resolve(),
-          this.lazyLoaded.logs || this.currentView === "logs" ? this.refreshLogs() : Promise.resolve(),
-          this.lazyLoaded.tasks || this.currentView === "tasks" ? this.refreshTasks() : Promise.resolve(),
-          this.lazyLoaded.recentUpdates || this.currentView === "recent-updates" ? this.refreshRecentUpdates() : Promise.resolve(),
-          this.lazyLoaded.trash || this.currentView === "trash" ? this.refreshTrash() : Promise.resolve(),
-          this.lazyLoaded.sites || this.isSitePanelActive() ? this.refreshSites() : Promise.resolve(),
-          this.refreshGalleryAfterTask(),
-          this.currentView === "settings" ? this.loadSettings() : Promise.resolve(),
-        ]);
-      } else if (previousRunning && !this.pullStatus.running) {
-        await Promise.all([
-          this.refreshMeta(),
-          this.loadSubscriptions(),
-          this.lazyLoaded.tasks || this.currentView === "tasks" ? this.refreshTasks() : Promise.resolve(),
-          this.lazyLoaded.recentUpdates || this.currentView === "recent-updates" ? this.refreshRecentUpdates() : Promise.resolve(),
-          this.lazyLoaded.duplicates || this.currentView === "duplicates" ? this.refreshDuplicates() : Promise.resolve(),
-          this.lazyLoaded.sites || this.isSitePanelActive() ? this.refreshSites() : Promise.resolve(),
-          this.refreshGalleryAfterTask(),
-          this.currentView === "settings" ? this.loadSettings() : Promise.resolve(),
-        ]);
+      const stopped = hadStatus && ((previousRunning && !this.pullStatus.running) || (previousSiteRunning && !this.siteStatus.running));
+      if (taskChanged && task.task_type === "clear" && task.status === "success") this.applyClearedContent();
+      if (taskChanged && ["failed", "partial", "cancelled"].includes(task.status)) {
+        this.notify(task.status === "failed" ? "error" : "info", `${this.taskModeLabel(task.task_type)}${this.taskStatusText(task.status)}`,
+          `${task.message || "任务未全部完成"}；请打开任务页面查看日志和可用的重试操作。`);
       }
-      if ((currentSiteTaskId && currentSiteTaskId !== previousSiteTaskId && !this.siteStatus.running) || (previousSiteRunning && !this.siteStatus.running)) {
-        await Promise.all([
+      if (this.storageStatsQueued && !(this.pullStatus.running && this.pullStatus.mode === "storage-stats")
+          && !(this.pullStatus.queue || []).some(item => (item.kind || item.task_type) === "storage-stats")) {
+        this.storageStatsQueued = false;
+        this.refreshStorageStats().catch(() => {});
+      }
+      if (taskChanged || siteChanged || stopped || submittedTask) {
+        // A short task may finish between polls while its successor is already
+        // running. The completed record is independent from the current worker.
+        // One visible-panel refresh covers both worker completion signals.
+        await Promise.allSettled([
           this.refreshMeta(),
           this.loadSubscriptions(),
-          this.lazyLoaded.tasks || this.currentView === "tasks" ? this.refreshTasks() : Promise.resolve(),
-          this.lazyLoaded.recentUpdates || this.currentView === "recent-updates" ? this.refreshRecentUpdates() : Promise.resolve(),
-          this.lazyLoaded.duplicates || this.currentView === "duplicates" ? this.refreshDuplicates() : Promise.resolve(),
-          this.lazyLoaded.sites || this.isSitePanelActive() ? this.refreshSites() : Promise.resolve(),
+          this.currentView === "review" ? this.refreshReview() : Promise.resolve(),
+          this.currentView === "tasks" ? this.refreshTasks() : Promise.resolve(),
+          this.currentView === "recent-updates" ? this.refreshRecentUpdates() : Promise.resolve(),
+          this.currentView === "duplicates" ? this.refreshDuplicates() : Promise.resolve(),
+          this.currentView === "logs" ? this.refreshLogs() : Promise.resolve(),
+          this.currentView === "trash" ? this.refreshTrash() : Promise.resolve(),
+          this.isSitePanelActive() ? this.refreshSites() : Promise.resolve(),
           this.refreshGalleryAfterTask(),
+          this.currentView === "settings" ? this.loadSettings() : Promise.resolve(),
         ]);
       }
     },
@@ -9764,6 +10234,7 @@ function galleryApp(initialSettings = {}) {
       const view = this.currentView;
       const request = group === "detail" ? this.detailRequestId : this.galleryRenderToken;
       const allowed = () => !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        && !document.hidden
         && this.resolvedPerformanceMode !== 'low'
         && (group === 'detail' ? this.detail.open && !this.detailClosing
           && !this.layerMotionPending.detail
@@ -10008,8 +10479,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     async restoreTrash(itemId, repullNow) {
-      const previousTrash = [...(this.trashItems || [])];
-      const restoredFolder = previousTrash.find(item => Number(item.id) === Number(itemId))?.folder_name;
+      const index = (this.trashItems || []).findIndex(item => Number(item.id) === Number(itemId));
+      const previousItem = this.trashItems[index];
+      const requestToken = panelRequestTokens.trash || 0;
+      const restoredFolder = previousItem?.folder_name;
       this.pendingRestoreTrashId = null;
       this.trashItems = (this.trashItems || []).filter((item) => Number(item.id) !== Number(itemId));
       this.notify("info", "正在恢复内容", repullNow ? "页面已先更新，后台会继续尝试立即拉取。" : "页面已先更新，后台正在恢复。");
@@ -10025,27 +10498,65 @@ function galleryApp(initialSettings = {}) {
           }
         }
         this.clearLocalGalleryCaches();
-        await Promise.all([this.refreshTrash(), this.refreshMeta(), this.refreshGallery(true), this.refreshTasks()]);
-        this.notify("success", "恢复完成", result.message);
+        if (this.taskWasSubmitted(result)) {
+          this.applyQueuedTaskFeedback(result);
+          this.notify("info", "恢复任务已提交", result.message || "可在任务页面查看进度。");
+        } else {
+          await Promise.allSettled([this.refreshTrash(), this.refreshMeta(), this.refreshGalleryAfterTask()]);
+          this.notify("success", "恢复完成", result.message);
+        }
       } catch (error) {
-        this.trashItems = previousTrash;
-        this.notify("error", "恢复失败", error.message || "垃圾桶列表已恢复。");
+        if (previousItem && requestToken === (panelRequestTokens.trash || 0)
+            && !this.trashItems.some(item => Number(item.id) === Number(itemId))) {
+          const items = [...this.trashItems];
+          items.splice(Math.max(0, Math.min(index, items.length)), 0, previousItem);
+          this.trashItems = items;
+        }
+        this.notify("error", "恢复失败", error.message || "该项已恢复到垃圾桶列表。");
       }
     },
 
     async startQrLogin() {
-      this.qr = await this.api("/api/auth/qr/start", { method: "POST" });
+      const revision = ++qrStatusRevision;
+      const payload = await this.api("/api/auth/qr/start", { method: "POST" });
+      if (revision !== qrStatusRevision || appDestroyed) return;
+      this.qr = payload;
+      this.scheduleQrStatusRefresh();
       this.notify("info", "二维码已生成", "请使用哔哩哔哩客户端扫码。");
     },
 
-    async pollQrStatus() {
+    scheduleQrStatusRefresh() {
+      window.clearTimeout(this.qrStatusTimer);
+      this.qrStatusTimer = null;
+      if (appDestroyed || document.hidden || this.currentView !== "settings"
+          || !this.qr.image_data_url || ["done", "expired"].includes(this.qr.status)) return;
+      this.qrStatusTimer = window.setTimeout(async () => {
+        this.qrStatusTimer = null;
+        try { await this.pollQrStatus(); } catch (_) { /* Retry while the login remains active. */ }
+        finally { this.scheduleQrStatusRefresh(); }
+      }, 3000);
+    },
+
+    pollQrStatus() {
+      if (qrStatusPromise) return qrStatusPromise;
+      const pending = this.pollQrStatusNow(qrStatusRevision);
+      const result = Promise.resolve(pending).finally(() => {
+        if (qrStatusPromise === result) qrStatusPromise = null;
+      });
+      qrStatusPromise = result;
+      return result;
+    },
+
+    async pollQrStatusNow(revision) {
       const payload = await this.api("/api/auth/qr/status");
+      if (revision !== qrStatusRevision || appDestroyed) return;
       this.qr = { ...this.qr, ...payload };
       if (payload.status === "scanned") {
         return;
       }
       if (payload.status === "done") {
         await this.loadSettings();
+        if (revision !== qrStatusRevision || appDestroyed) return;
         this.qr = { status: "done", message: payload.message };
         this.notify("success", "登录成功", payload.user?.message || "账号权限已经导入到当前页面。");
         return;
@@ -10060,6 +10571,9 @@ function galleryApp(initialSettings = {}) {
     },
 
     async logout() {
+      qrStatusRevision += 1;
+      window.clearTimeout(this.qrStatusTimer);
+      this.qrStatusTimer = null;
       await this.api("/api/auth/logout", { method: "POST" });
       this.qr = {};
       await this.loadSettings();
@@ -10176,12 +10690,24 @@ function galleryApp(initialSettings = {}) {
       this.xhsQrErrors = 0;
       this.xhsQrAutoFinishTried = false;
       this.xhsQrFinishRetryAt = 0;
-      this.pollXhsLoginQr();
-      this.xhsQrTimer = window.setInterval(() => { this.pollXhsLoginQr(); }, 2500);
+      this.scheduleXhsQrPoll(0);
+    },
+
+    scheduleXhsQrPoll(delay = 2500) {
+      window.clearTimeout(this.xhsQrTimer);
+      this.xhsQrTimer = null;
+      if (appDestroyed || document.hidden || !this.xhsLoginSession || this.xhsQrErrors >= 8) return;
+      const generation = xhsPollGeneration;
+      this.xhsQrTimer = window.setTimeout(async () => {
+        this.xhsQrTimer = null;
+        await this.pollXhsLoginQr();
+        if (generation === xhsPollGeneration) this.scheduleXhsQrPoll();
+      }, delay);
     },
 
     stopXhsQrPolling() {
-      if (this.xhsQrTimer !== null && this.xhsQrTimer !== undefined) window.clearInterval(this.xhsQrTimer);
+      xhsPollGeneration += 1;
+      if (this.xhsQrTimer !== null && this.xhsQrTimer !== undefined) window.clearTimeout(this.xhsQrTimer);
       this.xhsQrTimer = null;
     },
 
@@ -10190,7 +10716,7 @@ function galleryApp(initialSettings = {}) {
       this.xhsQrBusy = true;
       const revision = this.xhsLoginRevision;
       try {
-        const result = await this.api('/api/xhs/login/qr', { method: 'POST', body: '{}' });
+        const result = await this.api('/api/xhs/login/qr', { method: 'POST', body: '{}', timeoutMs: 20000 });
         if (revision !== this.xhsLoginRevision) return;
         this.xhsQrErrors = 0;
         if (['captcha', 'missing', 'blocked'].includes(result.phase) && result.phase !== this.xhsQr?.phase) {

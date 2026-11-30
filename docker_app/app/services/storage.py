@@ -2,11 +2,71 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
+import tempfile
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from typing import Iterable, Iterator
 
 from app.config import AppConfig
 from app.services.utils import date_key, loads_json, safe_slug
 from app.services.task_priority import TaskPriorityCoordinator
+
+
+class _DiskPaths:
+    """An exact path set with a small SQLite cache instead of Python Path objects."""
+    def __init__(self, directory: Path):
+        self.directory = tempfile.TemporaryDirectory(dir=directory, prefix='.storage-scan-')
+        self.connection = sqlite3.connect(Path(self.directory.name) / 'paths.db')
+        self.connection.execute('pragma journal_mode=off')
+        self.connection.execute('pragma cache_size=-1024')
+        self.connection.execute('pragma temp_store=file')
+        self.connection.execute('create table paths(path text primary key) without rowid')
+
+    def add(self, path: Path) -> bool:
+        return bool(self.connection.execute('insert or ignore into paths values(?)', (str(path),)).rowcount)
+
+    def __contains__(self, path: Path) -> bool:
+        return self.connection.execute('select 1 from paths where path=?', (str(path),)).fetchone() is not None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.connection.close()
+        self.directory.cleanup()
+
+
+class _ReferenceWatch:
+    """Detect commits/replacement across all physical databases during a scan."""
+    def __init__(self, db):
+        self.db = db
+        self.stack = ExitStack()
+        self.names = tuple(db.database_names())
+        self.entries = []
+        try:
+            for name in self.names:
+                path = db.db_path if name == 'app' else db.db_path.with_name(f'{name}.db')
+                stat = path.stat()
+                connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+                self.stack.callback(connection.close)
+                connection.execute('pragma cache_size=-256')
+                revision = connection.execute('pragma data_version').fetchone()[0]
+                self.entries.append((path, stat.st_dev, stat.st_ino, connection, revision))
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def check(self):
+        if tuple(self.db.database_names()) != self.names:
+            raise RuntimeError('数据库布局已更新，请重新执行清理')
+        for path, device, inode, connection, revision in self.entries:
+            stat = path.stat()
+            if (stat.st_dev, stat.st_ino) != (device, inode) or connection.execute('pragma data_version').fetchone()[0] != revision:
+                raise RuntimeError('图库引用已更新，清理已安全停止，请重新执行清理')
+
+    def close(self):
+        self.stack.close()
 
 
 class StorageService:
@@ -163,6 +223,114 @@ class StorageService:
                 removed += 1
         return removed
 
+    @contextmanager
+    def reference_protection(self):
+        """Reuse one exact, disk-backed protection snapshot for a cleanup batch.
+
+        Callers must let a changed-reference error stop/retry the batch; a
+        snapshot is never silently refreshed after deletion has begun.
+        """
+        with ExitStack() as stack:
+            watch = None
+            if self.db is not None:
+                with self.db._write_lock:
+                    watch = _ReferenceWatch(self.db)
+                stack.callback(watch.close)
+            protected = stack.enter_context(_DiskPaths(self.config.data_dir))
+            for path in self._reference_paths():
+                protected.add(path)
+            if watch is not None:
+                watch.check()
+            yield protected, watch
+
+    def _asset_file_candidates(self, asset):
+        root = self.config.storage_root.resolve()
+        for key in ('rel_path', 'thumb_rel_path', 'small_thumb_rel_path', 'tiny_thumb_rel_path',
+                    'cover_rel_path', 'reverse_rel_path'):
+            if asset.get(key):
+                yield root / asset[key]
+        if asset.get('media_type') == 'livephoto':
+            yield self.livephoto_folder(asset['folder_name']) / '.source_covers' / (Path(asset['filename']).stem + '.jpg')
+
+    def _safe_cleanup_path(self, path):
+        root = self.config.storage_root.resolve()
+        path = Path(os.path.abspath(path))
+        for parent in path.parents:
+            if parent == root:
+                break
+            if parent.is_symlink() or parent.is_junction():
+                return None
+        if not (path.parent.resolve() / path.name).is_relative_to(root):
+            return None
+        return path
+
+    def protected_asset_paths(self, asset, protection=None) -> set[Path]:
+        with self.reference_protection() if protection is None else nullcontext(protection) as (protected, watch):
+            with self.db._write_lock if self.db is not None else nullcontext():
+                if watch is not None:
+                    watch.check()
+                return {path.resolve() for path in self._asset_file_candidates(asset)
+                        if self._safe_cleanup_path(path) is not None and path.resolve() in protected}
+
+    def remove_unreferenced_asset_files(self, asset, protection=None) -> int:
+        removed = 0
+        with self.reference_protection() if protection is None else nullcontext(protection) as (protected, watch):
+            for candidate in self._asset_file_candidates(asset):
+                self._background_checkpoint()
+                with self.db._write_lock if self.db is not None else nullcontext():
+                    if watch is not None:
+                        watch.check()
+                    path = self._safe_cleanup_path(candidate)
+                    if path is not None and (path.is_file() or path.is_symlink()) and path.resolve() not in protected:
+                        path.unlink(missing_ok=True)
+                        removed += 1
+        return removed
+
+    def remove_unreferenced_folder_files(self, folder_name, protection=None) -> int:
+        removed = 0
+
+        def postorder(root):
+            # scandir keeps only the current directory iterator, not the entire
+            # subtree; final symlinks are yielded for unlink, never traversed.
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False) and not path.is_junction():
+                        yield from postorder(path)
+                    yield path
+
+        with self.reference_protection() if protection is None else nullcontext(protection) as (protected, watch):
+            for root in (self.image_folder(folder_name), self.livephoto_folder(folder_name)):
+                if not root.is_dir() or root.is_symlink() or root.is_junction():
+                    continue
+                for candidate in postorder(root):
+                    self._background_checkpoint()
+                    with self.db._write_lock if self.db is not None else nullcontext():
+                        if watch is not None:
+                            watch.check()
+                        if self.db is not None and self.db.get_folder(folder_name) is not None:
+                            return removed
+                        path = self._safe_cleanup_path(candidate)
+                        if path is None:
+                            continue
+                        if path.is_dir() and not path.is_symlink() and not path.is_junction():
+                            try:
+                                path.rmdir()
+                            except OSError:
+                                pass
+                        elif (path.is_file() or path.is_symlink()) and path.resolve() not in protected:
+                            path.unlink(missing_ok=True)
+                            removed += 1
+                with self.db._write_lock if self.db is not None else nullcontext():
+                    if watch is not None:
+                        watch.check()
+                    if self.db is None or self.db.get_folder(folder_name) is None:
+                        try:
+                            root.rmdir()
+                        except OSError:
+                            pass
+        return removed
+
     def clear_library_data(self) -> dict[str, int]:
         removed = {"images": 0, "livephoto": 0}
         for key, folder in (("images", self.config.images_dir), ("livephoto", self.config.livephoto_dir)):
@@ -183,64 +351,105 @@ class StorageService:
         return f"/storage/{path}"
 
     def storage_usage_stats(self, trash_items: list[dict] | None = None) -> dict[str, int]:
-        image_files = self._files_under(self.config.images_dir, include_thumbnails=False)
-        image_files.extend(self._files_under(self.config.livephoto_dir, include_thumbnails=False))
-        image_files.extend(self._files_under(self.config.data_dir / "sites", include_thumbnails=False))
-        thumbnail_files = self._thumbnail_files_under(self.config.images_dir)
-        thumbnail_files.extend(self._thumbnail_files_under(self.config.livephoto_dir))
-        thumbnail_files.extend(self._thumbnail_files_under(self.config.data_dir / 'sites'))
-        trash_files = self.trash_asset_files(trash_items or [])
-        garbage = set(trash_files)
-        image_files = [p for p in image_files if p not in garbage]
-        thumbnail_files = [p for p in thumbnail_files if p not in garbage]
-        return {
-            "image_bytes": self._sum_file_sizes(image_files),
-            "thumbnail_bytes": self._sum_file_sizes(thumbnail_files),
-            "trash_bytes": self._sum_file_sizes(trash_files),
-            "image_files": len(image_files),
-            "thumbnail_files": len(thumbnail_files),
-            "trash_files": len(trash_files),
-        }
+        totals = {key: 0 for key in ('image_bytes', 'thumbnail_bytes', 'trash_bytes',
+                                     'image_files', 'thumbnail_files', 'trash_files')}
+        with _DiskPaths(self.config.data_dir) as garbage:
+            for path in self.trash_asset_files(trash_items or []):
+                garbage.add(path)
+                totals['trash_files'] += 1
+                totals['trash_bytes'] += self._sum_file_sizes((path,))
+            for root in (self.config.images_dir, self.config.livephoto_dir, self.config.data_dir / 'sites'):
+                for path in self._files_under(root, include_thumbnails=None):
+                    if path in garbage:
+                        continue
+                    is_thumb = '.thumbs' in path.parts or '.source_covers' in path.parts
+                    prefix = 'thumbnail' if is_thumb else 'image'
+                    totals[prefix + '_files'] += 1
+                    totals[prefix + '_bytes'] += self._sum_file_sizes((path,))
+        return totals
 
     def cleanup_trash_asset_files(self, trash_items: list[dict]) -> dict[str, int]:
-        files = self.trash_asset_files(trash_items)
-        removed_bytes = self._sum_file_sizes(files)
-        removed_files = 0
-        for path in files:
-            self._background_checkpoint()
-            if path.exists() and path.is_file():
-                path.unlink(missing_ok=True)
-                removed_files += 1
+        removed_bytes = removed_files = 0
+        with self._trash_candidates(trash_items, require_stable=True) as (files, watch):
+            for path in files:
+                self._background_checkpoint()
+                # Reference validation and unlink share the application's write
+                # lock, closing the foreground mutation race for each file.
+                with self.db._write_lock if self.db is not None else ExitStack():
+                    if watch is not None:
+                        watch.check()
+                    if path.exists() and path.is_file():
+                        removed_bytes += path.stat().st_size
+                        path.unlink(missing_ok=True)
+                        removed_files += 1
         if self.db is not None:
             with self.db.connect() as conn:
                 conn.execute('update assets set tiny_thumb_rel_path=null where tiny_thumb_rel_path is not null')
                 conn.execute("update assets set thumb_rel_path=small_thumb_rel_path where thumb_rel_path like '%/.thumbs/%.webp'")
         return {"removed_files": removed_files, "removed_bytes": removed_bytes}
 
-    def trash_asset_files(self, trash_items: list[dict]) -> list[Path]:
-        files: list[Path] = []
-        seen: set[Path] = set()
-        protected = set()
-        if self.db is not None:
-            # Deleted records may share originals and retained small thumbnails
-            # with live records. Retired thumb/tiny paths are garbage unless
-            # also referenced as an original, cover or avatar.
-            with self.db.connect() as conn:
-                for query in (
-                    'select rel_path,small_thumb_rel_path,cover_rel_path,reverse_rel_path from assets',
-                    'select image_path,video_path from livephoto_pairs',
-                    'select rel_path from site_assets where rel_path is not null',
-                ):
-                    for row in conn.execute(query):
-                        for value in row:
-                            if value:
-                                protected.add(self.resolve_storage_path(value))
-            for item in [*self.db.list_subscriptions(), *self.db.list_site_sources()]:
-                for key in ('avatar_url', 'avatar_tiny_url', 'icon_url', 'icon_tiny_url'):
-                    url = item.get(key) or ''
-                    if url.startswith('/storage/'):
-                        protected.add(self.resolve_storage_path(url[len('/storage/'):].split('?')[0]))
+    def trash_asset_files(self, trash_items: list[dict]) -> Iterator[Path]:
+        with self._trash_candidates(trash_items) as (files, _):
+            yield from files
 
+    def _reference_paths(self, *, include_legacy_thumbnails: bool = True) -> Iterator[Path]:
+        if self.db is None:
+            return
+        asset_fields = ('rel_path', 'small_thumb_rel_path', 'cover_rel_path', 'reverse_rel_path')
+        if include_legacy_thumbnails:
+            asset_fields += ('thumb_rel_path', 'tiny_thumb_rel_path')
+        tables = (
+            ('assets', ('id',), asset_fields, False),
+            ('livephoto_pairs', ('folder_name', 'pair_index'), ('image_path', 'video_path'), False),
+            ('site_assets', ('id',), ('rel_path',), False),
+            ('subscriptions', ('uid',), ('avatar_url', 'avatar_tiny_url'), True),
+            ('site_sources', ('id',), ('icon_url', 'icon_tiny_url'), True),
+        )
+        for table, keys, fields, urls in tables:
+            after = None
+            while True:
+                where, params = '', ()
+                if after is not None:
+                    where = ' where (' + ','.join(keys) + ') > (' + ','.join('?' for _ in keys) + ')'
+                    params = after
+                with self.db.connect() as conn:
+                    page = list(conn.execute('select ' + ','.join((*keys, *fields)) + ' from ' + table
+                        + where + ' order by ' + ','.join(keys) + ' limit 256', params))
+                if not page:
+                    break
+                after = tuple(page[-1][key] for key in keys)
+                for row in page:
+                    self._background_checkpoint()
+                    for field in fields:
+                        value = row[field]
+                        if not value:
+                            continue
+                        if urls:
+                            if not value.startswith('/storage/'):
+                                continue
+                            value = value[len('/storage/'):].split('?')[0]
+                        yield self.resolve_storage_path(value)
+
+    @contextmanager
+    def _trash_candidates(self, trash_items, *, require_stable=False):
+        with ExitStack() as stack:
+            watch = None
+            if require_stable and self.db is not None:
+                with self.db._write_lock:
+                    watch = _ReferenceWatch(self.db)
+                stack.callback(watch.close)
+            protected = stack.enter_context(_DiskPaths(self.config.data_dir))
+            seen = stack.enter_context(_DiskPaths(self.config.data_dir))
+            # This explicit cleanup also retires the old thumb/tiny levels and
+            # clears their database columns after deletion. Generic deferred
+            # deletion uses reference_protection(), which protects every field.
+            for path in self._reference_paths(include_legacy_thumbnails=False):
+                protected.add(path)
+            if watch is not None:
+                watch.check()
+            yield self._iter_trash_candidates(trash_items, protected, seen), watch
+
+    def _iter_trash_candidates(self, trash_items, protected, seen):
         def collect(path):
             # Preserve the final symlink as a link (unlinking it is harmless),
             # and never traverse a directory link to enumerate/delete targets.
@@ -258,7 +467,8 @@ class StorageService:
                 return
             if (path.is_file() or path.is_symlink()) and path.resolve() not in protected and path not in seen:
                 seen.add(path)
-                files.append(path)
+                return path
+            return None
 
         for item in trash_items:
             self._background_checkpoint()
@@ -266,7 +476,9 @@ class StorageService:
                 self._background_checkpoint()
                 for key in ("rel_path", "thumb_rel_path", "small_thumb_rel_path", "tiny_thumb_rel_path", "cover_rel_path", "reverse_rel_path"):
                     if asset.get(key):
-                        collect(asset[key])
+                        candidate = collect(asset[key])
+                        if candidate is not None:
+                            yield candidate
         # Only media derivatives: avatar/icon tiny files live outside .thumbs and
         # remain protected even if a legacy installation stored one here.
         for root in (self.config.images_dir, self.config.livephoto_dir, self.config.data_dir / 'sites'):
@@ -276,33 +488,34 @@ class StorageService:
                 if thumbs.is_dir() and not thumbs.is_symlink() and not thumbs.is_junction():
                     for path in thumbs.glob('*.webp'):
                         self._background_checkpoint()
-                        collect(path)
+                        candidate = collect(path)
+                        if candidate is not None:
+                            yield candidate
             for tiny in root.rglob('tiny'):
                 if tiny.is_dir() and not tiny.is_symlink() and not tiny.is_junction() and tiny.parent.name == '.thumbs':
                     for path in tiny.rglob('*'):
                         self._background_checkpoint()
-                        collect(path)
-        return files
+                        candidate = collect(path)
+                        if candidate is not None:
+                            yield candidate
 
-    def _files_under(self, root: Path, include_thumbnails: bool) -> list[Path]:
+    def _files_under(self, root: Path, include_thumbnails: bool | None) -> Iterator[Path]:
         if not root.exists():
-            return []
-        files = []
+            return
         for path in root.rglob("*"):
             self._background_checkpoint()
             if not path.is_file():
                 continue
             parts = set(path.parts)
             is_thumb = ".thumbs" in parts or ".source_covers" in parts
-            if include_thumbnails != is_thumb:
+            if include_thumbnails is not None and include_thumbnails != is_thumb:
                 continue
-            files.append(path)
-        return files
+            yield path
 
-    def _thumbnail_files_under(self, root: Path) -> list[Path]:
+    def _thumbnail_files_under(self, root: Path) -> Iterator[Path]:
         return self._files_under(root, include_thumbnails=True)
 
-    def _sum_file_sizes(self, files: list[Path]) -> int:
+    def _sum_file_sizes(self, files: Iterable[Path]) -> int:
         total = 0
         for path in files:
             self._background_checkpoint()

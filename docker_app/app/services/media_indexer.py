@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable
 
@@ -103,10 +103,6 @@ class MediaIndexer:
         cooperate: CooperateCallback | None = None,
     ) -> None:
         folders = self.storage.media_folder_names()
-        existing = {
-            folder["folder_name"]: folder
-            for folder in self.db.list_folders()
-        }
         folder_names = sorted(folders)
         total = len(folder_names)
         for index, folder_name in enumerate(folder_names, start=1):
@@ -122,7 +118,7 @@ class MediaIndexer:
                         "current": folder_name,
                     }
                 )
-            folder = existing.get(folder_name, {})
+            folder = self.db.get_folder(folder_name) or {}
             self.index_folder(
                 folder_name=folder_name,
                 pub_ts=int(folder.get("pub_ts", 0)),
@@ -158,14 +154,10 @@ class MediaIndexer:
     ) -> None:
         # Page-index repair reuses valid files. Only an explicit thumbnail
         # rebuild should discard derivatives and force every image to re-encode.
-        folders = {folder["folder_name"]: folder for folder in self.db.list_folders()}
-        assets_by_folder: dict[str, list[dict]] = {}
-        for asset in self.db.list_all_assets():
-            assets_by_folder.setdefault(asset["folder_name"], []).append(asset)
+        totals = self.db.gallery_index_totals()
         self.db.clear_gallery_indexes()
-        folder_items = list(folders.items())
-        total_folders = len(folder_items)
-        total_assets = sum(len(assets_by_folder.get(folder_name, [])) for folder_name in folders)
+        total_folders = totals['folders']
+        total_assets = totals['assets']
         processed_assets = 0
 
         def thumbnail_progress(payload: dict[str, Any]) -> None:
@@ -182,7 +174,8 @@ class MediaIndexer:
                     }
                 )
 
-        for folder_index, (folder_name, folder) in enumerate(folder_items, start=1):
+        for folder_index, folder in enumerate(self.db.iter_folders(), start=1):
+            folder_name = folder['folder_name']
             if cooperate:
                 cooperate()
             if progress:
@@ -198,7 +191,7 @@ class MediaIndexer:
             if clear_derivatives:
                 self.storage.clear_folder_thumbnail_derivatives(folder_name)
             assets = self._backfill_thumbnails(
-                assets_by_folder.get(folder_name, []),
+                self.db.list_assets_for_folder(folder_name),
                 progress=thumbnail_progress,
                 cooperate=cooperate,
                 thumbnail_workers=thumbnail_workers,
@@ -253,32 +246,40 @@ class MediaIndexer:
                 if progress:
                     progress({"current": asset.get("filename") or asset.get("folder_name"), "step": 1})
         else:
-            results_by_key: dict[Any, tuple[str | None, str | None]] = {}
-            assets_by_key: dict[Any, dict] = {}
+            results_by_key: dict[int, tuple[str | None, str | None]] = {}
             executor = ThreadPoolExecutor(max_workers=workers)
             try:
                 future_map = {}
-                for index, asset in enumerate(assets):
+                pending_assets = iter(enumerate(assets))
+                exhausted = False
+                while future_map or not exhausted:
                     if cooperate:
                         cooperate()
-                    key = asset.get("id") or index
-                    assets_by_key[key] = asset
-                    future_map[executor.submit(self._ensure_asset_thumbnails, dict(asset))] = key
-                for future in as_completed(future_map):
-                    if cooperate:
-                        cooperate()
-                    key = future_map[future]
-                    results_by_key[key] = future.result()
-                    asset = assets_by_key.get(key, {})
-                    if progress:
-                        progress({"current": asset.get("filename") or asset.get("folder_name"), "step": 1})
+                    while not exhausted and len(future_map) < workers * 2:
+                        item = next(pending_assets, None)
+                        if item is None:
+                            exhausted = True
+                            break
+                        index, asset = item
+                        future_map[executor.submit(self._ensure_asset_thumbnails, dict(asset))] = index
+                    if not future_map:
+                        break
+                    completed, _ = wait(future_map, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        key = future_map.pop(future)
+                        results_by_key[key] = future.result()
+                        asset = assets[key]
+                        if progress:
+                            progress({"current": asset.get("filename") or asset.get("folder_name"), "step": 1})
             except Exception:
-                executor.shutdown(wait=False, cancel_futures=True)
+                # Running thumbnail subprocesses own files. Drain them before
+                # another maintenance task starts manipulating the same paths.
+                executor.shutdown(wait=True, cancel_futures=True)
                 raise
             else:
                 executor.shutdown(wait=True)
             results = [
-                (asset, results_by_key.get(asset.get("id") or index, (None, None)))
+                (asset, results_by_key.get(index, (None, None)))
                 for index, asset in enumerate(assets)
             ]
 
@@ -523,8 +524,9 @@ class MediaIndexer:
             return None
         try:
             with Image.open(path) as image:
-                normalized = image.convert("L").resize((16, 16))
-                pixels = list(normalized.getdata())
+                with image.convert("L") as grayscale:
+                    with grayscale.resize((16, 16)) as normalized:
+                        pixels = list(normalized.getdata())
         except Exception:
             return None
         if not pixels:

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import codecs
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 import re
-from typing import Any
+import json
+import tempfile
+from typing import Any, Iterator
 from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree
 
@@ -52,6 +54,15 @@ DEFAULT_MEDIA_SELECTOR = (
     ".post-page-content img, .library-content img, .gallery-content img, .content img, "
     ".content video, .content source, main img"
 )
+MAX_PAGE_BYTES = 8 * 1024 * 1024
+
+
+class SitePageTooLarge(ValueError):
+    pass
+
+
+class SiteFetchInterrupted(RuntimeError):
+    pass
 
 
 def browser_like_site_headers(user_agent: str | None = None) -> dict[str, str]:
@@ -129,17 +140,79 @@ class PageFetcher:
         proxies: dict[str, str] | None = None,
     ) -> None:
         self.timeout = site_request_timeout(timeout)
+        self.cooperate = None
         self.session = requests.Session()
         self.session.headers.update(browser_like_site_headers(user_agent))
         if proxies:
             self.session.proxies.update(proxies)
 
     def get_text(self, url: str) -> str:
+        self._checkpoint()
         if url.startswith("file://"):
-            return Path(urlparse(url).path).read_text(encoding="utf-8")
-        response = self.session.get(url, timeout=self.timeout)
-        response.raise_for_status()
-        return decode_site_response(response)
+            with Path(urlparse(url).path).open('rb') as handle:
+                content = handle.read(MAX_PAGE_BYTES + 1)
+            if len(content) > MAX_PAGE_BYTES:
+                raise SitePageTooLarge('站点页面超过 8 MiB，未解析不完整内容')
+            return content.decode('utf-8')
+        with self.session.get(url, timeout=self.timeout, stream=True) as response:
+            response.raise_for_status()
+            content = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                self._checkpoint()
+                if len(content) + len(chunk) > MAX_PAGE_BYTES:
+                    raise SitePageTooLarge('站点页面超过 8 MiB，未解析不完整内容')
+                content.extend(chunk)
+            response._content = bytes(content)
+            response._content_consumed = True
+            del content
+            return decode_site_response(response)
+
+    def _checkpoint(self):
+        if self.cooperate:
+            try:
+                self.cooperate()
+            except Exception as exc:
+                raise SiteFetchInterrupted(str(exc)) from exc
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class PostSpool:
+    """Parsed posts on the storage volume, with a stable total for progress."""
+    def __init__(self, posts: Iterator[ParsedPost], directory: Path):
+        self._file = tempfile.TemporaryFile(mode='w+', encoding='utf-8', dir=directory)
+        self._count = 0
+        try:
+            for post in posts:
+                self._file.write(json.dumps(asdict(post), ensure_ascii=False) + '\n')
+                self._count += 1
+            self._file.seek(0)
+        except BaseException:
+            self._file.close()
+            raise
+
+    def __len__(self):
+        return self._count
+
+    def __iter__(self):
+        self._file.seek(0)
+        for line in self._file:
+            payload = json.loads(line)
+            payload['assets'] = [ParsedAsset(**asset) for asset in payload['assets']]
+            yield ParsedPost(**payload)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._file.close()
 
 
 class HtmlNode:
@@ -344,6 +417,9 @@ class SourceParser:
         return self.discover(source, limit=limit, parse_assets=False)
 
     def discover(self, source: dict[str, Any], limit: int | None = None, parse_assets: bool = True) -> list[ParsedPost]:
+        return list(self.iter_discover(source, limit=limit, parse_assets=parse_assets))
+
+    def iter_discover(self, source: dict[str, Any], limit: int | None = None, parse_assets: bool = True) -> Iterator[ParsedPost]:
         source_type = str(source.get("source_type") or "html").lower()
         if source_type == "xhs_likes":
             raise ValueError("小红书点赞源不能使用通用 HTML/RSS 解析器")
@@ -353,16 +429,18 @@ class SourceParser:
             posts = self._discover_sitemap(source, parse_assets=parse_assets, limit=limit)
         else:
             posts = self._discover_html(source, parse_assets=parse_assets, limit=limit)
-        return posts
+        yield from posts
 
-    def _discover_html(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> list[ParsedPost]:
-        posts: list[ParsedPost] = []
+    def _discover_html(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> Iterator[ParsedPost]:
+        count = 0
         seen: set[str] = set()
         max_pages = max(int(source.get("max_pages") or 1), 1)
         for page in range(1, max_pages + 1):
             page_url = self._page_url(source, page)
             try:
                 soup = parse_html(self.fetcher.get_text(page_url))
+            except (SitePageTooLarge, SiteFetchInterrupted):
+                raise
             except Exception:
                 if page > 1:
                     break
@@ -380,12 +458,16 @@ class SourceParser:
                         continue
                     seen.add(normalized_url)
                     try:
-                        posts.append(self.parse_detail(normalized_url, source, parse_assets=parse_assets, fallback_node=item))
+                        parsed = self.parse_detail(normalized_url, source, parse_assets=parse_assets, fallback_node=item)
+                        yield parsed
+                        count += 1
+                    except (SitePageTooLarge, SiteFetchInterrupted):
+                        raise
                     except Exception:
                         continue
                     page_posts += 1
-                    if limit and len(posts) >= limit:
-                        return posts
+                    if limit and count >= limit:
+                        return
                 if page > 1 and page_posts == 0:
                     break
                 continue
@@ -397,25 +479,31 @@ class SourceParser:
                     continue
                 seen.add(normalized_url)
                 try:
-                    posts.append(self.parse_detail(normalized_url, source, parse_assets=parse_assets))
+                    parsed = self.parse_detail(normalized_url, source, parse_assets=parse_assets)
+                    yield parsed
+                    count += 1
+                except (SitePageTooLarge, SiteFetchInterrupted):
+                    raise
                 except Exception:
                     continue
                 page_posts += 1
-                if limit and len(posts) >= limit:
-                    return posts
+                if limit and count >= limit:
+                    return
             if page > 1 and page_posts == 0:
                 break
-        return posts
+        return
 
-    def _discover_rss(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> list[ParsedPost]:
+    def _discover_rss(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> Iterator[ParsedPost]:
         root = ElementTree.fromstring(self.fetcher.get_text(source["entry_url"]).encode("utf-8"))
         items = [node for node in root.iter() if self._xml_name(node.tag) in {"item", "entry"}]
-        posts: list[ParsedPost] = []
+        count = 0
+        seen: set[str] = set()
         for item in items:
             title = self._xml_child_text(item, "title") or "未命名贴文"
             link = self._rss_link(item)
-            if not link:
+            if not link or link in seen:
                 continue
+            seen.add(link)
             pub_date = self._first_date(
                 self._xml_child_text(item, "pubDate"),
                 self._xml_child_text(item, "published"),
@@ -431,26 +519,30 @@ class SourceParser:
                 pub_date = detail.pub_date or pub_date
                 tags = detail.tags or tags
                 excerpt = detail.excerpt or excerpt
-            posts.append(ParsedPost(link, title, pub_date, [tag for tag in tags if tag], excerpt, self._dedupe_assets(assets)))
-            if limit and len(posts) >= limit:
-                return self._dedupe_posts(posts)
-        return self._dedupe_posts(posts)
+            yield ParsedPost(link, title, pub_date, [tag for tag in tags if tag], excerpt, self._dedupe_assets(assets))
+            count += 1
+            if limit and count >= limit:
+                return
+        return
 
-    def _discover_sitemap(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> list[ParsedPost]:
+    def _discover_sitemap(self, source: dict[str, Any], parse_assets: bool, limit: int | None = None) -> Iterator[ParsedPost]:
         root = ElementTree.fromstring(self.fetcher.get_text(source["entry_url"]).encode("utf-8"))
-        posts: list[ParsedPost] = []
+        count = 0
+        seen: set[str] = set()
         for item in [node for node in root.iter() if self._xml_name(node.tag) == "url"]:
             loc = self._xml_child_text(item, "loc")
-            if not loc:
+            if not loc or loc in seen:
                 continue
+            seen.add(loc)
             lastmod = self._first_date(self._xml_child_text(item, "lastmod"))
             detail = self.parse_detail(loc, source, parse_assets=parse_assets)
             if not detail.pub_date:
                 detail.pub_date = lastmod
-            posts.append(detail)
-            if limit and len(posts) >= limit:
-                return self._dedupe_posts(posts)
-        return self._dedupe_posts(posts)
+            yield detail
+            count += 1
+            if limit and count >= limit:
+                return
+        return
 
     def parse_detail(self, url: str, source: dict[str, Any], parse_assets: bool = True, fallback_node: Any | None = None) -> ParsedPost:
         text = self.fetcher.get_text(url)

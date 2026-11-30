@@ -13,8 +13,9 @@ from app.services.xhs.schema import migrate as migrate_xhs
 from app.theme import DEFAULT_THEME as DEFAULT_UI_THEME
 from app.services.database_layout import module_ddl, install_hot_indexes
 from app.services.random_browse import page_keys
-from app.services.content_shards import SHARDS, ShardConnection, attach, checked_path, install_views, check_database, check_catalog, verify_identity
+from app.services.content_shards import SHARDS, SHARED, ShardConnection, attach, checked_path, install_views, check_database, check_catalog, verify_identity
 from app.services.database_safety import DatabaseBackups
+from app.services.task_priority import PriorityRLock
 
 
 DEFAULT_SETTINGS = {
@@ -110,12 +111,14 @@ class Database:
         self.layout_version = 0
         self._dataset_id = None
         self._shard_columns = {}
-        self._write_lock = threading.RLock()
+        self._write_lock = PriorityRLock()
         self.backups = DatabaseBackups(self)
         self.exclusive_maintenance = False
         self._anchors: list[sqlite3.Connection] = []
         self._stats_lock = threading.RLock()
         self._stats_cache: dict[str, tuple[tuple, dict]] = {}
+        self._duplicate_signature_cache: dict[bool, tuple[str, str]] = {}
+        self._duplicate_signature_lock = threading.Lock()
         if not db_path.exists() and (any(db_path.parent.glob('*.db')) or
                 (db_path.parent / 'backups').exists() or (db_path.parent / 'data-upgrade.json').exists()):
             raise RuntimeError('app.db 缺失，拒绝新建空库；请恢复同一份完整 config 备份')
@@ -155,6 +158,8 @@ class Database:
     def close(self) -> None:
         with self._stats_lock:
             self._stats_cache.clear()
+        with self._duplicate_signature_lock:
+            self._duplicate_signature_cache.clear()
         for conn in self._anchors:
             conn.close()
         self._anchors.clear()
@@ -164,6 +169,40 @@ class Database:
         with self._write_lock:
             with self._connect_locked() as conn:
                 yield conn
+
+    @contextmanager
+    def read_connect(self, module: str | None = None) -> Iterator[sqlite3.Connection]:
+        """Short read snapshots remain available during a reserved backup writer.
+
+        Read-only connections never change journal modes or schemas. Cross-file
+        writes continue to use the existing serialized super-journal path.
+        Exclusive schema maintenance is guarded by DataUpgradeMiddleware.
+        """
+        role = module if module and self.modules_enabled else "app"
+        path = checked_path(self.db_path.parent, role)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            if self.shards_enabled:
+                verify_identity(conn, "main", self._dataset_id, role)
+            if role == "app" and self.modules_enabled:
+                for name in ("control", "browse", *(SHARDS if self.shards_enabled else ())):
+                    attached = checked_path(self.db_path.parent, name)
+                    conn.execute(f"attach database ? as {name}", (attached.resolve().as_uri() + "?mode=ro",))
+                    if self.shards_enabled:
+                        verify_identity(conn, name, self._dataset_id, name)
+            # temp_store may clear TEMP objects when its value changes, so set
+            # it before installing the read views for all content shards.
+            self._configure_page_caches(conn)
+            if role == "app" and self.shards_enabled:
+                for table, shards in SHARED.items():
+                    columns = ",".join(f'"{column}"' for column in self._shard_columns[table])
+                    conn.execute(f'create temp view "{table}" as ' + " union all ".join(
+                        f'select {columns} from {shard}."{table}"' for shard in shards))
+            conn.execute("pragma query_only=on")
+            yield conn
+        finally:
+            conn.close()
 
     @contextmanager
     def _connect_locked(self):
@@ -182,8 +221,9 @@ class Database:
             mode, sync = 'delete', 'extra'
             conn.execute(f'pragma journal_mode={mode}')
             conn.execute(f'pragma synchronous={sync}')
-            conn.execute("pragma temp_store = memory")
-            conn.execute("pragma cache_size = -12000")
+            # Large sorts spill to disk instead of consuming unbounded container
+            # memory. The page-cache budget is shared across attached databases.
+            conn.execute("pragma temp_store = file")
             if self.modules_enabled:
                 for module in ('control', 'browse'):
                     attach(conn, self.db_path.parent, module, dataset_id=self._dataset_id)
@@ -191,10 +231,24 @@ class Database:
                 for shard in SHARDS:
                     attach(conn, self.db_path.parent, shard, dataset_id=self._dataset_id)
                 install_views(conn, self._shard_columns)
+            self._configure_page_caches(conn)
             yield conn
             conn.commit()
         finally:
             conn.close()
+
+    @staticmethod
+    def _configure_page_caches(conn: sqlite3.Connection) -> None:
+        try:
+            budget = max(1024, min(65536, int(os.environ.get("APP_DB_CACHE_KIB", "12000"))))
+        except (TypeError, ValueError):
+            budget = 12000
+        schemas = [str(row[1]) for row in conn.execute("pragma database_list")]
+        per_database = max(256, budget // max(1, len(schemas)))
+        conn.execute("pragma temp_store = file")
+        for schema in schemas:
+            quoted = schema.replace('"', '""')
+            conn.execute(f'pragma "{quoted}".cache_size = -{per_database}')
 
     def init(self) -> None:
         if self.shards_enabled:
@@ -582,7 +636,11 @@ class Database:
             install_hot_indexes(self, conn)
 
     @contextmanager
-    def control_connect(self) -> Iterator[sqlite3.Connection]:
+    def control_connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        if read_only:
+            with self.read_connect("control") as conn:
+                yield conn
+            return
         if not self.modules_enabled:
             with self.connect() as conn:
                 yield conn
@@ -598,13 +656,18 @@ class Database:
                     verify_identity(conn, 'main', self._dataset_id, 'control')
                 conn.execute('pragma journal_mode=delete')
                 conn.execute('pragma synchronous=extra')
+                self._configure_page_caches(conn)
                 yield conn
                 conn.commit()
             finally:
                 conn.close()
 
     @contextmanager
-    def browse_connect(self):
+    def browse_connect(self, *, read_only: bool = False):
+        if read_only:
+            with self.read_connect("browse") as conn:
+                yield conn
+            return
         if not self.modules_enabled:
             with self.connect() as conn:
                 yield conn
@@ -618,6 +681,7 @@ class Database:
                     verify_identity(conn, 'main', self._dataset_id, 'browse')
                 conn.execute('pragma journal_mode=delete')
                 conn.execute('pragma synchronous=extra')
+                self._configure_page_caches(conn)
                 yield conn
                 conn.commit()
             finally:
@@ -853,7 +917,7 @@ class Database:
         )
 
     def get_settings(self) -> dict[str, Any]:
-        with self.control_connect() as conn:
+        with self.control_connect(read_only=True) as conn:
             rows = conn.execute("select key, value from settings").fetchall()
         output = dict(DEFAULT_SETTINGS)
         for row in rows:
@@ -966,12 +1030,12 @@ class Database:
         if not include_disabled:
             sql += " where enabled = 1"
         sql += " order by created_at desc, id desc"
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_site_source(self, source_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute("select * from site_sources where id = ?", (int(source_id),)).fetchone()
         return dict(row) if row else None
 
@@ -1293,7 +1357,7 @@ class Database:
         return self._site_post_row(row)
 
     def get_site_post(self, post_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute(
                 """
                 select site_posts.*, site_sources.name as source_name, site_sources.slug as source_slug
@@ -1398,7 +1462,7 @@ class Database:
             )
 
     def list_site_assets(self, post_id: int) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute("select * from site_assets where post_id = ? order by id asc", (int(post_id),)).fetchall()
         return [dict(row) for row in rows]
 
@@ -1465,7 +1529,7 @@ class Database:
             )
 
     def list_site_filter_logs(self, limit: int = 200) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute("select * from site_filter_logs order by id desc limit ?", (int(limit),)).fetchall()
         return [dict(row) for row in rows]
 
@@ -1507,7 +1571,7 @@ class Database:
         return item
 
     def get_auth_state(self) -> dict[str, Any]:
-        with self.control_connect() as conn:
+        with self.control_connect(read_only=True) as conn:
             row = conn.execute("select * from auth_state where id = 1").fetchone()
         if not row:
             return {"qr_status": "idle"}
@@ -1522,7 +1586,7 @@ class Database:
             conn.execute(f"update auth_state set {assignments} where id = 1", values)
 
     def get_folder(self, folder_name: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute("select * from folders where folder_name = ?", (folder_name,)).fetchone()
         return dict(row) if row else None
 
@@ -1533,12 +1597,12 @@ class Database:
             sql += " where status = ?"
             params = ("active",)
         sql += " order by updated_at desc, uid asc"
-        with self.control_connect() as conn:
+        with self.control_connect(read_only=True) as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_subscription(self, uid: str) -> dict[str, Any] | None:
-        with self.control_connect() as conn:
+        with self.control_connect(read_only=True) as conn:
             row = conn.execute("select * from subscriptions where uid = ?", (str(uid),)).fetchone()
         return dict(row) if row else None
 
@@ -1770,7 +1834,7 @@ class Database:
                 )
 
     def get_folder_by_dynamic(self, top_dynamic_id: str, source_dynamic_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute(
                 """
                 select * from folders
@@ -1793,7 +1857,7 @@ class Database:
             return []
         rows: list[sqlite3.Row] = []
         chunk_size = 300
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             for index in range(0, len(normalized), chunk_size):
                 chunk = normalized[index:index + chunk_size]
                 clauses = ["(top_dynamic_id = ? and source_dynamic_id = ?)" for _ in chunk]
@@ -1807,12 +1871,84 @@ class Database:
         return [dict(row) for row in rows]
 
     def list_folders(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute("select * from folders order by pub_ts desc, folder_name desc").fetchall()
         return [dict(row) for row in rows]
 
+    def iter_folders(self, *, batch_size: int = 256, subscription_uids: list[str] | None = None) -> Iterator[dict[str, Any]]:
+        """Read bounded pages and release the connection before processing them."""
+        limit = max(1, min(2048, int(batch_size)))
+        after: str | None = None
+        while True:
+            conditions, params = [], []
+            if after is not None:
+                conditions.append("folder_name > ?")
+                params.append(after)
+            if subscription_uids is not None:
+                if not subscription_uids:
+                    return
+                conditions.append("subscription_uid in (" + ",".join("?" for _ in subscription_uids) + ")")
+                params.extend(subscription_uids)
+            with self.read_connect() as conn:
+                rows = conn.execute(
+                    "select * from folders " + (("where " + " and ".join(conditions) + " ") if conditions else "")
+                    + "order by folder_name limit ?",
+                    (*params, limit),
+                ).fetchall()
+            if not rows:
+                return
+            after = str(rows[-1]["folder_name"])
+            for row in rows:
+                yield dict(row)
+
+    def folder_count(self, subscription_uids: list[str] | None = None) -> int:
+        if subscription_uids == []:
+            return 0
+        where = " where subscription_uid in (" + ",".join("?" for _ in subscription_uids) + ")" if subscription_uids is not None else ""
+        with self.read_connect() as conn:
+            return int(conn.execute("select count(*) from folders" + where, subscription_uids or ()).fetchone()[0])
+
+    def latest_subscription_pub_ts(self, uid: str) -> int:
+        with self.read_connect() as conn:
+            return int(conn.execute("select coalesce(max(pub_ts),0) from folders where subscription_uid=?", (uid,)).fetchone()[0])
+
+    def gallery_index_totals(self) -> dict[str, int]:
+        with self.read_connect() as conn:
+            return {
+                "folders": int(conn.execute("select count(*) from folders").fetchone()[0]),
+                "assets": int(conn.execute("select count(*) from assets").fetchone()[0]),
+            }
+
+    def iter_duplicate_assets(
+        self, folder_names: list[str] | None = None, *, batch_size: int = 512,
+    ) -> Iterator[dict[str, Any]]:
+        """Keyset paging keeps scan memory bounded without holding a read lock."""
+        limit = max(1, min(4096, int(batch_size)))
+        folders = sorted(set(folder_names)) if folder_names is not None else None
+        if folders == []:
+            return
+        chunks = [folders[index:index + 400] for index in range(0, len(folders), 400)] if folders is not None else [None]
+        for chunk in chunks:
+            after = -1
+            while True:
+                where = "media_type = 'image' and id > ?"
+                params: list[Any] = [after]
+                if chunk is not None:
+                    where += " and folder_name in (" + ",".join("?" for _ in chunk) + ")"
+                    params.extend(chunk)
+                with self.read_connect() as conn:
+                    rows = conn.execute(
+                        "select id,folder_name,media_type,pair_index,duplicate_fingerprint,width,height,"
+                        f"rel_path,small_thumb_rel_path,thumb_rel_path from assets where {where} order by id limit ?", (*params, limit),
+                    ).fetchall()
+                if not rows:
+                    break
+                after = int(rows[-1]["id"])
+                for row in rows:
+                    yield dict(row)
+
     def list_all_assets(self, *, images_only: bool = False) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 "select * from assets " + ("where media_type = 'image' " if images_only else "")
                 + "order by folder_name asc, pair_index asc, media_type asc, filename asc"
@@ -1820,7 +1956,7 @@ class Database:
         return [dict(row) for row in rows]
 
     def list_assets_for_folder(self, folder_name: str) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 "select * from assets where folder_name = ? order by media_type, pair_index, filename",
                 (folder_name,),
@@ -1833,7 +1969,7 @@ class Database:
             return []
         rows: list[sqlite3.Row] = []
         chunk_size = 500
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             for index in range(0, len(normalized), chunk_size):
                 chunk = normalized[index:index + chunk_size]
                 placeholders = ", ".join("?" for _ in chunk)
@@ -1855,7 +1991,7 @@ class Database:
             )
 
     def list_ignored_duplicate_signatures(self) -> set[str]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute("select signature from duplicate_ignores").fetchall()
         return {str(row["signature"]) for row in rows}
 
@@ -1873,7 +2009,7 @@ class Database:
             )
 
     def get_duplicate_group_cache(self, cache_key: str) -> list[dict[str, Any]] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute(
                 "select groups_json from duplicate_group_cache where id = 1 and cache_key = ?",
                 (str(cache_key),),
@@ -1886,7 +2022,7 @@ class Database:
         return [dict(group) for group in payload if isinstance(group, dict)]
 
     def get_latest_duplicate_group_cache(self) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute(
                 "select cache_key, groups_json, updated_at from duplicate_group_cache where id = 1",
             ).fetchone()
@@ -1932,7 +2068,7 @@ class Database:
 
     def duplicate_content_snapshot(self) -> dict[str, list[dict[str, Any]]]:
         # 同一读事务取得一致快照，用记录差异确认本次删除，不为其它变化更新缓存标记。
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             conn.execute("begin")
             return {
                 table: [self._duplicate_content_values(table, row) for row in conn.execute(f"select * from {table} order by {order}")]
@@ -1944,12 +2080,20 @@ class Database:
         *,
         include_fingerprints: bool = True,
         snapshot: dict[str, list[dict[str, Any]]] | None = None,
+        exclude_asset_ids: Any = (),
+        exclude_folder_names: Any = (),
     ) -> str:
         digest = hashlib.sha256()
+        excluded_assets = {int(value) for value in exclude_asset_ids}
+        excluded_folders = {str(value) for value in exclude_folder_names}
 
         def add_rows(table: str, rows: Any) -> None:
             digest.update(table.encode("utf-8"))
             for row in rows:
+                if str(row["folder_name"]) in excluded_folders:
+                    continue
+                if table == "assets" and int(row["id"]) in excluded_assets:
+                    continue
                 values = self._duplicate_content_values(table, row)
                 if not include_fingerprints and table == "assets":
                     values.pop("duplicate_fingerprint", None)
@@ -1960,12 +2104,40 @@ class Database:
             for table in ("assets", "folders"):
                 add_rows(table, snapshot[table])
             return digest.hexdigest()
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             conn.execute("begin")
-            # 普通检查仍流式读取，避免数量不变时替换图片仍命中旧缓存。
+            revision = self._duplicate_revision(conn)
+            use_cache = not excluded_assets and not excluded_folders
+            with self._duplicate_signature_lock:
+                cached = self._duplicate_signature_cache.get(include_fingerprints) if use_cache else None
+            if cached and cached[0] == revision:
+                return cached[1]
+            # Transactional counters invalidate same-count replacements. The
+            # digest still ignores presentation-only updates and derived images.
             for table, order in (("assets", "id"), ("folders", "folder_name")):
                 add_rows(table, conn.execute(f"select * from {table} order by {order}"))
-        return digest.hexdigest()
+            signature = digest.hexdigest()
+            if use_cache:
+                with self._duplicate_signature_lock:
+                    self._duplicate_signature_cache[include_fingerprints] = (revision, signature)
+            return signature
+
+    def cached_duplicate_content_signature(self, *, include_fingerprints: bool = True) -> str | None:
+        """Inspect freshness for a UI request without hashing library contents."""
+        revision = self.duplicate_content_revision()
+        with self._duplicate_signature_lock:
+            cached = self._duplicate_signature_cache.get(include_fingerprints)
+        return cached[1] if cached and cached[0] == revision else None
+
+    def _duplicate_revision(self, conn: sqlite3.Connection) -> str:
+        schemas = SHARDS if self.shards_enabled else ("main",)
+        counters = [str(conn.execute(f"select revision from {schema}.content_revision where id=1").fetchone()[0]) for schema in schemas]
+        return ":".join((str(self.layout_version), str(self._dataset_id), *counters))
+
+    def duplicate_content_revision(self) -> str:
+        with self.read_connect() as conn:
+            conn.execute("begin")
+            return self._duplicate_revision(conn)
 
     def set_folder_favorite(self, folder_name: str, is_favorite: bool) -> None:
         with self.connect() as conn:
@@ -2144,23 +2316,48 @@ class Database:
             )
 
     def last_task_run(self, task_type: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute(
                 "select * from task_runs where task_type = ? order by id desc limit 1",
                 (task_type,),
             ).fetchone()
         return dict(row) if row else None
 
-    def list_task_runs(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+    @staticmethod
+    def _task_summary_columns() -> str:
+        # Old task logs may contain thousands of items. Polling does not need
+        # to load or serialize their complete result arrays on every request.
+        valid = "case when json_valid(details_json) then details_json else '{}' end"
+        return (
+            "id, task_type, status, message, created_at, finished_at, "
+            f"json_remove({valid}, '$.added_items', '$.events') as details_json, "
+            f"coalesce(json_extract({valid}, '$.added_items_total'), json_array_length({valid}, '$.added_items'), 0) as added_items_total"
+        )
+
+    def latest_task_run(self, task_types: list[str], *, summary: bool = False, completed_only: bool = False) -> dict[str, Any] | None:
+        if not task_types:
+            return None
+        columns = self._task_summary_columns() if summary else "*"
+        placeholders = ",".join("?" for _ in task_types)
+        completed = " and status != 'running'" if completed_only else ""
+        with self.read_connect() as conn:
+            row = conn.execute(
+                f"select {columns} from task_runs where task_type in ({placeholders}){completed} order by id desc limit 1",
+                task_types,
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_task_runs(self, limit: int = 50, *, summary: bool = False) -> list[dict[str, Any]]:
+        columns = self._task_summary_columns() if summary else "*"
+        with self.read_connect() as conn:
             rows = conn.execute(
-                "select * from task_runs order by id desc limit ?",
-                (limit,),
+                f"select {columns} from task_runs order by id desc limit ?",
+                (max(1, min(500, int(limit))),),
             ).fetchall()
         return [dict(row) for row in rows]
 
     def get_task_run(self, task_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute("select * from task_runs where id = ?", (task_id,)).fetchone()
         return dict(row) if row else None
 
@@ -2172,7 +2369,7 @@ class Database:
             return int(cursor.rowcount or 0)
 
     def get_sidebar_count_cache(self) -> dict[str, Any]:
-        with self.control_connect() as conn:
+        with self.control_connect(read_only=True) as conn:
             rows = conn.execute("select * from sidebar_count_cache order by key asc").fetchall()
         counts = {str(row["key"]): int(row["count"] or 0) for row in rows}
         updated_at = {str(row["key"]): row["updated_at"] for row in rows}
@@ -2184,18 +2381,27 @@ class Database:
         return {"counts": counts, "updated_at": updated_at, "payloads": payloads}
 
     def set_sidebar_count(self, key: str, count: int, label: str) -> None:
-        with self.connect() as conn:
-            conn.execute(
-                """
-                insert into sidebar_count_cache(key, count, label, payload_json, updated_at)
-                values (?, ?, ?, null, ?)
-                on conflict(key) do update set
-                    count = excluded.count,
-                    label = excluded.label,
-                    updated_at = excluded.updated_at
-                """,
-                (str(key), max(0, int(count)), str(label), now_iso()),
-            )
+        # This is a derived display cache. Polling must not wait behind a long
+        # writer merely to republish a count; the next refresh can persist it.
+        if self.backups.lock.locked() or not self._write_lock.acquire(blocking=False):
+            return
+        try:
+            with self.control_connect() as conn:
+                conn.execute(
+                    """
+                    insert into sidebar_count_cache(key, count, label, payload_json, updated_at)
+                    values (?, ?, ?, null, ?)
+                    on conflict(key) do update set
+                        count = excluded.count,
+                        label = excluded.label,
+                        updated_at = excluded.updated_at
+                    where sidebar_count_cache.count != excluded.count
+                       or sidebar_count_cache.label is not excluded.label
+                    """,
+                    (str(key), max(0, int(count)), str(label), now_iso()),
+                )
+        finally:
+            self._write_lock.release()
 
     def refresh_sidebar_count_cache(self, keys: list[str] | None = None) -> dict[str, Any]:
         requested = {str(key) for key in keys or [] if str(key)}
@@ -2205,27 +2411,35 @@ class Database:
             requested.add("video")
         computed = self._compute_sidebar_counts(requested)
         now = now_iso()
-        with self.connect() as conn:
-            for key, value in computed.items():
-                conn.execute(
-                    """
-                    insert into sidebar_count_cache(key, count, label, payload_json, updated_at)
-                    values (?, ?, ?, ?, ?)
-                    on conflict(key) do update set
-                        count = excluded.count,
-                        label = excluded.label,
-                        payload_json = excluded.payload_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        key,
-                        int(value.get("count") or 0),
-                        value.get("label"),
-                        dumps_json(value.get("payload")) if value.get("payload") is not None else None,
-                        now,
-                    ),
-                )
-        return self.get_sidebar_count_cache()
+        if not self.backups.lock.locked() and self._write_lock.acquire(blocking=False):
+            try:
+                with self.control_connect() as conn:
+                    for key, value in computed.items():
+                        conn.execute(
+                            """
+                            insert into sidebar_count_cache(key, count, label, payload_json, updated_at)
+                            values (?, ?, ?, ?, ?)
+                            on conflict(key) do update set
+                                count = excluded.count,
+                                label = excluded.label,
+                                payload_json = excluded.payload_json,
+                                updated_at = excluded.updated_at
+                            """,
+                            (key, int(value.get("count") or 0), value.get("label"),
+                             dumps_json(value.get("payload")) if value.get("payload") is not None else None, now),
+                        )
+            finally:
+                self._write_lock.release()
+        result = self.get_sidebar_count_cache()
+        # Return the current calculation even if cache persistence was skipped.
+        for key, value in computed.items():
+            result["counts"][key] = int(value.get("count") or 0)
+            result["updated_at"][key] = now
+            if value.get("payload") is None:
+                result["payloads"].pop(key, None)
+            else:
+                result["payloads"][key] = value["payload"]
+        return result
 
     def _compute_sidebar_counts(self, keys: set[str]) -> dict[str, dict[str, Any]]:
         labels = {
@@ -2242,7 +2456,7 @@ class Database:
             "sites": "站点订阅",
         }
         output: dict[str, dict[str, Any]] = {}
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             if keys & {"all", "favorites", "livephoto"}:
                 source_table = "folder_index" if self._gallery_index_ready_conn(conn) else "folders"
                 row = conn.execute(
@@ -2342,7 +2556,7 @@ class Database:
             )
 
     def list_review_items(self, status: str = "pending") -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 "select * from review_items where status = ? order by updated_at desc",
                 (status,),
@@ -2350,7 +2564,7 @@ class Database:
         return [dict(row) for row in rows]
 
     def get_review_item(self, item_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute("select * from review_items where id = ?", (item_id,)).fetchone()
         return dict(row) if row else None
 
@@ -2448,14 +2662,14 @@ class Database:
             )
 
     def list_trash_items(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 "select * from trash_items where restored_at is null order by deleted_at desc"
             ).fetchall()
         return [dict(row) for row in rows]
 
     def get_trash_item(self, item_id: int) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             row = conn.execute("select * from trash_items where id = ?", (item_id,)).fetchone()
         return dict(row) if row else None
 
@@ -2465,6 +2679,20 @@ class Database:
                 "update trash_items set restored_at = ? where id = ?",
                 (now_iso(), item_id),
             )
+
+    def restore_trash_metadata(self, item_id: int) -> None:
+        """Restore the blacklist and trash state in one committed transaction."""
+        with self.connect() as conn:
+            item = conn.execute("select * from trash_items where id = ?", (item_id,)).fetchone()
+            if not item:
+                raise RuntimeError("垃圾桶内容不存在")
+            if item["restored_at"]:
+                return
+            folder = loads_json(item["folder_json"], {})
+            identity = (str(folder["top_dynamic_id"]), str(folder["source_dynamic_id"]))
+            conn.execute("delete from blacklist_items where top_dynamic_id = ? and source_dynamic_id = ?", identity)
+            conn.execute("delete from deleted_pair_marks where top_dynamic_id = ? and source_dynamic_id = ?", identity)
+            conn.execute("update trash_items set restored_at = ? where id = ?", (now_iso(), item_id))
 
     def delete_folder(self, folder_name: str) -> None:
         with self.connect() as conn:
@@ -2522,7 +2750,7 @@ class Database:
             )
 
     def list_filter_logs(self, limit: int = 200) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 "select * from filter_logs order by id desc limit ?",
                 (limit,),
@@ -2541,9 +2769,9 @@ class Database:
 
     def gallery_page_cache_signature(self) -> str:
         if self.modules_enabled:
-            with self.browse_connect() as conn:
+            with self.browse_connect(read_only=True) as conn:
                 return str(conn.execute('select revision from content_revision where id=1').fetchone()[0])
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             return self._content_revision(conn)
 
     def _content_revision(self, conn) -> str:
@@ -2555,7 +2783,7 @@ class Database:
         # counts share a read snapshot, so concurrent writes cannot poison a
         # cached revision with counts from another transaction. Cache hits only
         # read three one-row counters and never write a persistent cache.
-        with self._stats_lock, self.connect() as conn:
+        with self._stats_lock, self.read_connect() as conn:
             conn.execute('begin')
             signature = (self.modules_enabled, self._content_revision(conn), *extra)
             cached = self._stats_cache.get(key)
@@ -2566,7 +2794,7 @@ class Database:
             return result
 
     def get_gallery_page_cache(self, cache_key: str, signature: str) -> dict[str, Any] | None:
-        with self.browse_connect() as conn:
+        with self.browse_connect(read_only=True) as conn:
             row = conn.execute(
                 "select * from gallery_page_cache where cache_key = ? limit 1",
                 (str(cache_key),),
@@ -2574,24 +2802,28 @@ class Database:
             if not row:
                 return None
             if str(row["signature"]) != str(signature):
-                conn.execute("delete from gallery_page_cache where cache_key = ?", (str(cache_key),))
                 return None
         return dict(row)
 
     def set_gallery_page_cache(self, cache_key: str, signature: str, payload: dict[str, Any]) -> None:
-        with self.browse_connect() as conn:
-            conn.execute(
-                """
-                insert into gallery_page_cache(cache_key, signature, payload_json, updated_at)
-                values (?, ?, ?, ?)
-                on conflict(cache_key) do update set
-                    signature = excluded.signature,
-                    payload_json = excluded.payload_json,
-                    updated_at = excluded.updated_at
-                """,
-                (str(cache_key), str(signature), dumps_json(payload), now_iso()),
-            )
-            conn.execute('delete from gallery_page_cache where cache_key in (select cache_key from gallery_page_cache order by updated_at desc, rowid desc limit -1 offset 256)')
+        if self.backups.lock.locked() or not self._write_lock.acquire(blocking=False):
+            return
+        try:
+            with self.browse_connect() as conn:
+                conn.execute(
+                    """
+                    insert into gallery_page_cache(cache_key, signature, payload_json, updated_at)
+                    values (?, ?, ?, ?)
+                    on conflict(cache_key) do update set
+                        signature = excluded.signature,
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(cache_key), str(signature), dumps_json(payload), now_iso()),
+                )
+                conn.execute('delete from gallery_page_cache where cache_key in (select cache_key from gallery_page_cache order by updated_at desc, rowid desc limit -1 offset 256)')
+        finally:
+            self._write_lock.release()
 
     def replace_gallery_index(
         self,
@@ -2768,12 +3000,12 @@ class Database:
 
     def gallery_index_ready(self) -> bool:
         if self.shards_enabled:
-            with self.browse_connect() as conn:
+            with self.browse_connect(read_only=True) as conn:
                 counts = conn.execute("select expected_folders,(select rows from table_counts where name='folder_index') from gallery_state where id=1").fetchone()
             if not counts or counts[0] != counts[1]:
                 return False
             return counts[0] == 0 or int(self.get_settings().get('gallery_index_version') or 0) == GALLERY_INDEX_VERSION
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             counts = conn.execute(
                 """
                 select
@@ -2789,38 +3021,34 @@ class Database:
         return folder_rows == 0 or int(settings.get("gallery_index_version") or 0) == GALLERY_INDEX_VERSION
 
     def _query_browse_page(self, table, where_sql, params, page, page_size, column, direction, random_order, random_seed=None):
-        # Each boundary is a small lookup entry for the next waterfall page.
-        # Deep sequential browsing seeks into the B tree instead of walking OFFSET.
         if random_order:
             snapshot = page_keys(self, table, where_sql, params, random_seed, page, page_size)
             key_column = "item_key" if table == "pair_index" else "folder_name"
             keys = snapshot["keys"]
             if not keys:
                 return {"total": snapshot["total"], "items": []}
-            with (self.browse_connect() if self.shards_enabled else self.connect()) as conn:
+            with (self.browse_connect(read_only=True) if self.shards_enabled else self.read_connect()) as conn:
                 marks = ",".join("?" for _ in keys)
                 rows = {row[key_column]: dict(row) for row in conn.execute(
                     f"select * from {table} where {key_column} in ({marks}) and ({where_sql})", [*keys, *params])}
             return {"total": snapshot["total"], "items": [rows[key] for key in keys if key in rows]}
-        revision = self.gallery_page_cache_signature()
         key = dumps_json([table, where_sql, params, page_size, column, direction])
         pair = table == 'pair_index'
         order = f"{column} {direction}, folder_name {direction}" + (", pair_index asc" if pair else "")
-        with (self.browse_connect() if self.shards_enabled else self.connect()) as conn:
+        # Query first on a read-only snapshot. Boundary cache writes are optional
+        # and never make an interactive page wait behind backup/maintenance I/O.
+        with (self.browse_connect(read_only=True) if self.shards_enabled else self.read_connect()) as conn:
+            conn.execute('begin')
+            revision_table = 'browse.content_revision' if self.modules_enabled and not self.shards_enabled else 'content_revision'
+            revision = str(conn.execute(f'select revision from {revision_table} where id=1').fetchone()[0])
             cached = conn.execute('select * from browse_queries where query_key=?', (key,)).fetchone()
-            if not cached or cached['revision'] != revision:
-                total = conn.execute(f'select count(*) from {table} where {where_sql}', params).fetchone()[0]
-                conn.execute('delete from browse_boundaries where query_key=?', (key,))
-                conn.execute('insert or replace into browse_queries values(?,?,?)', (key, revision, total))
-            else:
-                total = cached['total']
-            boundary = conn.execute('select * from browse_boundaries where query_key=? and page=?', (key, page)).fetchone()
+            valid = bool(cached and cached['revision'] == revision)
+            total = cached['total'] if valid else conn.execute(f'select count(*) from {table} where {where_sql}', params).fetchone()[0]
+            boundary = conn.execute('select * from browse_boundaries where query_key=? and page=?', (key, page)).fetchone() if valid else None
             predicate, values = '', []
             offset = max(page - 1, 0) * page_size
             if boundary:
                 op = '>' if direction == 'asc' else '<'
-                # The inclusive tuple bound seeks directly into the index;
-                # the residual handles pairs ascending within each folder.
                 if pair:
                     predicate = f' and ({column},folder_name) {op}= (?,?) and (({column},folder_name) {op} (?,?) or pair_index>?)'
                     values = [boundary['sort_value'], boundary['folder_name']] * 2 + [boundary['pair_index']]
@@ -2829,13 +3057,21 @@ class Database:
                     values = [boundary['sort_value'], boundary['folder_name']]
                 offset = 0
             rows = conn.execute(f'select * from {table} where ({where_sql}){predicate} order by {order} limit ? offset ?', [*params, *values, page_size, offset]).fetchall()
-            if rows:
-                last = rows[-1]
-                conn.execute('insert or ignore into browse_boundaries values(?,?,?,?,?)', (key, page+1, last[column], last['folder_name'], last['pair_index'] if pair else 0))
-            # Bound lookup storage even when filters/search combinations proliferate.
-            conn.execute('delete from browse_boundaries where query_key in (select query_key from browse_queries order by rowid desc limit -1 offset 128)')
-            conn.execute('delete from browse_queries where rowid in (select rowid from browse_queries order by rowid desc limit -1 offset 128)')
-        return {'total': total, 'items': [dict(row) for row in rows if row is not None]}
+        if self._write_lock.acquire(blocking=False):
+            try:
+                if not self.backups.lock.locked() and self.gallery_page_cache_signature() == revision:
+                    with (self.browse_connect() if self.shards_enabled else self.connect()) as conn:
+                        if not valid:
+                            conn.execute('delete from browse_boundaries where query_key=?', (key,))
+                            conn.execute('insert or replace into browse_queries values(?,?,?)', (key, revision, total))
+                        if rows:
+                            last = rows[-1]
+                            conn.execute('insert or ignore into browse_boundaries values(?,?,?,?,?)', (key, page+1, last[column], last['folder_name'], last['pair_index'] if pair else 0))
+                        conn.execute('delete from browse_boundaries where query_key in (select query_key from browse_queries order by rowid desc limit -1 offset 128)')
+                        conn.execute('delete from browse_queries where rowid in (select rowid from browse_queries order by rowid desc limit -1 offset 128)')
+            finally:
+                self._write_lock.release()
+        return {'total': total, 'items': [dict(row) for row in rows]}
 
     def query_folder_index(
         self,
@@ -2968,7 +3204,7 @@ class Database:
         }
 
     def subscription_stats_from_index(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with self.read_connect() as conn:
             rows = conn.execute(
                 """
                 select
@@ -2991,6 +3227,27 @@ class Database:
                 group by folder_index.subscription_uid
                 """
             ).fetchall()
+        return [dict(row) for row in rows]
+
+    def subscription_stats_from_content(self) -> list[dict[str, Any]]:
+        with self.read_connect() as conn:
+            rows = conn.execute("""
+                with media as (
+                    select folder_name, count(*) as asset_count,
+                           sum(media_type='image') as image_count,
+                           sum(media_type='livephoto') as livephoto_count
+                    from assets group by folder_name
+                )
+                select f.subscription_uid as uid, max(f.subscription_name) as uname,
+                       count(*) as folder_count, sum(coalesce(m.asset_count,0)) as asset_count,
+                       sum(case when coalesce(m.image_count,0)=0 then f.has_images else m.image_count end) as image_count,
+                       sum(case when coalesce(m.livephoto_count,0)=0 then f.has_livephoto else m.livephoto_count end) as livephoto_count,
+                       max(f.pub_ts) as latest_content_ts,
+                       (select latest.pub_time from folders latest where latest.subscription_uid=f.subscription_uid
+                        order by latest.pub_ts desc,latest.folder_name desc limit 1) as latest_content_at
+                from folders f left join media m using(folder_name)
+                where coalesce(f.subscription_uid,'') != '' group by f.subscription_uid
+            """).fetchall()
         return [dict(row) for row in rows]
 
     def _gallery_index_where(
@@ -3080,4 +3337,5 @@ class Database:
             conn.execute("delete from trash_items")
             conn.execute("delete from duplicate_ignores")
             conn.execute("delete from duplicate_group_cache")
-            conn.execute("delete from task_runs")
+            # The queued clear operation still needs to publish its completion.
+            conn.execute("delete from task_runs where status != 'running'")

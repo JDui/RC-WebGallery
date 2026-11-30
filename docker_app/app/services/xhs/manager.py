@@ -387,15 +387,15 @@ class XhsManager:
 
     def _download_pending(self, source, session_id, stats, cooperate, progress):
         with self.db.connect() as conn:
-            posts = [dict(row) for row in conn.execute('''select p.*,l.note_id,l.note_type,l.author_id,l.author_name,d.status as download_status,d.media_revision
+            total, last_id = conn.execute('''select count(*),coalesce(max(p.id),0)
                 from xhs_note_downloads d join site_posts p on p.id=d.post_id join xhs_like_state l on l.site_post_id=p.id
-                where p.source_id=? and d.status != 'ready' order by p.id''', (source['source_id'],))]
+                where p.source_id=? and d.status != 'ready' ''', (source['source_id'],)).fetchone()
         quota = source['media_quota_mb'] * 1024 * 1024
-        for index, post in enumerate(posts):
+        for index, post in enumerate(self._pending_posts(source['source_id'], int(last_id))):
             if cooperate:
                 cooperate()
             if progress:
-                progress(index, len(posts))
+                progress(index, int(total))
             dynamic_id = f"site:{source['source_id']}:{post['id']}"
             if (post['is_blocked'] or self.db.is_blacklisted(dynamic_id, dynamic_id)
                     or self.db.is_site_post_in_active_trash(source['source_id'], post['url'])):
@@ -525,6 +525,21 @@ class XhsManager:
                 if category in {'NEEDS_REAUTH', 'RATE_LIMITED', 'NEEDS_MANUAL_VERIFICATION', 'MEDIA_QUOTA_EXCEEDED',
                                 'CANCELLED', 'MEDIA_CANCELLED'}:
                     raise
+
+    def _pending_posts(self, source_id, last_id, *, batch_size=100):
+        after = 0
+        while after < last_id:
+            with self.db.connect() as conn:
+                page = [dict(row) for row in conn.execute('''select p.*,l.note_id,l.note_type,l.author_id,l.author_name,
+                    d.status as download_status,d.media_revision from xhs_note_downloads d
+                    join site_posts p on p.id=d.post_id join xhs_like_state l on l.site_post_id=p.id
+                    where p.source_id=? and d.status != 'ready' and p.id>? and p.id<=?
+                    order by p.id limit ?''', (source_id, after, last_id, batch_size))]
+            if not page:
+                return
+            after = int(page[-1]['id'])
+            # No DB lock/cursor remains open while resolving or downloading.
+            yield from page
 
     def _note_result(self, post_id, status, error=None):
         with self.db.connect() as conn:

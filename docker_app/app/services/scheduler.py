@@ -54,7 +54,9 @@ class SchedulerService:
         upgrade = getattr(self.pull_manager, 'data_upgrade', None)
         if upgrade and upgrade.blocked:
             return
-        self.db.backups.create()
+        self.pull_manager.start_background_action(
+            'database-backup', '备份数据库', self.db.backups.create, queue_rank=100,
+        )
 
     def start_scheduled_pull(self) -> None:
         self.pull_manager.start_pull()

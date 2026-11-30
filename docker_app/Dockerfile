@@ -46,6 +46,16 @@ COPY --from=novnc-assets /novnc/usr/share/novnc /novnc
 RUN npx --yes esbuild@0.25.0 /novnc/core/rfb.js --bundle --format=iife \
     --global-name=NoVNC --target=es2020 --minify --outfile=/novnc/rfb.bundle.js
 
+# Compile for the target architecture and the same libc as the runtime. The
+# compiler is not shipped in the final image; Python remains a safe fallback.
+FROM python:3.12-slim-bookworm AS duplicate-native
+ARG DEBIAN_MIRROR
+RUN sed -i "s|http://deb.debian.org|$DEBIAN_MIRROR|g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends g++ \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker_app/native/duplicate_index.cpp /tmp/duplicate_index.cpp
+RUN g++ -O3 -DNDEBUG -std=c++17 /tmp/duplicate_index.cpp -o /duplicate-index-worker
+
 FROM python:3.12-slim-bookworm
 ARG DEBIAN_MIRROR
 
@@ -58,6 +68,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_STORAGE_ROOT=/storage \
     APP_MEDIA_WORKER_BIN=/opt/zzs/bin/media-worker \
     APP_INDEXER_BIN=/opt/zzs/bin/indexer \
+    APP_DUPLICATE_INDEX_BIN=/opt/zzs/bin/duplicate-index-worker \
     APP_THUMBNAIL_WORKERS=1 \
     XHS_EMBEDDED=1 PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 
@@ -69,14 +80,14 @@ RUN sed -i "s|http://deb.debian.org|$DEBIAN_MIRROR|g" /etc/apt/sources.list.d/de
        libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 \
        libdrm2 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 \
        libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 \
-       fonts-liberation fonts-wqy-microhei libimage-exiftool-perl \
+       fonts-liberation fonts-wqy-microhei libimage-exiftool-perl ffmpeg libstdc++6 \
     && find /usr/lib -maxdepth 2 -type d -name dri -exec rm -rf {} + \
     && find /usr/lib -maxdepth 2 \( -type f -o -type l \) \
              \( -name 'libLLVM-*.so*' -o -name 'libz3.so*' \
-                -o -name 'libicu*.so*' -o -name 'libxml2.so*' \
                 -o -name 'libtcl*.so*' -o -name 'libtk*.so*' \) -delete \
     && rm -rf /usr/share/tcltk \
     && rm -f /usr/bin/tclsh8.6 /usr/bin/wish8.6 \
+    && ffmpeg -version >/dev/null && ffprobe -version >/dev/null \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/zzs/docker_app
@@ -95,6 +106,7 @@ RUN useradd --create-home --uid 1000 pwuser
 RUN mkdir -p /storage/config /storage/data /workspace /workspace/LivePhoto
 
 COPY docker_app /opt/zzs/docker_app
+COPY --from=duplicate-native /duplicate-index-worker /opt/zzs/bin/duplicate-index-worker
 RUN mkdir -p /opt/zzs/bin \
     && printf '#!/bin/sh\nexec python -m app.sidecars.media_worker "$@"\n' > /opt/zzs/bin/media-worker \
     && printf '#!/bin/sh\nexec python -m app.sidecars.indexer "$@"\n' > /opt/zzs/bin/indexer \

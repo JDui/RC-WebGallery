@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http.client import IncompleteRead
+import hashlib
 import os
 import random
 import threading
@@ -17,6 +18,7 @@ from app.db import Database
 from app.services.database_safety import durable_replace
 from app.services.bilibili import BilibiliAuthService
 from app.services.cleanup import CleanupService
+from app.services.cleanup_jobs import CleanupJobs
 from app.services.filtering import FilterEngine
 from app.services.legacy_import import LegacyImporter
 from app.services.legacy_bridge import (
@@ -70,6 +72,10 @@ class QueuedTask:
     payload: dict[str, Any] = field(default_factory=dict)
     queued_at: str = field(default_factory=now_iso)
     priority: str = BACKGROUND
+    rank: int = 50
+    queued_monotonic: float = field(default_factory=time.monotonic)
+    key: str = ""
+    target: Any = field(default=None, repr=False)
 
 
 def live_url(pic: dict) -> str:
@@ -145,9 +151,19 @@ class PullManager:
         self.legacy_importer = legacy_importer
         self.priority = priority
         self._lock = threading.Lock()
-        self._queue_lock = threading.Lock()
+        self._queue_lock = threading.RLock()
         self._queue: deque[QueuedTask] = deque()
         self._next_queue_id = 1
+        self._active_task_key: str | None = None
+        self._task_epoch = 0
+        self._worker_context = threading.local()
+        if getattr(self.indexer, "thumbnailer", None) is not None:
+            self.indexer.thumbnailer.cooperate = self._media_checkpoint
+        self._cleanup_jobs = CleanupJobs(db.db_path.parent)
+        try:
+            self._max_queued_tasks = max(8, min(512, int(os.environ.get("APP_MAX_QUEUED_TASKS", "64"))))
+        except ValueError:
+            self._max_queued_tasks = 64
         self._pause_requested = False
         self._cancel_requested = False
         self.site_syncer: Any | None = None
@@ -198,6 +214,52 @@ class PullManager:
 
     def attach_duplicate_service(self, duplicate_service: Any) -> None:
         self.duplicate_service = duplicate_service
+        duplicate_service.scan_checkpoint = self._cooperate
+
+    def duplicate_scan_state(self) -> dict[str, bool]:
+        with self._queue_lock:
+            queued = any(task.kind == "duplicate-scan" for task in self._queue)
+            running = self._lock.locked() and self._status.get("mode") == "duplicate-scan"
+        return {"scan_queued": queued, "scanning": running or bool(getattr(self.duplicate_service, "scanning", False))}
+
+    def start_duplicate_scan(self) -> dict[str, Any]:
+        if self.duplicate_service is None:
+            raise RuntimeError("重复图片检测服务尚未初始化")
+        self._queue_or_start("duplicate-scan", "检测重复图片", self._run_duplicate_scan)
+        return self.duplicate_scan_state()
+
+    def _run_duplicate_scan(self) -> None:
+        task_id = self.db.create_task_run("duplicate-scan", "running", "正在检测重复图片")
+        try:
+            self._cooperate()
+            result = self.duplicate_service.list_groups(force=True, limit=1)
+            details = {key: value for key, value in result.items() if key != "items"}
+            self.db.finish_task_run(task_id, "success", f"检测完成：{result.get('total', 0)} 组", details)
+            self._status = {"running": False, "message": "重复图片检测完成", "mode": "idle", "stats": details}
+        except Exception as exc:
+            status = "cancelled" if self._cancel_requested else "failed"
+            self.db.finish_task_run(task_id, status, str(exc), {"error": str(exc)})
+            self._status = {"running": False, "message": str(exc), "mode": "idle"}
+        finally:
+            self._release()
+            self._run_next_queued_task()
+
+    def start_background_action(self, kind: str, label: str, callback, *, queue_rank: int | None = None) -> dict[str, Any]:
+        def run() -> None:
+            task_id = self.db.create_task_run(kind, "running", label)
+            try:
+                self._cooperate()
+                details = callback() or {}
+                self.db.finish_task_run(task_id, "success", details.get("message", f"{label}完成"), details)
+                self._status = {"running": False, "message": f"{label}完成", "mode": "idle", "stats": details}
+            except Exception as exc:
+                self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", str(exc), {"error": str(exc)})
+                self._status = {"running": False, "message": str(exc), "mode": "idle"}
+            finally:
+                self._release()
+                self._run_next_queued_task()
+        queued = self._queue_or_start(kind, label, run, queue_rank=queue_rank)
+        return {"ok": True, "queued": queued, "message": f"{label}已提交，可在任务队列中查看进度"}
 
     def attach_xhs_manager(self, manager: Any) -> None:
         self.xhs_manager = manager
@@ -210,7 +272,11 @@ class PullManager:
         job, created = self.xhs_manager.reserve_job(source_id, job_id=job_id, force_full=force_full, media_only=media_only)
         queued = False
         if created:
-            queued = self._queue_or_start('xhs-sync', '同步小红书本人点赞', self._run_xhs_sync, job['job_id'])
+            try:
+                queued = self._queue_or_start('xhs-sync', '同步小红书本人点赞', self._run_xhs_sync, job['job_id'])
+            except Exception:
+                self.xhs_manager.cancel_queued(str(job['job_id']))
+                raise
         return {'ok': True, 'job_id': job['job_id'], 'queued': queued, 'replayed': not created,
                 'message': '小红书同步已提交', 'sidebar_counts': self.db.refresh_sidebar_count_cache(['tasks'])}
 
@@ -290,11 +356,9 @@ class PullManager:
         return self.db.refresh_sidebar_count_cache(["all", "favorites", "livephoto", "trash", "tasks"])
 
     def start_startup_sync(self) -> bool:
-        if not self._acquire(mode="startup", message="启动后整理图库"):
-            return False
-        thread = threading.Thread(target=self._run_startup_sync, daemon=True)
-        thread.start()
-        return True
+        if self._cleanup_jobs.next_job() is not None:
+            self._queue_or_start("file-cleanup", "清理已删除文件", self._run_file_cleanup, internal=True)
+        return not self._queue_or_start("startup", "启动后整理图库", self._run_startup_sync)
 
     def start_pull(self) -> dict[str, Any]:
         settings = self.db.get_settings()
@@ -337,30 +401,52 @@ class PullManager:
         }
 
     def unsubscribe_and_delete(self, uid: str) -> dict[str, Any]:
-        self._background_checkpoint()
-        subscription = self.db.get_subscription(uid)
-        if not subscription:
+        if not self.db.get_subscription(uid):
             raise RuntimeError("订阅不存在")
-        folders = [folder for folder in self.db.list_folders() if str(folder.get("subscription_uid") or "") == str(uid)]
-        removed_dirs = 0
-        for folder in folders:
-            self.db.clear_deleted_pair_marks(folder["top_dynamic_id"], folder["source_dynamic_id"])
-            removed_dirs += self.storage.remove_folder_assets(folder["folder_name"])
-            self.db.delete_folder(folder["folder_name"])
-        self.cleanup.run()
-        self.db.delete_subscription(uid)
-        return {"ok": True, "message": "已退订并删除相关内容", "removed_folders": len(folders), "removed_dirs": removed_dirs}
+        queued = self._queue_or_start("unsubscribe", "退订并删除相关内容", self._run_unsubscribe, str(uid), queue_rank=10)
+        return {"ok": True, "queued": queued, "message": "退订和相关内容清理已加入任务队列"}
+
+    def _run_unsubscribe(self, uid: str) -> None:
+        task_id = self.db.create_task_run("unsubscribe", "running", "退订并删除相关内容")
+        removed_folders = 0
+        try:
+            for folder in self.db.iter_folders(subscription_uids=[uid]):
+                self._cooperate()
+                self.db.clear_deleted_pair_marks(folder["top_dynamic_id"], folder["source_dynamic_id"])
+                self.db.delete_folder(folder["folder_name"])
+                self._run_background_cleanup(self._remove_folder_files, folder["folder_name"])
+                removed_folders += 1
+            self.db.delete_subscription(uid)
+            self.db.finish_task_run(task_id, "success", "已退订，文件清理将继续执行", {"removed_folders": removed_folders})
+            self._status = {"running": False, "message": "已退订，文件清理将继续执行", "mode": "idle"}
+        except Exception as exc:
+            self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", str(exc),
+                                    {"removed_folders": removed_folders, "error": str(exc)})
+            self._status = {"running": False, "message": str(exc), "mode": "idle"}
+        finally:
+            self._release()
+            self._run_next_queued_task()
 
     def start_review_approval(self, item_id: int) -> dict[str, Any]:
-        if not self.db.get_review_item(item_id):
-            raise RuntimeError("待审核项不存在")
-        self.db.set_review_status(item_id, "queued")
-        queued = self._queue_or_start(
-            "review",
-            f"处理待审核项 {item_id}",
-            self._run_review_download,
-            item_id,
-        )
+        # Reserve the short metadata write before touching the queue lock. A
+        # backup must not make all queue/status readers wait behind this action.
+        if not self.db._write_lock.acquire(timeout=0.1):
+            raise RuntimeError("数据库正在完成后台写入，请稍后重新提交审核")
+        try:
+            review_item = self.db.get_review_item(item_id)
+            if not review_item:
+                raise RuntimeError("待审核项不存在")
+            with self._queue_lock:
+                self.db.set_review_status(item_id, "queued")
+                try:
+                    queued = self._queue_or_start(
+                        "review", f"处理待审核项 {item_id}", self._run_review_download, item_id,
+                    )
+                except Exception:
+                    self.db.set_review_status(item_id, str(review_item.get("status") or "pending"))
+                    raise
+        finally:
+            self.db._write_lock.release()
         return {"ok": True, "message": "已加入任务队列" if queued else "已开始下载审核通过内容", "queued": queued}
 
     def start_validation(self) -> dict[str, Any]:
@@ -575,10 +661,11 @@ class PullManager:
             "sidebar_counts": self.db.refresh_sidebar_count_cache(["tasks"]),
         }
 
-    def start_duplicate_resolve(self, signature: str, keep_folder_name: str, folder_names: list[str]) -> dict[str, Any]:
+    def start_duplicate_resolve(self, signature: str, keep_folder_name: str, folder_names: list[str] | None = None,
+                                expected_generation: str | None = None) -> dict[str, Any]:
         if self.duplicate_service is None:
             raise RuntimeError("重复内容服务未初始化")
-        removed = [str(name) for name in folder_names if str(name) != str(keep_folder_name)]
+        removed = [str(name) for name in folder_names if str(name) != str(keep_folder_name)] if folder_names is not None else None
         queued = self._queue_or_start(
             "duplicate-resolve",
             f"仅保留重复贴文 {keep_folder_name}",
@@ -586,21 +673,23 @@ class PullManager:
             str(signature),
             str(keep_folder_name),
             removed,
+            expected_generation,
         )
         return {
             "ok": True,
             "queued": queued,
             "message": "仅保留贴文操作已加入后台队列",
             "kept": str(keep_folder_name),
-            "removed": removed,
+            "removed": removed or [],
             "sidebar_counts": self.db.refresh_sidebar_count_cache(["tasks"]),
         }
 
     def start_duplicate_cleanup(
         self,
         signature: str,
-        folder_names: list[str],
-        targets: list[dict[str, Any]],
+        folder_names: list[str] | None = None,
+        targets: list[dict[str, Any]] | None = None,
+        expected_generation: str | None = None,
     ) -> dict[str, Any]:
         if self.duplicate_service is None:
             raise RuntimeError("重复内容服务未初始化")
@@ -609,14 +698,15 @@ class PullManager:
             "仅清理重复图片",
             self._run_duplicate_cleanup,
             str(signature),
-            [str(name) for name in folder_names],
-            [dict(target) for target in targets],
+            [str(name) for name in folder_names] if folder_names is not None else None,
+            [dict(target) for target in targets] if targets is not None else None,
+            expected_generation,
         )
         return {
             "ok": True,
             "queued": queued,
             "message": "重复图片清理已加入后台队列",
-            "target_count": len(targets),
+            "target_count": len(targets) if targets is not None else None,
             "sidebar_counts": self.db.refresh_sidebar_count_cache(["tasks"]),
         }
 
@@ -627,16 +717,20 @@ class PullManager:
         return cached
 
     def refresh_storage_stats_cache(self) -> dict[str, Any]:
-        return self._refresh_storage_stats_cache()
+        result = self.start_background_action("storage-stats", "统计存储占用", self._refresh_storage_stats_cache, queue_rank=80)
+        return {**result, "stats": self.storage_stats()}
 
     def status(self) -> dict[str, Any]:
-        latest = self._latest_task_run([
+        task_types = [
             "pull", "review", "validate", "startup", "index", "thumbnail-rebuild", "site-sync",
-            "storage-cleanup", "icons", "subscription-icons", "site-icons", "duplicate-trash",
+            "storage-cleanup", "icons", "subscription-icons", "site-icons", "xhs-icons", "duplicate-trash",
             "duplicate-resolve", "duplicate-cleanup",
-            'xhs-sync', 'xhs-import', 'xhs-verify', 'xhs-authors',
-        ])
-        status = dict(self._status)
+            'xhs-sync', 'xhs-import', 'xhs-verify', 'xhs-authors', 'duplicate-scan', 'database-backup',
+            'file-cleanup', 'restore', 'clear', 'storage-stats', 'unsubscribe',
+        ]
+        latest = self._latest_task_run(task_types)
+        completed = self.db.latest_task_run(task_types, summary=True, completed_only=True)
+        status = self._status_summary(self._status)
         if str(status.get("mode") or "").startswith("site") and self.site_syncer is not None:
             site_status = self.site_syncer.status()
             status = {
@@ -648,8 +742,11 @@ class PullManager:
                 if key in site_status:
                     status[key] = site_status[key]
         queue = []
-        for position, task in enumerate(list(self._queue), start=1):
-            queue.append({**task.__dict__, "position": position})
+        with self._queue_lock:
+            pending = sorted(self._queue, key=self._queue_order)
+            for position, task in enumerate(pending, start=1):
+                queue.append({key: value for key, value in {**task.__dict__, "position": position}.items()
+                              if key not in {"key", "queued_monotonic", "target"}})
         return {
             **status,
             "priority": BACKGROUND if status.get("running") else "idle",
@@ -657,8 +754,10 @@ class PullManager:
             "paused": self._pause_requested,
             "cancel_requested": self._cancel_requested,
             "queue": queue,
+            "queue_capacity": self._max_queued_tasks,
             "events": self._runtime_events(),
             "last_run": latest,
+            "last_completed": completed,
             "gallery_index": self.db.gallery_index_status(),
         }
 
@@ -757,11 +856,19 @@ class PullManager:
             )
         if kind == "storage-cleanup":
             return self.start_storage_cleanup()
+        if kind == "file-cleanup":
+            queued = self._queue_or_start("file-cleanup", "清理已删除文件", self._run_file_cleanup, internal=True)
+            return {"ok": True, "queued": queued, "message": "已重新提交文件清理"}
+        if kind == "restore":
+            queued = self._queue_or_start("restore", "重新拉取已恢复动态", self._run_restore,
+                str(retry_action.get("top_dynamic_id") or ""), str(retry_action.get("source_dynamic_id") or ""),
+                str(retry_action.get("subscription_uid") or ""), retry_action.get("trash_item_id"))
+            return {"ok": True, "queued": queued, "message": "恢复任务已重新提交"}
         raise RuntimeError("当前任务不支持重试")
 
     def move_to_trash(self, folder_name: str, reason: str = "不喜欢") -> dict[str, Any]:
         self._background_checkpoint()
-        folder = next((item for item in self.db.list_folders() if item["folder_name"] == folder_name), None)
+        folder = self.db.get_folder(folder_name)
         if not folder:
             raise RuntimeError("动态不存在")
         assets = self.db.list_assets_for_folder(folder_name)
@@ -788,13 +895,33 @@ class PullManager:
         if not trash_item or trash_item.get("restored_at"):
             raise RuntimeError("垃圾桶内容不存在")
         folder = self._loads_payload(trash_item["folder_json"])
-        self.db.delete_blacklist_item(folder["top_dynamic_id"], folder["source_dynamic_id"])
-        self.db.clear_deleted_pair_marks(folder["top_dynamic_id"], folder["source_dynamic_id"])
-        self.db.mark_trash_restored(item_id)
         if repull_now:
-            self.restore_dynamic_now(folder["top_dynamic_id"], folder["source_dynamic_id"])
-            return {"ok": True, "message": "已恢复并重新拉取当前动态"}
+            queued = self._queue_or_start("restore", "重新拉取已恢复动态", self._run_restore,
+                                          str(folder["top_dynamic_id"]), str(folder["source_dynamic_id"]),
+                                          str(folder.get("subscription_uid") or ""), item_id)
+            return {"ok": True, "queued": queued, "message": "恢复和重新拉取已提交，可在任务队列中查看进度"}
+        self.db.restore_trash_metadata(item_id)
         return {"ok": True, "message": "已恢复黑名单状态，下次拉取时会重新纳入"}
+
+    def _run_restore(self, top_dynamic_id: str, source_dynamic_id: str, subscription_uid: str,
+                     trash_item_id: int | None = None) -> None:
+        retry_action = {"kind": "restore", "top_dynamic_id": top_dynamic_id, "source_dynamic_id": source_dynamic_id,
+                        "subscription_uid": subscription_uid, "trash_item_id": trash_item_id}
+        task_id = self.db.create_task_run("restore", "running", "重新拉取已恢复动态", {"retry_action": retry_action})
+        try:
+            self._cooperate()
+            if trash_item_id is not None:
+                self.db.restore_trash_metadata(int(trash_item_id))
+            self.restore_dynamic_now(top_dynamic_id, source_dynamic_id, subscription_uid=subscription_uid or None)
+            self.db.finish_task_run(task_id, "success", "已恢复并重新拉取动态")
+            self._status = {"running": False, "message": "已恢复并重新拉取动态", "mode": "idle"}
+        except Exception as exc:
+            self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", str(exc),
+                                    {"error": str(exc), "retry_action": retry_action})
+            self._status = {"running": False, "message": f"重新拉取失败：{exc}", "mode": "idle"}
+        finally:
+            self._release()
+            self._run_next_queued_task()
 
     def reject_review_item(self, item_id: int) -> dict[str, Any]:
         review_item = self.db.get_review_item(item_id)
@@ -828,20 +955,15 @@ class PullManager:
         return {"ok": True, "message": "已忽略并移入垃圾桶"}
 
     def clear_all_content(self) -> dict[str, Any]:
-        self._background_checkpoint()
-        if not self._acquire(mode="clear", message="正在清空内容数据"):
-            raise RuntimeError("已有任务正在执行")
-        try:
+        def clear() -> dict[str, Any]:
+            self._cooperate()
             removed = self.storage.clear_library_data()
             self.db.clear_content_data()
             self.cleanup.run()
-            self.indexer.rebuild_gallery_indexes()
-            storage_stats = self._refresh_storage_stats_cache()
-            self._status = {"running": False, "message": "内容数据已清空", "mode": "idle"}
-            return {"ok": True, "message": "已清空所有内容数据，登录状态已保留", "removed": removed, "storage_stats": storage_stats}
-        finally:
-            self._release()
-            self._run_next_queued_task()
+            self.indexer.rebuild_gallery_indexes(cooperate=self._cooperate)
+            return {"message": "已清空所有内容数据，登录状态已保留", "removed": removed,
+                    "storage_stats": self._refresh_storage_stats_cache()}
+        return self.start_background_action("clear", "清空内容数据", clear, queue_rank=10)
 
     def delete_pair(
         self,
@@ -853,7 +975,7 @@ class PullManager:
         reason: str = "手动删除",
     ) -> dict[str, Any]:
         self._background_checkpoint()
-        folder = next((item for item in self.db.list_folders() if item["folder_name"] == folder_name), None)
+        folder = self.db.get_folder(folder_name)
         if not folder:
             raise RuntimeError("动态不存在")
         assets = [asset for asset in self.db.list_assets_for_folder(folder_name) if int(asset["pair_index"]) == int(pair_index)]
@@ -979,7 +1101,8 @@ class PullManager:
         self,
         signature: str,
         keep_folder_name: str,
-        folder_names: list[str],
+        folder_names: list[str] | None,
+        expected_generation: str | None = None,
     ) -> None:
         task_id = self.db.create_task_run(
             "duplicate-resolve",
@@ -988,6 +1111,11 @@ class PullManager:
         )
         removed = []
         try:
+            if expected_generation is not None and self.duplicate_service.action_summary(signature)["cache_generation"] != expected_generation:
+                raise RuntimeError("重复检测结果已更新，请重新确认处理范围")
+            if folder_names is None:
+                folder_names = [name for name in self.duplicate_service.resolve_plan(signature, keep_folder_name)
+                                if name != keep_folder_name]
             with self.duplicate_service.track_deletions(folder_names=folder_names) as change:
                 current_folders = self.duplicate_service.resolve_plan(signature, keep_folder_name)
                 if set(folder_names) != set(current_folders) - {keep_folder_name}:
@@ -1016,8 +1144,9 @@ class PullManager:
     def _run_duplicate_cleanup(
         self,
         signature: str,
-        _folder_names: list[str],
-        targets: list[dict[str, Any]],
+        _folder_names: list[str] | None,
+        targets: list[dict[str, Any]] | None,
+        expected_generation: str | None = None,
     ) -> None:
         task_id = self.db.create_task_run(
             "duplicate-cleanup",
@@ -1025,6 +1154,10 @@ class PullManager:
             "开始清理重复图片",
         )
         try:
+            if expected_generation is not None and self.duplicate_service.action_summary(signature)["cache_generation"] != expected_generation:
+                raise RuntimeError("重复检测结果已更新，请重新确认处理范围")
+            if targets is None:
+                targets = self.duplicate_service.cleanup_plan(signature)["targets"]
             with self.duplicate_service.track_deletions(asset_ids=[int(target["asset_id"]) for target in targets]) as change:
                 self.duplicate_service.validate_cleanup_targets(signature, targets)
                 result = self.cleanup_duplicate_pairs(targets)
@@ -1043,36 +1176,53 @@ class PullManager:
             self._run_next_queued_task()
 
     def _run_background_cleanup(self, target, *args: Any) -> None:
-        thread = threading.Thread(target=self._background_cleanup_entry, args=(target, args), daemon=True)
-        thread.start()
+        kind = target.__name__
+        if kind not in {"_remove_folder_files", "_remove_pair_files", "_remove_duplicate_pair_files"}:
+            raise RuntimeError("不支持的后台文件清理任务")
+        self._cleanup_jobs.enqueue(kind, args)
+        self._queue_or_start("file-cleanup", "清理已删除文件", self._run_file_cleanup, internal=True)
 
-    def _background_cleanup_entry(self, target, args: tuple[Any, ...]) -> None:
+    def _run_file_cleanup(self) -> None:
+        task_id = self.db.create_task_run("file-cleanup", "running", "清理已删除文件")
+        completed = 0
         try:
-            self._background_checkpoint()
-            target(*args)
-        except Exception:
-            return
+            with self.storage.reference_protection() as protection:
+                while (path := self._cleanup_jobs.next_job()) is not None:
+                    self._cooperate()
+                    job = self._cleanup_jobs.read(path)
+                    kind = job.get("kind")
+                    if kind not in {"_remove_folder_files", "_remove_pair_files", "_remove_duplicate_pair_files"}:
+                        raise RuntimeError("后台文件清理记录类型无效")
+                    getattr(self, kind)(*job["args"], protection=protection)
+                    self._cleanup_jobs.complete(path)
+                    completed += 1
+            if completed:
+                self.cleanup.run()
+                self._refresh_storage_stats_cache()
+            self.db.finish_task_run(task_id, "success", "已删除文件清理完成", {"completed": completed})
+            self._status = {"running": False, "message": "已删除文件清理完成", "mode": "idle"}
+        except Exception as exc:
+            self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", str(exc),
+                                    {"completed": completed, "retry_action": {"kind": "file-cleanup"}, "error": str(exc)})
+            self._status = {"running": False, "message": f"文件清理未完成：{exc}", "mode": "idle"}
+        finally:
+            self._release()
+            self._run_next_queued_task()
 
-    def _remove_folder_files(self, folder_name: str) -> None:
-        self.storage.remove_folder_assets(folder_name)
-        self.cleanup.run()
-        self._refresh_storage_stats_cache()
+    def _remove_folder_files(self, folder_name: str, *, protection=None) -> None:
+        self.storage.remove_unreferenced_folder_files(folder_name, protection)
 
-    def _remove_pair_files(self, assets: list[dict[str, Any]], folder_name: str, remove_empty_folder: bool) -> None:
+    def _remove_pair_files(self, assets: list[dict[str, Any]], folder_name: str, remove_empty_folder: bool, *, protection=None) -> None:
         for asset in assets:
             self._background_checkpoint()
-            self.storage.remove_asset_files(asset)
+            self.storage.remove_unreferenced_asset_files(asset, protection)
         if remove_empty_folder:
-            self.storage.remove_folder_assets(folder_name)
-        self.cleanup.run()
-        self._refresh_storage_stats_cache()
+            self.storage.remove_unreferenced_folder_files(folder_name, protection)
 
-    def _remove_duplicate_pair_files(self, assets: list[dict[str, Any]]) -> None:
+    def _remove_duplicate_pair_files(self, assets: list[dict[str, Any]], *, protection=None) -> None:
         for asset in assets:
             self._background_checkpoint()
-            self.storage.remove_asset_files(asset)
-        self.cleanup.run()
-        self._refresh_storage_stats_cache()
+            self.storage.remove_unreferenced_asset_files(asset, protection)
 
     def _finalize_deleted_folder(self, folder_name: str, folder: dict[str, Any] | None = None) -> None:
         time.sleep(0.2)
@@ -1771,7 +1921,7 @@ class PullManager:
                 target="启动后整理图库并刷新页面索引",
                 next_step="导入旧数据",
             )
-            existing_folders = self.db.list_folders()
+            existing_folders = self.db.folder_count()
             import_stats = {"skipped": True}
             cleanup_stats = {"skipped": True}
             reindexed = False
@@ -1926,9 +2076,13 @@ class PullManager:
         with self._queue_lock:
             if any(task.kind == "index" for task in self._queue):
                 return False
+            if len(self._queue) >= self._max_queued_tasks:
+                self._append_event("后台队列已满，索引保持待更新状态")
+                return False
             queue_id = self._next_queue_id
             self._next_queue_id += 1
-            self._queue.append(QueuedTask(queue_id=queue_id, kind="index", label=label, payload={"args": []}))
+            self._queue.append(QueuedTask(queue_id=queue_id, kind="index", label=label, payload={"args": []},
+                                          rank=90, key=self._task_key("index", ())))
         return True
 
     def _run_review_download(self, item_id: int) -> None:
@@ -2129,11 +2283,9 @@ class PullManager:
             "skipped": 0,
         }
         cookie_state = self.auth.get_cookie_state()
-        folders = self.db.list_folders()
-        wanted_uids = {str(uid) for uid in target_uids} if target_uids else None
-        if wanted_uids is not None:
-            folders = [folder for folder in folders if str(folder.get("subscription_uid") or "") in wanted_uids]
-        total_folders = len(folders)
+        wanted_uids = [str(uid) for uid in target_uids] if target_uids else None
+        folders = self.db.iter_folders(subscription_uids=wanted_uids)
+        total_folders = self.db.folder_count(wanted_uids)
         self._set_progress(
             "validate",
             "正在准备内容校验",
@@ -2260,8 +2412,7 @@ class PullManager:
         host_uid = str(subscription["uid"])
         subscription_name = subscription.get("uname") or f"UID {host_uid}"
         options = self._subscription_options(settings, host_uid, subscription)
-        subscription_folders = [folder for folder in self.db.list_folders() if str(folder.get("subscription_uid") or "") == host_uid]
-        cutoff_ts = 0 if force_reload else max((int(folder.get("pub_ts", 0)) for folder in subscription_folders), default=0)
+        cutoff_ts = 0 if force_reload else self.db.latest_subscription_pub_ts(host_uid)
         self._append_event(
             "开始扫描订阅",
             uid=host_uid,
@@ -2469,8 +2620,14 @@ class PullManager:
         subscription: dict[str, Any] | None = None,
     ) -> int:
         existing = self.db.get_folder_by_dynamic(candidate.top_dynamic_id, candidate.source_dynamic_id)
-        used_names = {folder["folder_name"] for folder in self.db.list_folders()}
-        folder_name = existing["folder_name"] if existing else build_folder_name(candidate.pub_ts, candidate.text, used_names)
+        if existing:
+            folder_name = existing["folder_name"]
+        else:
+            base = build_folder_name(candidate.pub_ts, candidate.text, set())
+            folder_name, suffix = base, 2
+            while self.db.get_folder(folder_name) is not None:
+                folder_name = f"{base}_{suffix}"
+                suffix += 1
         self.storage.prepare_folder(folder_name, f"bilibili-{candidate.subscription_uid or settings['host_mid']}", self._folder_pub_time(candidate.pub_ts))
         saved_files = 0
         header_uid = str(candidate.subscription_uid or settings["host_mid"])
@@ -2721,20 +2878,89 @@ class PullManager:
         stats["updated_at"] = now_iso()
         return self.db.set_storage_stats_cache(stats)
 
-    def _queue_or_start(self, mode: str, label: str, target, *args) -> bool:
+    @staticmethod
+    def _task_key(mode: str, args: Any) -> str:
+        return hashlib.sha256((mode + ":" + dumps_json(args)).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _queue_rank(mode: str) -> int:
+        if mode.startswith("duplicate-") and mode != "duplicate-scan":
+            return 10
+        if mode == "review":
+            return 20
+        if mode in {"duplicate-scan", "validate", "thumbnail-rebuild", "storage-cleanup"}:
+            return 70
+        if mode in {"index", "database-backup"}:
+            return 90
+        return 50
+
+    @staticmethod
+    def _queue_order(task: QueuedTask) -> tuple[float, int]:
+        # Every 30 seconds of waiting earns a priority level; old maintenance
+        # tasks eventually run even under a steady stream of manual actions.
+        aged_rank = max(0.0, task.rank - (time.monotonic() - task.queued_monotonic) / 30)
+        return aged_rank, task.queue_id
+
+    def _worker_entry(self, target, args, epoch: int) -> None:
+        # Linux niceness applies to this worker thread and its subprocesses,
+        # leaving the ASGI event loop and request pool at normal priority.
+        try:
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+        except (AttributeError, OSError):
+            pass
+        self._worker_context.active = True
+        try:
+            target(*args)
+        except BaseException as exc:
+            # Also recover when a task fails before entering its own try/finally
+            # (for example while creating its task-run record).
+            if self._task_epoch == epoch:
+                self._status = {"running": False, "message": f"后台任务异常：{exc}", "mode": "idle"}
+                self._release()
+                self._run_next_queued_task()
+        finally:
+            self._worker_context.active = False
+
+    def _media_checkpoint(self) -> None:
+        # The thumbnailer is shared with short foreground helpers. A cancel
+        # request belongs only to this manager's active background worker.
+        if getattr(self._worker_context, "active", False):
+            self._cooperate()
+
+    def _start_worker(self, target, args=()) -> None:
+        thread = threading.Thread(target=self._worker_entry, args=(target, tuple(args), self._task_epoch), daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            self._release()
+            raise
+
+    def _queue_or_start(self, mode: str, label: str, target, *args, queue_rank: int | None = None, internal: bool = False) -> bool:
         with self._queue_lock:
             if getattr(self, 'data_upgrade', None) and self.data_upgrade.blocked:
                 raise RuntimeError('数据升级期间暂停后台任务')
-            if self._lock.locked():
+            key = self._task_key(mode, args)
+            if any(task.key == key for task in self._queue):
+                return True
+            coalesce_running = mode in {"duplicate-scan", "index", "validate", "thumbnail-rebuild", "database-backup", "restore", "unsubscribe", "review"} or mode.endswith("icons")
+            if coalesce_running and self._lock.locked() and self._active_task_key == key:
+                return True
+            if self._lock.locked() or self._queue:
+                if len(self._queue) >= self._max_queued_tasks and not (internal and mode == "file-cleanup"):
+                    raise RuntimeError(f"后台队列已满（{self._max_queued_tasks} 项），请等待或取消排队任务")
                 queue_id = self._next_queue_id
                 self._next_queue_id += 1
-                self._queue.append(QueuedTask(queue_id=queue_id, kind=mode, label=label, payload={"args": list(args)}))
+                self._queue.append(QueuedTask(queue_id=queue_id, kind=mode, label=label, payload={"args": list(args)},
+                                              rank=self._queue_rank(mode) if queue_rank is None else queue_rank, key=key, target=target))
+                if not self._lock.locked():
+                    self._start_next_locked()
                 return True
             self._pause_requested = False
             self._cancel_requested = False
-            self._acquire(mode=mode, message=f"开始{label}")
-            thread = threading.Thread(target=target, args=args, daemon=True)
-            thread.start()
+            if not self._acquire(mode=mode, message=f"开始{label}"):
+                raise RuntimeError("后台任务状态正在切换，请重试")
+            self._active_task_key = key
+            self._start_worker(target, args)
             return False
 
     def _run_next_queued_task(self) -> None:
@@ -2743,76 +2969,27 @@ class PullManager:
                 return
             if self._lock.locked() or not self._queue:
                 return
-            next_task = self._queue.popleft()
+            self._start_next_locked()
+
+    def _start_next_locked(self) -> None:
+        while self._queue and not self._lock.locked():
+            next_task = min(self._queue, key=self._queue_order)
+            self._queue.remove(next_task)
             self._pause_requested = False
             self._cancel_requested = False
-            self._acquire(mode=next_task.kind, message=f"开始{next_task.label}")
-            if next_task.kind == "pull":
-                thread = threading.Thread(target=self._run_pull, daemon=True)
-            elif next_task.kind == "subscription-pull":
-                uid = str(next_task.payload.get("args", [""])[0])
-                thread = threading.Thread(target=self._run_subscription_pull, args=(uid,), daemon=True)
-            elif next_task.kind == "subscription-reload":
-                uid = str(next_task.payload.get("args", [""])[0])
-                thread = threading.Thread(target=self._run_subscription_reload, args=(uid,), daemon=True)
-            elif next_task.kind == "review":
-                item_id = int(next_task.payload.get("args", [0])[0])
-                thread = threading.Thread(target=self._run_review_download, args=(item_id,), daemon=True)
-            elif next_task.kind == "validate":
-                thread = threading.Thread(target=self._run_validation, daemon=True)
-            elif next_task.kind == "index":
-                thread = threading.Thread(target=self._run_gallery_index_rebuild, daemon=True)
-            elif next_task.kind in {'livephoto-check', 'livephoto-repair', 'livephoto-repair-errors', 'livephoto-manual'}:
-                args = next_task.payload.get('args', [False])
-                target = self._run_livephoto_followup if len(args) == 3 else self._run_livephoto_maintenance
-                thread = threading.Thread(target=target, args=tuple(args), daemon=True)
-            elif next_task.kind == "thumbnail-rebuild":
-                level = str(next_task.payload.get("args", [""])[0])
-                thread = threading.Thread(target=self._run_thumbnail_rebuild, args=(level,), daemon=True)
-            elif next_task.kind == "site-sync":
-                raw_source_id = next_task.payload.get("args", [None])[0]
-                source_id = int(raw_source_id) if raw_source_id is not None else None
-                thread = threading.Thread(target=self._run_site_sync, args=(source_id,), daemon=True)
-            elif next_task.kind == 'xhs-sync':
-                job_id = str(next_task.payload.get('args', [''])[0])
-                thread = threading.Thread(target=self._run_xhs_sync, args=(job_id,), daemon=True)
-            elif next_task.kind == 'xhs-verify':
-                source_id = int(next_task.payload.get('args', [0])[0])
-                thread = threading.Thread(target=self._run_xhs_validation, args=(source_id,), daemon=True)
-            elif next_task.kind == 'xhs-authors':
-                thread = threading.Thread(target=self._run_xhs_author_check, daemon=True)
-            elif next_task.kind == "site-validate":
-                source_id = int(next_task.payload.get("args", [0])[0])
-                args = next_task.payload.get("args", [])
-                max_pages = args[1] if len(args) > 1 else None
-                thread = threading.Thread(target=self._run_site_validation, args=(source_id, max_pages), daemon=True)
-            elif next_task.kind == "storage-cleanup":
-                thread = threading.Thread(target=self._run_storage_cleanup, daemon=True)
-            elif next_task.kind == "duplicate-trash":
-                args = next_task.payload.get("args", [])
-                thread = threading.Thread(
-                    target=self._run_duplicate_trash,
-                    args=(str(args[0]), str(args[1])),
-                    daemon=True,
-                )
-            elif next_task.kind == "duplicate-resolve":
-                args = next_task.payload.get("args", [])
-                thread = threading.Thread(
-                    target=self._run_duplicate_resolve,
-                    args=(str(args[0]), str(args[1]), list(args[2])),
-                    daemon=True,
-                )
-            elif next_task.kind == "duplicate-cleanup":
-                args = next_task.payload.get("args", [])
-                thread = threading.Thread(
-                    target=self._run_duplicate_cleanup,
-                    args=(str(args[0]), list(args[1]), list(args[2])),
-                    daemon=True,
-                )
-            else:
-                self._release()
+            if not self._acquire(mode=next_task.kind, message=f"开始{next_task.label}"):
+                self._queue.appendleft(next_task)
                 return
-            thread.start()
+            self._active_task_key = next_task.key
+            registered = next_task.target
+            if registered is None and next_task.kind == "index":
+                registered = self._run_gallery_index_rebuild
+            if registered is None:
+                self._append_event("未识别的排队任务", kind=next_task.kind)
+                self._release()
+                continue
+            self._start_worker(registered, next_task.payload.get("args", []))
+            return
 
     def _cooperate(self) -> None:
         waited = self._background_checkpoint()
@@ -2836,12 +3013,19 @@ class PullManager:
         return self.priority.background_checkpoint()
 
     def _latest_task_run(self, task_types: list[str]) -> dict[str, Any] | None:
-        latest = None
-        for task_type in task_types:
-            current = self.db.last_task_run(task_type)
-            if current and (latest is None or current["id"] > latest["id"]):
-                latest = current
-        return latest
+        return self.db.latest_task_run(task_types, summary=True)
+
+    @staticmethod
+    def _status_summary(status: dict[str, Any]) -> dict[str, Any]:
+        result = dict(status)
+        stats = result.get("stats")
+        if isinstance(stats, dict):
+            stats = dict(stats)
+            items = stats.pop("added_items", None)
+            if isinstance(items, list):
+                stats["added_items_total"] = max(int(stats.get("added_items_total") or 0), len(items))
+            result["stats"] = stats
+        return result
 
     def _folder_needs_repair(self, folder_name: str, candidate: MatchCandidate | None, options: dict[str, bool]) -> bool:
         assets = self.db.list_assets_for_folder(folder_name)
@@ -2958,7 +3142,7 @@ class PullManager:
         )
 
     def _needs_library_reindex(self) -> bool:
-        db_folders = {folder["folder_name"] for folder in self.db.list_folders()}
+        db_folders = {folder["folder_name"] for folder in self.db.iter_folders()}
         disk_folders = self.storage.media_folder_names()
         if not disk_folders:
             return False
@@ -3042,6 +3226,7 @@ class PullManager:
     def _acquire(self, mode: str, message: str) -> bool:
         locked = self._lock.acquire(blocking=False)
         if locked:
+            self._task_epoch += 1
             self._event_log = deque(maxlen=120)
             self._status = {
                 "running": True,
@@ -3066,6 +3251,8 @@ class PullManager:
         return locked
 
     def _release(self) -> None:
+        self._status = self._status_summary(self._status)
+        self._active_task_key = None
         if self._lock.locked():
             self._lock.release()
 
