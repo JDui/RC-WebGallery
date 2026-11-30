@@ -696,7 +696,7 @@ def live_viewer_case(browser, base, reduced):
     try:
         page.evaluate("""() => {const a=app();a.viewerSequence=[{folder:{folder_name:'live'},pair:{pair_index:1,
           image:{url:'/media/first-original.svg',small_thumb_url:'/media/first-thumb.svg'},
-          livephoto:{url:'/media/slow-video.mp4',reverse_url:'/media/next-reverse.mp4'}}}];a.viewerIndex=0;
+          livephoto:{url:'/media/slow-video.mp4'}}}];a.viewerIndex=0;
           a.openViewerEntry(a.viewerSequence[0],false,false);}""")
         page.wait_for_function("app().viewer.open && app().viewerImageReady")
         page.wait_for_timeout(500)
@@ -722,11 +722,9 @@ def live_viewer_case(browser, base, reduced):
         page.wait_for_function("app().viewer.showVideo && !document.querySelector('.viewer-video').paused")
         page.wait_for_timeout(2300)
         check(page.evaluate("app().viewer.showVideo && document.querySelector('.viewer-video').loop && !document.querySelector('.viewer-video').paused"), "loop playback stopped")
-        page.evaluate("""() => {const a=app();a.playbackMode='pingpong';a.applyPlaybackMode(document.querySelector('.viewer-video'),true);}""")
-        page.wait_for_function("document.querySelector('.viewer-video').getAttribute('src')?.endsWith('/media/next-reverse.mp4')", timeout=5000)
-        page.wait_for_function("app().viewer.showVideo && !document.querySelector('.viewer-video').paused", timeout=5000)
+        check(page.evaluate("document.querySelector('.viewer-video').getAttribute('src') === '/media/slow-video.mp4'"), "loop changed the forward source")
         return {"poster":poster,"waiting":result['waiting'],"after":result['after'],"compositor_frames":len(result['pixels']),
-                "early_visible_video_frames":len(bad),"once_ended":stopped,"once_replay":True,"pause":True,"loop":True,"pingpong_reverse":True}
+                "early_visible_video_frames":len(bad),"once_ended":stopped,"once_replay":True,"pause":True,"forward_loop":True}
     finally:
         page.close()
 
@@ -805,27 +803,30 @@ def live_play_promise_race_case(browser, base):
         page.close()
 
 
-def live_pingpong_transition_case(browser, base, reduced=False):
+def live_forward_loop_case(browser, base, reduced=False):
     page = fresh(browser, base, reduced=reduced)
     try:
         page.evaluate("""() => {const a=app();a.viewerSequence=[{folder:{folder_name:'live-transition'},pair:{pair_index:1,
           image:{url:'/media/first-original.svg',small_thumb_url:'/media/first-thumb.svg'},
-          livephoto:{url:'/media/video-forward.mp4',reverse_url:'/media/slow-next-reverse.mp4'}}}];
+          livephoto:{url:'/media/video-forward.mp4'}}}];
           a.viewerIndex=0;a.openViewerEntry(a.viewerSequence[0],false,false);}""")
         page.wait_for_function("app().viewer.open && app().viewerImageReady")
-        page.evaluate("""() => {const a=app();a.playbackMode='pingpong';a.applyPlaybackMode(document.querySelector('.viewer-video'),true);}""")
+        page.evaluate("""() => {const a=app();a.playbackMode='loop';a.applyPlaybackMode(document.querySelector('.viewer-video'),true);}""")
         page.wait_for_function("app().viewer.showVideo && !document.querySelector('.viewer-video').paused", timeout=5000)
         page.wait_for_timeout(300)
         suffix = '-reduced' if reduced else ''
-        before = image_pixel(page, '.viewer-media.stage', 'live-pingpong-before'+suffix)
+        before = image_pixel(page, '.viewer-media.stage', 'live-loop-before'+suffix)
         check(before[2] > before[0], f"forward video is not visible: {before}")
-        result = capture(page, '.viewer-media.stage', 'live-pingpong-reverse'+suffix,
+        request_start = len(REQUESTS)
+        result = capture(page, '.viewer-media.stage', 'live-loop-repeat'+suffix,
                          lambda: page.evaluate("document.querySelector('.viewer-video').currentTime = document.querySelector('.viewer-video').duration - .15"), 3200)
         red = [s for s in result['pixels'] if s['pixel'][0] > s['pixel'][2]+25]
         check(not red and result['waiting'][2] > result['waiting'][0] and result['near_end'][2] > result['near_end'][0],
-              f"reverse source exposed static still during playback: {len(red)} red compositor frames; waiting={result['waiting']}, near={result['near_end']}")
-        check(page.evaluate("document.querySelector('.viewer-video').getAttribute('src')?.endsWith('/media/slow-next-reverse.mp4') && app().viewer.showVideo"), "reverse video did not start")
-        return {"before":before,"waiting":result['waiting'],"near":result['near_end'],"after":result['after'],"red_flash_frames":len(red),"frames":len(result['pixels'])}
+              f"forward loop exposed static still: {len(red)} red compositor frames; waiting={result['waiting']}, near={result['near_end']}")
+        check(page.evaluate("document.querySelector('.viewer-video').getAttribute('src') === '/media/video-forward.mp4' && app().viewer.showVideo"), "loop changed the forward source")
+        video_requests = [row['path'] for row in REQUESTS[request_start:] if '.mp4' in row['path']]
+        check(all(path == '/media/video-forward.mp4' for path in video_requests), f"loop requested another source: {video_requests}")
+        return {"before":before,"waiting":result['waiting'],"near":result['near_end'],"after":result['after'],"red_flash_frames":len(red),"frames":len(result['pixels']),"video_requests":video_requests}
     finally:
         page.close()
 
@@ -855,12 +856,14 @@ def live_frame_hit_test_case(browser, base):
     try:
         page.evaluate("""() => {const a=app();a.viewerSequence=[{folder:{folder_name:'live-hit'},pair:{pair_index:1,
           image:{url:'/media/first-original.svg',small_thumb_url:'/media/first-thumb.svg'},
-          livephoto:{url:'/media/video-hit-forward.mp4',reverse_url:'/media/slow-reverse-hit.mp4'}}}];
+          livephoto:{url:'/media/video-hit-forward.mp4'}}}];
           a.viewerIndex=0;a.openViewerEntry(a.viewerSequence[0],false,false);}""")
         page.wait_for_function("app().viewer.open && app().viewerImageReady")
-        page.evaluate("""() => {const a=app();a.playbackMode='pingpong';a.applyPlaybackMode(document.querySelector('.viewer-video'),true);}""")
+        page.evaluate("""() => {const a=app();a.playbackMode='loop';a.applyPlaybackMode(document.querySelector('.viewer-video'),true);}""")
         page.wait_for_function("app().viewer.showVideo && !document.querySelector('.viewer-video').paused", timeout=5000)
-        page.wait_for_function("app().viewerVideoFrameReady && !app().viewer.showVideo && document.querySelector('.viewer-video').getAttribute('src')?.endsWith('/media/slow-reverse-hit.mp4')", timeout=5000)
+        page.evaluate("""() => {const a=app(),v=document.querySelector('.viewer-video');
+          a.viewerVideoReady=()=>{};v.play=()=>new Promise(()=>{});a.applyPlaybackMode(v,true);}""")
+        page.wait_for_function("app().viewerVideoFrameReady && !app().viewer.showVideo", timeout=5000)
         dimensions = page.evaluate("""() => {const a=app(),s=document.querySelector('.viewer-media.stage'),m=a.viewerVisibleMedia(),r=a.viewerMediaDisplayRect(s,m);
           return {tag:m?.tagName,width:m?.width,height:m?.height,left:r.left,right:r.right};}""")
         check(dimensions['tag'] == 'CANVAS' and dimensions['width'] == 240 and dimensions['height'] == 320,
@@ -957,8 +960,8 @@ def run():
         case("live-viewer-reduced", lambda: live_viewer_case(browser,base,True))
         case("live-fail-hover", lambda: live_fail_hover_case(browser,base))
         case("live-play-promise-race", lambda: live_play_promise_race_case(browser,base))
-        case("live-pingpong-transition", lambda: live_pingpong_transition_case(browser,base))
-        case("live-pingpong-transition-reduced", lambda: live_pingpong_transition_case(browser,base,True))
+        case("live-forward-loop", lambda: live_forward_loop_case(browser,base))
+        case("live-forward-loop-reduced", lambda: live_forward_loop_case(browser,base,True))
         case("live-restart-transition", lambda: live_restart_transition_case(browser,base))
         case("live-restart-transition-reduced", lambda: live_restart_transition_case(browser,base,True))
         case("live-frame-hit-test", lambda: live_frame_hit_test_case(browser,base))

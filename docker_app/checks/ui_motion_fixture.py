@@ -175,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             if item['video_count']:
                 return self.send({'folder': item, 'pairs': [], 'videos': [{**asset(number), 'url': f'/media/{number}.mp4'}]})
             pairs = [{'pair_index': pair, 'image': asset(number, pair),
-                      'livephoto': {'url': f'/media/{number}.mp4', 'reverse_url': f'/media/{number}.mp4', 'cover_url': asset(number, pair)['url']} if pair == 1 and item['livephoto_count'] else None} for pair in (1, 2, 3)]
+                      'livephoto': {'url': f'/media/{number}.mp4', 'cover_url': asset(number, pair)['url']} if pair == 1 and item['livephoto_count'] else None} for pair in (1, 2, 3)]
             return self.send({'folder': item, 'pairs': pairs, 'videos': []})
         if path == '/api/health': return self.send({'ok': True, 'status': status(), 'site_status': {}, 'site_stats': {}, 'sidebar_counts': {'counts': COUNTS}, 'gallery_index': {'ready': True}})
         if path == '/api/sidebar-counts': return self.send({'counts': COUNTS, 'updated_at': {}})

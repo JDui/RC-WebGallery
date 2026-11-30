@@ -6,8 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shutil
-import struct
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -20,7 +18,7 @@ import pytest
 from app.services import media_indexer, media_process, site_parser, xhs
 from app.services.image_processing import thumbnail_image
 from app.services.media_indexer import MediaIndexer
-from app.services.media_process import MediaProcessError, _reverse_pcm, run_media
+from app.services.media_process import MediaProcessError, run_media
 from app.services.site_parser import PageFetcher, ParsedAsset, ParsedPost, PostSpool, SiteFetchInterrupted, SitePageTooLarge, SourceParser
 from app.services.thumbnailer import ThumbnailService
 from app.services.xhs.worker_client import MAX_WORKER_JSON_BYTES, WorkerError, _read_json_response
@@ -152,17 +150,6 @@ def test_thumbnail_preserves_oriented_original_dimensions_and_short_edge(tmp_pat
     assert not list(tmp_path.glob('.small-*'))
 
 
-def test_pcm_reversal_keeps_stereo_channels_together(tmp_path):
-    source, target = tmp_path / 'input.raw', tmp_path / 'output.raw'
-    frames = [(i, -i) for i in range(140000)]
-    with source.open('wb') as handle:
-        for frame in frames:
-            handle.write(struct.pack('<ii', *frame))
-    _reverse_pcm(source, target, 2)
-    with target.open('rb') as handle:
-        assert list(struct.iter_unpack('<ii', handle.read())) == list(reversed(frames))
-
-
 def test_process_timeout_and_stderr_are_bounded():
     started = time.monotonic()
     with pytest.raises(MediaProcessError, match='超时'):
@@ -173,7 +160,7 @@ def test_process_timeout_and_stderr_are_bounded():
     assert len(str(failure.value)) < 2200
 
 
-@pytest.mark.parametrize('operation', ['process', 'probe', 'cover', 'reverse'])
+@pytest.mark.parametrize('operation', ['process', 'cover'])
 def test_media_cancel_reaps_running_process_and_preserves_existing_output(tmp_path, monkeypatch, operation):
     processes = []
     original_popen = subprocess.Popen
@@ -203,44 +190,13 @@ def test_media_cancel_reaps_running_process_and_preserves_existing_output(tmp_pa
     with pytest.raises(RuntimeError, match='test task cancelled'):
         if operation == 'process':
             run_media([sys.executable], timeout=30, cooperate=cancel)
-        elif operation == 'probe':
-            media_process.probe_media(source, cooperate=cancel)
-        elif operation == 'cover':
-            thumbnailer.ensure_video_cover(source, target)
         else:
-            thumbnailer.ensure_reverse_video(source, target)
+            thumbnailer.ensure_video_cover(source, target)
     assert time.monotonic() - started < 3
     assert len(processes) == 1 and processes[0].poll() is not None
     assert source.read_bytes() == b'original'
     assert target.read_bytes() == b'existing complete derivative'
     assert sorted(path.name for path in tmp_path.iterdir()) == ['existing.mp4', 'source.mp4']
-
-
-def test_pcm_cancel_stops_between_bounded_blocks(tmp_path):
-    source, target = tmp_path / 'audio.raw', tmp_path / 'reversed.raw'
-    source.write_bytes(b'\x01\x00\x00\x00' * 16)
-    with pytest.raises(RuntimeError, match='cancelled'):
-        _reverse_pcm(source, target, 1, cooperate=Mock(side_effect=RuntimeError('cancelled')))
-    assert source.stat().st_size == 64
-    assert target.stat().st_size == 0
-
-
-@pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe')), reason='FFmpeg integration tools unavailable')
-@pytest.mark.parametrize('timing', ['null', 'setpts=PTS+floor(N/3)*0.1/TB'])
-def test_segmented_reverse_keeps_every_frame_and_cleans_temporary_files(tmp_path, monkeypatch, timing):
-    monkeypatch.setattr(media_process, 'REVERSE_FRAME_BUDGET', 64 * 48 * 8 * 3)
-    source, target = tmp_path / 'input.mkv', tmp_path / 'reversed.mkv'
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
-        'nullsrc=size=64x48:rate=12:duration=1,geq=lum=16+N*16:cb=128:cr=128',
-        '-vf', timing, '-fps_mode', 'passthrough', '-c:v', 'ffv1', '-threads', '1', str(source)], check=True)
-    assert ThumbnailService().ensure_reverse_video(source, target)
-    decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(target), '-f', 'rawvideo',
-        '-pix_fmt', 'gray', '-fps_mode', 'passthrough', 'pipe:1'], check=True, capture_output=True).stdout
-    size = 64 * 48
-    levels = [sum(decoded[offset:offset + size]) / size for offset in range(0, len(decoded), size)]
-    assert len(levels) == 12
-    assert all(a > b + 10 for a, b in zip(levels, levels[1:]))
-    assert sorted(path.name for path in tmp_path.iterdir()) == ['input.mkv', 'reversed.mkv']
 
 
 def test_post_spool_retains_full_results_and_closes_on_failure(tmp_path):
@@ -283,23 +239,6 @@ def test_html_discovery_yields_before_fetching_next_detail():
     assert first.url.endswith('/post/first')
     assert parser.parse_detail.call_count == 1
     assert [post.url for post in posts] == ['https://example.test/post/second']
-
-
-@pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe')), reason='FFmpeg integration tools unavailable')
-@pytest.mark.parametrize('frames,filters', [(1, 'null'), (2, 'null'), (12, 'setpts=PTS+floor(N/3)*0.1/TB')])
-def test_reverse_preserves_short_clip_and_variable_timing(tmp_path, monkeypatch, frames, filters):
-    monkeypatch.setattr(media_process, 'REVERSE_FRAME_BUDGET', 64 * 48 * 8 * 3)
-    source, target = tmp_path / 'source.mp4', tmp_path / 'target.mp4'
-    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=64x48:rate=12',
-        '-vf', filters, '-frames:v', str(frames), '-fps_mode', 'passthrough', '-c:v', 'libx264',
-        '-threads', '1', str(source)], check=True)
-    ThumbnailService().ensure_reverse_video(source, target)
-    def probe(path):
-        return json.loads(subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-show_entries',
-            'stream=nb_read_frames:format=duration', '-of', 'json', str(path)], check=True, capture_output=True).stdout)
-    original, reversed_result = probe(source), probe(target)
-    assert int(reversed_result['streams'][0]['nb_read_frames']) == frames
-    assert abs(float(original['format']['duration']) - float(reversed_result['format']['duration'])) < 0.01
 
 
 def test_livephoto_rgb_equality_compares_every_pixel_without_full_bytes():

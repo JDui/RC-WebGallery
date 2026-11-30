@@ -160,6 +160,7 @@ class GalleryService:
                 "subscription_uids": sorted(str(uid) for uid in (subscription_uids or []) if str(uid).strip()),
                 "source_kind": source_kind,
                 "source_filter_version": 2,
+                "playback_policy": "forward-only-v1",
                 "search_query": str(search_query or "").strip(),
                 "page": int(page),
                 "page_size": int(page_size),
@@ -333,7 +334,7 @@ class GalleryService:
         image_count = int(item.get("image_count") or 0)
         livephoto_count = int(item.get("livephoto_count") or 0)
         video_count = max(0, int(item.get('asset_count') or 0) - image_count - livephoto_count)
-        previews = loads_json(item.get("preview_assets_json"), [])
+        previews = [self._forward_asset(asset) for asset in loads_json(item.get("preview_assets_json"), [])]
         return {
             **{key: item.get(key, '') for key in ('author_id', 'author_name', 'creator_name', 'creator_url', 'source_kind')},
             "folder_name": item["folder_name"],
@@ -400,8 +401,8 @@ class GalleryService:
         }
 
     def _pair_card(self, item: dict) -> dict:
-        image = loads_json(item.get("image_json"), None)
-        livephoto = loads_json(item.get("livephoto_json"), None)
+        image = self._forward_asset(loads_json(item.get("image_json"), None))
+        livephoto = self._forward_asset(loads_json(item.get("livephoto_json"), None))
         return {
             **{key: item.get(key, '') for key in ('author_id', 'author_name', 'creator_name', 'creator_url', 'source_kind')},
             "item_key": item["item_key"],
@@ -429,6 +430,14 @@ class GalleryService:
             "height": (image or livephoto or {}).get("height"),
         }
 
+    @staticmethod
+    def _forward_asset(asset: dict | None) -> dict | None:
+        # Old browse indexes can remain valid without a whole-library rebuild.
+        # Retired playback URLs must not escape through their stored JSON.
+        if asset is None:
+            return None
+        return {key: value for key, value in asset.items() if key != "reverse_url"}
+
     def _asset_json(self, asset: dict | None) -> dict | None:
         if not asset:
             return None
@@ -442,7 +451,6 @@ class GalleryService:
             "thumb_url": self.storage.storage_url(asset.get("thumb_rel_path")),
             "small_thumb_url": self.storage.storage_url(asset.get("small_thumb_rel_path")),
             "cover_url": self.storage.storage_url(asset.get("cover_rel_path")),
-            "reverse_url": self.storage.storage_url(asset.get("reverse_rel_path")),
             "width": asset.get("width"),
             "height": asset.get("height"),
             "metadata": metadata,

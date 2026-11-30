@@ -201,6 +201,13 @@ const UI_THEME_ENGINE = {
 function galleryApp(initialSettings = {}) {
   const defaultRandom = initialSettings.gallery_default_random === true;
   const defaultSortMode = defaultRandom ? "random" : "imported";
+  const playbackModes = ["loop", "once", "pause"];
+  const savedPlaybackMode = localStorage.getItem("livephoto_playback_mode");
+  const playbackMode = savedPlaybackMode === "pingpong" ? "loop"
+    : playbackModes.includes(savedPlaybackMode) ? savedPlaybackMode : "once";
+  if (savedPlaybackMode && savedPlaybackMode !== playbackMode) {
+    localStorage.setItem("livephoto_playback_mode", playbackMode);
+  }
   // Keep native Window objects outside Alpine's reactive proxies.
   let masonryObserver = null;
   const masonryElements = new Set();
@@ -582,8 +589,8 @@ function galleryApp(initialSettings = {}) {
     timeFilterApplied: { startMonth: null, endMonth: null },
     timeFilterDrag: { active: false, handle: null },
     timeFilterApplyTimer: null,
-    playbackModes: ["loop", "pingpong", "once", "pause"],
-    playbackMode: localStorage.getItem("livephoto_playback_mode") || "once",
+    playbackModes,
+    playbackMode,
     loadingMore: false,
     loadingPrevious: false,
     hoverPreviewEnabled: localStorage.getItem("livephoto_hover_preview") !== "0",
@@ -5189,9 +5196,9 @@ function galleryApp(initialSettings = {}) {
     },
 
     viewerImageCandidates(pair) {
-      const videos = [pair?.livephoto?.url, pair?.livephoto?.reverse_url].filter(Boolean);
+      const videoUrl = pair?.livephoto?.url;
       return [...new Set([this.detailPairPreviewUrl(pair), pair?.preview_url, pair?.image?.url]
-        .filter(url => url && !videos.includes(url) && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url)))];
+        .filter(url => url && url !== videoUrl && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url)))];
     },
 
     prepareViewerVideoFrame(url) {
@@ -5866,7 +5873,6 @@ function galleryApp(initialSettings = {}) {
     playbackModeLabel() {
       return {
         loop: "循环",
-        pingpong: "乒乓",
         once: "仅播放一次",
         pause: "不播放",
       }[this.playbackMode] || "循环";
@@ -6371,7 +6377,6 @@ function galleryApp(initialSettings = {}) {
     applyPlaybackMode(video, restart = false) {
       if (!this.viewer.open || this.viewerClosing) return;
       const forward = video.dataset.forward;
-      const reverse = video.dataset.reverse;
       const hasImage = video.dataset.hasImage === "1";
       const viewerToken = String(this.viewerToken);
       const currentForward = this.viewer.pair?.livephoto?.url || "";
@@ -6412,28 +6417,6 @@ function galleryApp(initialSettings = {}) {
         if (restart) video.currentTime = 0;
         this.playReadyViewerVideo(video);
         return;
-      }
-      if (this.playbackMode === "pingpong") {
-        if (!reverse) {
-          video.loop = true;
-          this.playReadyViewerVideo(video);
-          return;
-        }
-        video.onended = () => {
-          if (video.dataset.viewerToken !== String(this.viewerToken)) {
-            return;
-          }
-          this.holdViewerVideoFrame(video);
-          this.viewer.showVideo = false;
-          video.src = video.src.endsWith(reverse) ? forward : reverse;
-          video.load();
-          this.playReadyViewerVideo(video);
-        };
-        if (restart) {
-          video.src = forward;
-          video.load();
-        }
-        this.playReadyViewerVideo(video);
       }
     },
 

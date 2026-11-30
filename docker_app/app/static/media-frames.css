@@ -1,0 +1,53 @@
+/* Media identity colors are independent of the theme tint and glass treatment.
+   Keep the established 3.2px frame (2px + 60%) in every layout. */
+.photo-card.live,
+.detail-card.live {
+    background:
+        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+        linear-gradient(135deg, #d86d88, #e4b260, #3fb7b0, #4c7ee8) border-box;
+    border: 3.2px solid transparent;
+}
+
+.photo-card.live {
+    background-size: 200% 200%;
+    animation: none;
+}
+
+.photo-card.video {
+    background:
+        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
+        linear-gradient(120deg, #f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed) border-box;
+    border: 3.2px solid transparent;
+    background-size: 100% 100%, 300% 300%;
+    animation: video-border-flow 4s linear infinite;
+}
+
+.photo-card.video.is-appearing {
+    animation: card-fade-in 260ms var(--ease-soft) both, video-border-flow 4s linear infinite;
+}
+
+.photo-card.live:hover,
+.photo-card.video:hover,
+.detail-card.live:hover,
+.duplicate-post-card.selected.live,
+.duplicate-post-card.selected.video {
+    border-color: transparent;
+}
+
+@keyframes video-border-flow {
+    0% { background-position: 0 0, 0% 50%; }
+    100% { background-position: 0 0, 100% 50%; }
+}
+
+/* Reduced motion removes movement, not the media-type indication. */
+html[data-performance-mode="low"] .photo-card.video,
+html[data-performance-mode="low"] .photo-card.video.is-appearing {
+    animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .photo-card.video,
+    .photo-card.video.is-appearing {
+        animation: none;
+    }
+}

@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/static/progressive-images.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/layer-motion.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/video-motion.css?v={{ ui_revision }}">
+    <link rel="stylesheet" href="/static/media-frames.css?v={{ ui_revision }}">
     <script defer src="/static/progressive-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/layer-motion.js?v={{ ui_revision }}"></script>
     <script defer src="/static/app.js?v={{ ui_revision }}"></script>
@@ -460,7 +461,7 @@
                                     :style="recentUpdateGridStyle(group)"
                                 >
                                     <template x-for="item in group.items" :key="`${group.task_id}-${item.folder_name}`">
-                                        <article class="photo-card recent-update-card" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
+                                        <article class="photo-card recent-update-card" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
                                             <div class="photo-visual">
                                                 <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
                                                     <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
@@ -561,7 +562,7 @@
 
                         <div class="duplicate-post-grid">
                             <template x-for="item in group.items" :key="item.folder_name">
-                                <article class="photo-card duplicate-post-card" :data-motion-folder="item.folder_name" :class="{ selected: duplicateKeepSelection(group.signature) === item.folder_name }" x-transition.opacity.duration.160ms @click="openFolder(item.folder_name, item, $event)">
+                                <article class="photo-card duplicate-post-card" :data-motion-folder="item.folder_name" :class="{ selected: duplicateKeepSelection(group.signature) === item.folder_name, live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" x-transition.opacity.duration.160ms @click="openFolder(item.folder_name, item, $event)">
                                     <div class="photo-visual" x-show="item.preview_tiles?.length">
                                         <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
                                             <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
@@ -2086,7 +2087,6 @@
                                 :poster="livephotoViewerPoster()"
                                 :data-viewer-token="viewerToken"
                                 :data-forward="viewer.pair?.livephoto?.url"
-                                :data-reverse="viewer.pair?.livephoto?.reverse_url"
                                 :data-has-image="viewer.pair?.image ? '1' : '0'"
                                 @loadeddata="viewerMediaLoaded('video', $event); viewerVideoReady($el)"
                                 @playing="viewerVideoReady($el)"

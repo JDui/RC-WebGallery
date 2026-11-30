@@ -81,19 +81,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.15 包含内存压力、任务调度、动效生命周期和重复照片索引改动。源码回归与隔离性能测试见[本轮验收记录](docs/memory-pressure-review.md)。本轮执行环境没有 Docker，尚未构建或运行验证 v12.15 镜像，也未生成 tar 或部署 zip；以下为在具备 Docker 的构建机上执行的完整构建命令：
+v12.16 移除 Live Photo 倒放与乒乓播放，旧乒乓偏好自动改为正向循环，并恢复 Live Photo 彩虹框和视频橙白框。改动、旧数据兼容与验证范围见[本轮验收记录](docs/livephoto-forward-playback.md)；v12.15 的内存、调度与查重结果保留在[历史验收记录](docs/memory-pressure-review.md)。本轮执行环境没有 Docker，尚未构建或运行验证 v12.16 镜像，也未生成 tar 或部署 zip；以下为在具备 Docker 的构建机上执行的完整构建命令：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.15-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.16-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.15_amd64.tar zzs-bili-gallery:12.15-amd64
+docker save -o dist/zzs-bili-gallery_v12.16_amd64.tar zzs-bili-gallery:12.16-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.15_amd64.tar
-docker image inspect zzs-bili-gallery:12.15-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.16_amd64.tar
+docker image inspect zzs-bili-gallery:12.16-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -121,7 +121,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.15_amd64.tar
+docker load -i zzs-bili-gallery_v12.16_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -181,7 +181,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.15-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.16-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -191,7 +191,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.15"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.15-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.15_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.16"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.16-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.16_amd64.tar</code>。
 
 ## 小红书个人点赞
 

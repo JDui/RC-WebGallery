@@ -20,7 +20,7 @@ B 站动态和小红书笔记新下载的实况，在归档后自动为图片和
 
 新镜像包含 Debian `libimage-exiftool-perl`。已有镜像需要重新构建/升级后才具备写入能力，仅替换 Python 文件不够。开发环境需安装 ExifTool，或通过 `APP_EXIFTOOL_BIN` 指定工具路径；工具缺失会明确报错，不会伪报配对完成。
 
-旧目录为 `data/images/<贴文>` 与 `data/livephoto/<贴文>`，数据结构升级后为 `data/<类型>/<来源>/<日期>/<贴文>`，检查与修复统一通过 `folder_locations` 读取实际目录，无需另行同步一份 Live Photo 数据库。提供给 Immich 时需同时覆盖图片与视频，排除 `.thumbs`、`.covers`、`.source_covers`、`.reverse` 和 `.livephoto-*` 临时目录。小红书原始下载缓存也不应重复纳入扫描。尚未手动修复的旧数据继续保持原格式，在 Immich 中可能显示为分开的图片与视频。
+旧目录为 `data/images/<贴文>` 与 `data/livephoto/<贴文>`，数据结构升级后为 `data/<类型>/<来源>/<日期>/<贴文>`，检查与修复统一通过 `folder_locations` 读取实际目录，无需另行同步一份 Live Photo 数据库。提供给 Immich 时需同时覆盖图片与视频，排除 `.thumbs`、`.covers`、`.source_covers`、`.reverse` 和 `.livephoto-*` 临时目录。其中 `.reverse` 仅为历史版本的倒放派生目录，v12.16 起不再生成或播放，仍应排除以免被当作原始视频导入。小红书原始下载缓存也不应重复纳入扫描。尚未手动修复的旧数据继续保持原格式，在 Immich 中可能显示为分开的图片与视频。
 
 ## v3 分库后的兼容测试
 

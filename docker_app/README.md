@@ -1,14 +1,14 @@
-# RC-WebGallery｜Docker 部署说明 v12.15
+# RC-WebGallery｜Docker 部署说明 v12.16
 
 RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图库。当前来源包括 B 站动态与 Live Photo、小红书本人点赞笔记，以及 RSS、Sitemap 或 HTML 列表页形式的通用站点；不同来源共用任务中心、索引、筛选和图库界面。
 
-## v12.15 更新
+## v12.16 更新
 
-- 重复照片候选检索采用精确原生多索引，结果和指纹缓存持久化并分页；保留原图复核和整组操作安全检查。
-- 降低 JPEG 解码与视频倒放峰值，约束 HTTP 正文、浏览器捕获任务、缩略图 Future 和全库集合；文件清理合并为有持久化记录的单个工作任务。
-- 维护操作异步提交，有界队列按交互影响排序，后台等待有上限；普通列表、详情和随机续页可在备份期间只读访问。
-- 修复上下回弹中断、隐藏页指针残留、视频准备期间偏好变化、乱序响应以及快速任务完成反馈。
-- [验收记录](../docs/memory-pressure-review.md)区分状态测试、性能实测、真实浏览器与 Docker 验证。本轮尚未构建镜像；视频倒放以耗时换取更低峰值，首次完整重复检测尚未达到 100 倍加速。
+- 取消 Live Photo 倒放与乒乓播放，停止生成、读取与发布倒放派生视频。正向视频、配对静态照片、封面和缩略图继续使用。
+- 播放模式保留循环、仅播放一次和不播放；旧浏览器的乒乓偏好自动保存为循环。
+- 恢复 Live Photo 彩虹框及视频橙白框；图库、详情、最近更新及重复照片卡片按实际媒体类型显示。低功耗和减少动态效果只停用流动动画，保留色框。
+- 旧索引直接兼容，旧页面缓存自动失效，不要求全库重建；历史倒放文件不再使用，本次升级不会主动扫描或删除它们。
+- 详细范围见[本轮验收记录](../docs/livephoto-forward-playback.md)。v12.15 内存、调度与查重改动见[历史记录](../docs/memory-pressure-review.md)；其中倒放方案已移除，旧耗时不代表当前播放流程。本轮尚未构建 Docker 镜像。
 
 ## 启动
 
@@ -22,11 +22,11 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 先按照[项目 README 的构建命令](../README.md#amd64-nas-构建与导入镜像)生成 AMD64 镜像包，再执行：
 
-1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.15_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
+1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.16_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
 2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用当前版本 Compose。
 3. 在仓库根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
 
-小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.15 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。本轮没有生成镜像产物，也不创建新 Release；构建后按前述步骤导入。
+小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.16 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。本轮没有生成镜像产物，也不创建新 Release；构建后按前述步骤导入。
 
 默认挂载说明：
 
@@ -37,8 +37,8 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在本机关闭 Docker 前，可以先生成关键页面截图：
 
-1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.15-amd64`
-2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.15-amd64`
+1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.16-amd64`
+2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.16-amd64`
 3. 截图会输出到 `docker_app/review/<时间戳>/screens`
 
 ## 功能
@@ -50,7 +50,7 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 - 推广过滤与待审核列表
 - 相似图片重复内容检测与贴文集中处理
 - 缩略图 WebP 预生成
-- Live Photo 预览、循环、乒乓、单次、不播放
+- Live Photo 预览、正向循环、单次、不播放
 - 原始媒体删除后的缩略图销毁与索引清理
 - 前台加载优先调度，后台拉取、删除、图标刷新和重复检测会主动让行
 
@@ -62,7 +62,7 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在「设置」中选择低功耗模式会关闭背景模糊和鼠标高光，标签切换保留短暂的淡入。系统开启「减少动态效果」时，界面会减少过渡并关闭页面切换动效。浏览器不支持背景模糊时使用清晰的实色面板。玻璃效果不会改变原图与视频的颜色。
 
-视觉样式与动效分别维护在 `app/static/liquid-glass.css` 和 `app/static/liquid-glass.js`。前端资源使用独立的样式修订号刷新缓存；升级现有 Docker 部署需要重新构建镜像。
+界面主题与动效分别维护在 `app/static/liquid-glass.css` 和 `app/static/liquid-glass.js`；媒体类型色框由最后加载的 `app/static/media-frames.css` 维护，颜色独立于主题色相。前端资源使用独立的样式修订号刷新缓存；升级现有 Docker 部署需要重新构建镜像。
 
 ## 小红书
 

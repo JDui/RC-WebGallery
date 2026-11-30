@@ -68,7 +68,7 @@ class MediaIndexer:
             livephoto_folder,
             image_assets=image_assets,
             generate_derivatives=generate_derivatives,
-            generate_reverse=not standalone_video,
+            standalone_video=standalone_video,
         )
 
         self.db.upsert_folder(
@@ -451,7 +451,7 @@ class MediaIndexer:
         folder_path: Path,
         image_assets: list[dict] | None = None,
         generate_derivatives: bool = True,
-        generate_reverse: bool = True,
+        standalone_video: bool = False,
     ) -> list[dict]:
         if not folder_path.exists():
             return []
@@ -468,7 +468,7 @@ class MediaIndexer:
             self._background_checkpoint()
             cover_path = folder_path / ".covers" / f"{file_path.stem}.jpg"
             provided_cover = None
-            if not generate_reverse:
+            if standalone_video:
                 provided_cover = next((asset for asset in image_assets or []
                     if asset['pair_index'] == self._extract_pair_index(file_path.name)), None)
                 candidate = self.storage.resolve_storage_path((provided_cover or {}).get('rel_path'))
@@ -478,14 +478,11 @@ class MediaIndexer:
                     provided_cover = None
             cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             small_cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
-            reverse_path = folder_path / ".reverse" / file_path.name
             if generate_derivatives:
                 if not provided_cover:
                     self.thumbnailer.ensure_video_cover(file_path, cover_path)
                 if cover_path.exists():
                     self.thumbnailer.ensure_small_image_thumbnail(cover_path, small_cover_webp)
-                if generate_reverse:
-                    self.thumbnailer.ensure_reverse_video(file_path, reverse_path)
             pair_index = confirmed.get(self.storage.relative_to_storage(file_path)) or self._extract_pair_index(file_path.name) or self._match_live_pair_index(
                 folder_path,
                 file_path,
@@ -504,7 +501,6 @@ class MediaIndexer:
                     "thumb_rel_path": self.storage.relative_to_storage(cover_webp) if cover_webp.exists() else None,
                     "small_thumb_rel_path": self.storage.relative_to_storage(small_cover_webp) if small_cover_webp.exists() else None,
                     "cover_rel_path": self.storage.relative_to_storage(cover_path) if cover_path.exists() else None,
-                    "reverse_rel_path": self.storage.relative_to_storage(reverse_path) if reverse_path.exists() else None,
                     "metadata": {
                         "kind": "livephoto",
                         "pair_hash": self._image_hash(folder_path / ".source_covers" / f"{file_path.stem}.jpg"),
@@ -588,7 +584,6 @@ class MediaIndexer:
             "thumb_url": self.storage.storage_url(asset.get("thumb_rel_path")),
             "small_thumb_url": self.storage.storage_url(asset.get("small_thumb_rel_path")),
             "cover_url": self.storage.storage_url(asset.get("cover_rel_path")),
-            "reverse_url": self.storage.storage_url(asset.get("reverse_rel_path")),
             "width": asset.get("width"),
             "height": asset.get("height"),
             "metadata": metadata,

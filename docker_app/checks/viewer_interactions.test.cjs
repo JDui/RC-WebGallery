@@ -472,15 +472,51 @@ test('gesture exit waits for its decoded neighbor and closing during the slide c
   state.closeViewer(true);await closing;assert.equal(state.viewer.open,false);assert.equal(state.viewerPendingEntry,null);
 });
 
-test('pingpong holds the displayed video frame across a cold source change and releases it on pause', async () => {
+test('retired playback preferences migrate once to forward loop and other modes remain available', () => {
+  for (const [saved, expected] of [['pingpong','loop'],['unknown','once'],['loop','loop'],['once','once'],['pause','pause'],[null,'once']]) {
+    const writes=[];
+    const state=app({localStorage:{getItem:key=>key==='livephoto_playback_mode'?saved:null,setItem:(...args)=>writes.push(args)}});
+    assert.equal(state.playbackMode,expected);
+    assert.deepEqual(Array.from(state.playbackModes),['loop','once','pause']);
+    assert.deepEqual(writes,saved && saved!==expected ? [['livephoto_playback_mode',expected]] : []);
+  }
+  const state=app({document:{querySelectorAll:()=>[]}});
+  state.scheduleIdleWork=callback=>callback();
+  assert.equal(state.playbackMode,'once');
+  state.cyclePlayback();assert.equal(state.playbackMode,'pause');
+  state.cyclePlayback();assert.equal(state.playbackMode,'loop');
+  state.cyclePlayback();assert.equal(state.playbackMode,'once');
+});
+
+test('forward playback never reads an alternate source or changes source on ended', async () => {
+  for (const mode of ['loop','once']) {
+    const state=app({document:{querySelector:()=>null}});state.viewerToken=1;state.playbackMode=mode;
+    state.viewer={open:true,showVideo:true,pair:{image:{url:'still'},livephoto:{url:'forward'}}};
+    let plays=0,loads=0;
+    const video={dataset:{viewerToken:'1',forward:'forward',hasImage:'1',
+      get reverse(){throw Error('retired source was read');}},src:'forward',readyState:4,
+      play(){plays++;return Promise.resolve();},load(){loads++;}};
+    state.applyPlaybackMode(video);await Promise.resolve();
+    assert.equal(video.loop,mode==='loop');
+    if (mode==='loop') assert.equal(video.onended,null);
+    video.onended?.();
+    assert.equal(video.src,'forward');assert.equal(plays,1);assert.equal(loads,0);
+    assert.equal(state.viewer.showVideo,mode==='loop');
+  }
+  const html=fs.readFileSync(path.join(root,'../templates/index.html'),'utf8');
+  assert.doesNotMatch(html,/data-reverse|reverse_url|乒乓|倒放/);
+});
+
+test('forward restart holds the displayed video frame until ready and releases it on pause', async () => {
   const order=[];const canvas={getContext:()=>({drawImage(){order.push('capture');}})};
-  const state=app({document:{querySelector:()=>canvas}});state.viewerToken=1;state.playbackMode='pingpong';
+  const state=app({document:{querySelector:()=>canvas}});state.viewerToken=1;state.playbackMode='loop';
   state.viewer={open:true,showVideo:true,pair:{image:{url:'still'},livephoto:{url:'forward'}}};
-  const video={dataset:{viewerToken:'1',forward:'forward',reverse:'reverse',hasImage:'1'},src:'forward',readyState:4,
+  const video={dataset:{viewerToken:'1',forward:'forward',hasImage:'1'},
+    get src(){return 'forward';},set src(value){order.push(`source:${value}`);this.readyState=0;},readyState:4,
     videoWidth:3840,videoHeight:2160,play:()=>Promise.resolve(),load(){order.push(`load:${this.src}`);this.readyState=0;},
     pause(){},removeAttribute(){this.src='';},getAttribute:()=> 'still',setAttribute(){}};
-  state.applyPlaybackMode(video);await Promise.resolve();video.onended();
-  assert.deepEqual(order,['capture','load:reverse']);assert.equal(state.viewerVideoFrameReady,true);
+  state.applyPlaybackMode(video,true);await Promise.resolve();
+  assert.deepEqual(order,['capture','source:forward']);assert.equal(state.viewerVideoFrameReady,true);
   assert.equal(canvas.width,1600);assert.equal(canvas.height,900);assert.equal(state.viewer.showVideo,false);
   state.viewerVideoReady(video);assert.equal(state.viewer.showVideo,false);
   video.readyState=2;state.viewerVideoReady(video);assert.equal(state.viewer.showVideo,true);

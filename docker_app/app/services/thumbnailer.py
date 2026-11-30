@@ -7,7 +7,7 @@ import tempfile
 from PIL import Image
 
 from app.services.image_processing import save_webp_atomic, thumbnail_image
-from app.services.media_process import reverse_video_to_file, run_media
+from app.services.media_process import run_media
 from app.services.utils import ensure_parent
 
 try:
@@ -142,21 +142,3 @@ class ThumbnailService:
         finally:
             temporary.unlink(missing_ok=True)
         return cover_target.exists()
-
-    def ensure_reverse_video(self, source: Path, reverse_target: Path) -> bool:
-        if reverse_target.exists() and reverse_target.stat().st_mtime >= source.stat().st_mtime:
-            return False
-        ensure_parent(reverse_target)
-        ffmpeg = self._resolve_ffmpeg()
-        if not ffmpeg:
-            return False
-        with tempfile.NamedTemporaryFile(dir=reverse_target.parent, prefix='.reverse-output-',
-                                         suffix=reverse_target.suffix, delete=False) as handle:
-            temporary = Path(handle.name)
-        try:
-            reverse_video_to_file(ffmpeg, source, temporary, cooperate=self.cooperate)
-            if temporary.stat().st_size:
-                temporary.replace(reverse_target)
-        finally:
-            temporary.unlink(missing_ok=True)
-        return reverse_target.exists()

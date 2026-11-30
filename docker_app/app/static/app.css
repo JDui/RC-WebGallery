@@ -1580,28 +1580,6 @@ html.is-interacting .detail-card {
     animation: card-fade-in 260ms var(--ease-soft) both;
 }
 
-.photo-card.live {
-    background:
-        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
-        linear-gradient(135deg, #d86d88, #e4b260, #3fb7b0, #4c7ee8) border-box;
-    border: 3.2px solid transparent;
-    background-size: 200% 200%;
-    animation: none;
-}
-
-.photo-card.video {
-    background:
-        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
-        linear-gradient(120deg, #f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed) border-box;
-    border: 3.2px solid transparent;
-    background-size: 100% 100%, 300% 300%;
-    animation: video-border-flow 4s linear infinite;
-}
-
-.photo-card.video.is-appearing {
-    animation: card-fade-in 260ms var(--ease-soft) both, video-border-flow 4s linear infinite;
-}
-
 .photo-visual {
     position: relative;
     min-height: 220px;
@@ -1721,8 +1699,6 @@ html.is-interacting .detail-card {
     border-color: rgba(45, 108, 223, 0.2);
     box-shadow: var(--shadow-lift);
 }
-
-.photo-card.video:hover { border-color: transparent; }
 
 .photo-card:hover .photo-visual img,
 .photo-card:hover .photo-collage-tile img {
@@ -3355,13 +3331,6 @@ html.is-interacting .detail-card {
     box-shadow: var(--shadow-card);
     contain: layout paint style;
     transition: transform var(--duration-base) var(--ease-fluid), border-color var(--duration-fast) var(--ease-soft), box-shadow var(--duration-base) var(--ease-fluid);
-}
-
-.detail-card.live {
-    background:
-        linear-gradient(rgba(251, 252, 255, 0.96), rgba(251, 252, 255, 0.96)) padding-box,
-        linear-gradient(135deg, #d86d88, #e4b260, #3fb7b0, #4c7ee8) border-box;
-    border: 3.2px solid transparent;
 }
 
 .detail-card:hover {
@@ -5717,18 +5686,6 @@ html.is-interacting .detail-card {
     background: rgba(255, 235, 239, 0.7);
 }
 
-
-@keyframes video-border-flow {
-    0% { background-position: 0 0, 0% 50%; }
-    100% { background-position: 0 0, 100% 50%; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .photo-card.video,
-    .photo-card.video.is-appearing {
-        animation: none;
-    }
-}
 
 /* Closed maintenance disclosures keep expensive/destructive tools out of the way. */
 details.settings-card > summary { cursor: pointer; margin: 0; list-style: none; font-weight: 650; }
