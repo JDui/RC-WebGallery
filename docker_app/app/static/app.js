@@ -311,8 +311,7 @@ function galleryApp(initialSettings = {}) {
     recentUpdatesPendingRefresh: false,
     recentUpdatesRequestId: 0,
     recentUpdateExpanded: {},
-    recentUpdateExpandable: {},
-    recentUpdateRowHeights: {},
+    recentUpdateColumns: {},
     recentUpdateMeasureRaf: null,
     galleryRenderStart: 0,
     galleryRenderEnd: 0,
@@ -974,6 +973,7 @@ function galleryApp(initialSettings = {}) {
         : this.performanceMode;
       this.resolvedPerformanceMode = next;
       document.documentElement.dataset.performanceMode = next;
+      document.documentElement.dataset.performancePreference = this.performanceMode;
     },
 
     startPerformanceSampling() {
@@ -7806,22 +7806,16 @@ function galleryApp(initialSettings = {}) {
     },
 
     isRecentUpdateExpandable(group) {
-      return !!this.recentUpdateExpandable[this.recentUpdateGroupKey(group)];
+      return group.items.length > (this.recentUpdateColumns[this.recentUpdateGroupKey(group)] ?? Infinity);
     },
 
-    isRecentUpdateCollapsed(group) {
-      return this.isRecentUpdateExpandable(group) && !this.isRecentUpdateExpanded(group);
-    },
-
-    recentUpdateGridStyle(group) {
-      const height = Number(this.recentUpdateRowHeights[this.recentUpdateGroupKey(group)] || 0);
-      return height > 0 ? `--recent-update-collapsed-height: ${height}px;` : "";
+    isRecentUpdateCardVisible(group, index) {
+      return this.isRecentUpdateExpanded(group) || index < (this.recentUpdateColumns[this.recentUpdateGroupKey(group)] ?? Infinity);
     },
 
     resetRecentUpdateDisclosure() {
       this.recentUpdateExpanded = {};
-      this.recentUpdateExpandable = {};
-      this.recentUpdateRowHeights = {};
+      this.recentUpdateColumns = {};
     },
 
     reconcileRecentUpdateDisclosure(groups) {
@@ -7830,13 +7824,12 @@ function galleryApp(initialSettings = {}) {
         Object.entries(state).filter(([key]) => activeKeys.has(key)),
       );
       this.recentUpdateExpanded = filterActive(this.recentUpdateExpanded);
-      this.recentUpdateExpandable = filterActive(this.recentUpdateExpandable);
-      this.recentUpdateRowHeights = filterActive(this.recentUpdateRowHeights);
+      this.recentUpdateColumns = filterActive(this.recentUpdateColumns);
     },
 
-    expandRecentUpdate(taskId) {
-      const key = this.recentUpdateTaskKey(taskId);
-      if (!this.recentUpdateExpandable[key] || this.recentUpdateExpanded[key]) {
+    expandRecentUpdate(group) {
+      const key = this.recentUpdateGroupKey(group);
+      if (!this.isRecentUpdateExpandable(group) || this.isRecentUpdateExpanded(group)) {
         return;
       }
       this.recentUpdateExpanded = {
@@ -7871,63 +7864,21 @@ function galleryApp(initialSettings = {}) {
       if (this.currentView !== "recent-updates") {
         return;
       }
-      const grids = Array.from(document.querySelectorAll("[data-recent-update-grid]"));
-      if (!grids.length) {
-        return;
-      }
-      const nextExpandable = { ...this.recentUpdateExpandable };
-      const nextRowHeights = { ...this.recentUpdateRowHeights };
-      let measured = false;
-      grids.forEach((grid) => {
-        const key = this.recentUpdateTaskKey(grid.dataset?.recentUpdateTaskId);
-        if (!key) {
-          return;
+      const nextColumns = { ...this.recentUpdateColumns };
+      let changed = false;
+      for (const grid of document.querySelectorAll("[data-recent-update-grid]")) {
+        const key = this.recentUpdateTaskKey(grid.dataset.recentUpdateTaskId);
+        if (!key || !grid.clientWidth) continue;
+        // The grid uses unnamed tracks; Chromium resolves auto-fill to one pixel width per column.
+        const tracks = window.getComputedStyle(grid).gridTemplateColumns;
+        if (!tracks || tracks === "none") continue;
+        const columns = tracks.trim().split(/\s+/).length;
+        if (nextColumns[key] !== columns) {
+          nextColumns[key] = columns;
+          changed = true;
         }
-        const gridRect = grid.getBoundingClientRect();
-        if (!gridRect.width || !gridRect.height) {
-          return;
-        }
-        const cards = Array.from(grid.querySelectorAll(".recent-update-card"));
-        if (!cards.length) {
-          return;
-        }
-        const firstTop = cards[0].getBoundingClientRect().top;
-        const firstRowCards = cards.filter((card) => Math.abs(card.getBoundingClientRect().top - firstTop) <= 1);
-        const firstRowBottom = Math.max(
-          ...firstRowCards.map((card) => card.getBoundingClientRect().bottom - gridRect.top),
-        );
-        const hasSecondRow = cards.some((card) => card.getBoundingClientRect().top - firstTop > 1);
-        nextExpandable[key] = hasSecondRow;
-        if (firstRowBottom > 0) {
-          nextRowHeights[key] = Math.ceil(firstRowBottom);
-        }
-        if (!hasSecondRow) {
-          delete nextExpandable[key];
-          delete nextRowHeights[key];
-        }
-        measured = true;
-      });
-      if (!measured) {
-        return;
       }
-      const activeKeys = new Set((this.recentUpdates?.groups || []).map((group) => this.recentUpdateGroupKey(group)));
-      const nextExpanded = Object.fromEntries(
-        Object.entries(this.recentUpdateExpanded).filter(([key, expanded]) => expanded && activeKeys.has(key)),
-      );
-      const mapsEqual = (left, right) => {
-        const leftKeys = Object.keys(left);
-        const rightKeys = Object.keys(right);
-        return leftKeys.length === rightKeys.length && leftKeys.every((key) => left[key] === right[key]);
-      };
-      if (!mapsEqual(this.recentUpdateExpandable, nextExpandable)) {
-        this.recentUpdateExpandable = nextExpandable;
-      }
-      if (!mapsEqual(this.recentUpdateRowHeights, nextRowHeights)) {
-        this.recentUpdateRowHeights = nextRowHeights;
-      }
-      if (!mapsEqual(this.recentUpdateExpanded, nextExpanded)) {
-        this.recentUpdateExpanded = nextExpanded;
-      }
+      if (changed) this.recentUpdateColumns = nextColumns;
     },
 
     recentUpdateImageText(item) {
@@ -7955,8 +7906,7 @@ function galleryApp(initialSettings = {}) {
     cloneRecentUpdateDisclosure() {
       return {
         expanded: { ...this.recentUpdateExpanded },
-        expandable: { ...this.recentUpdateExpandable },
-        rowHeights: { ...this.recentUpdateRowHeights },
+        columns: { ...this.recentUpdateColumns },
       };
     },
 
@@ -7965,8 +7915,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.recentUpdateExpanded = { ...(snapshot.expanded || {}) };
-      this.recentUpdateExpandable = { ...(snapshot.expandable || {}) };
-      this.recentUpdateRowHeights = { ...(snapshot.rowHeights || {}) };
+      this.recentUpdateColumns = { ...(snapshot.columns || {}) };
     },
 
     removeFolderFromRecentUpdates(folderNames) {

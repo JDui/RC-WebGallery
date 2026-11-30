@@ -52,26 +52,26 @@ test('glass and compact layout rules cannot flatten media frames or cancel the n
   }
 });
 
-test('rainbow and orange-white frames retain their original palette, 3.2px width and hover visibility', () => {
+test('blue-violet and orange-white frames retain distinct palettes, 3.2px width and hover visibility', () => {
   const live = ruleFor('.detail-card.live');
   const video = ruleFor('.photo-card.video');
-  assert.match(live, /#d86d88, #e4b260, #3fb7b0, #4c7ee8/);
+  assert.match(live, /#20bce0, #4282f5, #7253ee, #a44de0, #d386f4/);
   assert.match(video, /#f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed/);
   for (const declarations of [live, video]) {
     assert.match(declarations, /linear-gradient\(var\(--surface-strong\), var\(--surface-strong\)\) padding-box/);
     assert.match(declarations, /border-box/);
     assert.match(declarations, /border:\s*3\.2px solid transparent/);
   }
-  assert.match(video, /animation:\s*video-border-flow 4s linear infinite/);
-  assert.match(ruleFor('.photo-card.video.is-appearing'), /card-fade-in[^;]+video-border-flow 4s linear infinite/);
+  assert.match(video, /animation:\s*video-border-flow 8s ease-in-out infinite alternate/);
+  assert.match(ruleFor('.photo-card.video.is-appearing'), /card-fade-in[^;]+video-border-flow 8s ease-in-out infinite alternate/);
   for (const selector of ['.photo-card.live:hover', '.photo-card.video:hover', '.detail-card.live:hover',
     '.duplicate-post-card.selected.live', '.duplicate-post-card.selected.video']) {
     assert.match(ruleFor(selector), /border-color:\s*transparent/);
   }
 });
 
-test('low power and reduced motion stop movement while leaving both colored frame layers intact', () => {
-  const low = ruleFor('html[data-performance-mode="low"] .photo-card.video');
+test('explicit low power and reduced motion stop movement while leaving both colored frame layers intact', () => {
+  const low = ruleFor('html[data-performance-preference="low"] .photo-card.video');
   const reduced = blockFor('@media (prefers-reduced-motion: reduce)');
   for (const declarations of [low, ruleFor('.photo-card.video', reduced), ruleFor('.photo-card.video.is-appearing', reduced)]) {
     assert.match(declarations, /animation:\s*none/);

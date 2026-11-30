@@ -456,17 +456,15 @@
                                 <div
                                     class="recent-update-grid"
                                     data-recent-update-grid
-                                    :class="{ 'is-collapsed': isRecentUpdateCollapsed(group), 'is-expanded': isRecentUpdateExpanded(group) }"
                                     :data-recent-update-task-id="group.task_id"
-                                    :style="recentUpdateGridStyle(group)"
                                 >
-                                    <template x-for="item in group.items" :key="`${group.task_id}-${item.folder_name}`">
-                                        <article class="photo-card recent-update-card" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
+                                    <template x-for="(item, index) in group.items" :key="`${group.task_id}-${item.folder_name}`">
+                                        <article class="photo-card recent-update-card" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
                                             <div class="photo-visual">
                                                 <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
                                                     <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
                                                         <div class="photo-collage-tile">
-                                                            <img loading="lazy" decoding="async" x-progressive-src="galleryTileUrl(tile)" :alt="cardPrimaryText(item)" @load="scheduleRecentUpdatesMeasure()">
+                                                            <img loading="lazy" decoding="async" x-progressive-src="galleryTileUrl(tile)" :alt="cardPrimaryText(item)">
                                                         </div>
                                                     </template>
                                                 </div>
@@ -493,7 +491,7 @@
                                     type="button"
                                     class="secondary-button recent-update-toggle"
                                     x-show="isRecentUpdateExpandable(group) && !isRecentUpdateExpanded(group)"
-                                    @click="expandRecentUpdate(group.task_id)"
+                                    @click="expandRecentUpdate(group)"
                                     x-text="`查看全部 ${group.items.length} 条`"
                                     x-cloak
                                 ></button>

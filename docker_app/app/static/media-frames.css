@@ -4,13 +4,8 @@
 .detail-card.live {
     background:
         linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
-        linear-gradient(135deg, #d86d88, #e4b260, #3fb7b0, #4c7ee8) border-box;
+        linear-gradient(135deg, #20bce0, #4282f5, #7253ee, #a44de0, #d386f4) border-box;
     border: 3.2px solid transparent;
-}
-
-.photo-card.live {
-    background-size: 200% 200%;
-    animation: none;
 }
 
 .photo-card.video {
@@ -18,12 +13,13 @@
         linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
         linear-gradient(120deg, #f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed) border-box;
     border: 3.2px solid transparent;
-    background-size: 100% 100%, 300% 300%;
-    animation: video-border-flow 4s linear infinite;
+    background-repeat: no-repeat;
+    background-size: 100% 100%, 210% 100%;
+    animation: video-border-flow 8s ease-in-out infinite alternate;
 }
 
 .photo-card.video.is-appearing {
-    animation: card-fade-in 260ms var(--ease-soft) both, video-border-flow 4s linear infinite;
+    animation: card-fade-in 260ms var(--ease-soft) both, video-border-flow 8s ease-in-out infinite alternate;
 }
 
 .photo-card.live:hover,
@@ -40,8 +36,8 @@
 }
 
 /* Reduced motion removes movement, not the media-type indication. */
-html[data-performance-mode="low"] .photo-card.video,
-html[data-performance-mode="low"] .photo-card.video.is-appearing {
+html[data-performance-mode="low"] .photo-card.video:not(.recent-update-card),
+html[data-performance-preference="low"] .photo-card.video {
     animation: none;
 }
 

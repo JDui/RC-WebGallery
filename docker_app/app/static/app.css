@@ -2312,16 +2312,6 @@ html.is-interacting .detail-card {
     gap: 14px;
 }
 
-.recent-update-grid.is-collapsed {
-    max-height: var(--recent-update-collapsed-height);
-    overflow: hidden;
-}
-
-.recent-update-grid.is-expanded {
-    max-height: none;
-    overflow: visible;
-}
-
 .recent-update-toggle {
     margin-top: 14px;
 }
@@ -2342,6 +2332,8 @@ html.is-interacting .detail-card {
 }
 
 .recent-update-card {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
     margin: 0;
     content-visibility: visible;
@@ -2352,8 +2344,11 @@ html.is-interacting .detail-card {
     min-height: 160px;
 }
 
-.recent-update-card-meta {
-    padding: 13px 14px 15px;
+.photo-meta.recent-update-card-meta {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    padding: 10px 12px 12px;
 }
 
 .recent-update-card-meta h4 {
@@ -2364,9 +2359,8 @@ html.is-interacting .detail-card {
 }
 
 .recent-update-card-meta .photo-stats {
-    gap: 6px;
-    margin-top: 11px;
-    font-size: 12px;
+    margin-top: auto;
+    padding: 8px 0 0;
 }
 
 .recent-update-card-meta .photo-stats span {
