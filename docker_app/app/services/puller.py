@@ -35,7 +35,8 @@ from app.services.legacy_bridge import (
 from app.services.media_indexer import MediaIndexer
 from app.services.livephoto import LivePhotoError
 from app.services.livephoto_recovery import LivePhotoRecovery
-from app.services.storage import StorageService
+from app.services.storage import ReferenceSnapshotChanged, StorageService
+from app.services.duplicates import DuplicateActionObsolete
 from app.services.task_priority import BACKGROUND, TaskPriorityCoordinator
 from app.services.utils import build_folder_name, compact_text, dumps_json, extract_chinese_prefix, human_interval, loads_json
 from app.services.utils import now_iso
@@ -1111,8 +1112,8 @@ class PullManager:
         )
         removed = []
         try:
-            if expected_generation is not None and self.duplicate_service.action_summary(signature)["cache_generation"] != expected_generation:
-                raise RuntimeError("重复检测结果已更新，请重新确认处理范围")
+            if expected_generation is not None and self.duplicate_service.action_summary(signature)["action_revision"] != expected_generation:
+                raise DuplicateActionObsolete("此重复分组已更新，请重新确认处理范围")
             if folder_names is None:
                 folder_names = [name for name in self.duplicate_service.resolve_plan(signature, keep_folder_name)
                                 if name != keep_folder_name]
@@ -1134,6 +1135,9 @@ class PullManager:
             }
             self.db.finish_task_run(task_id, "success", "仅保留贴文处理完成", details)
             self._status = {"running": False, "message": "仅保留贴文处理完成", "mode": "idle", "stats": details}
+        except DuplicateActionObsolete as exc:
+            self.db.finish_task_run(task_id, "cancelled", str(exc), {})
+            self._status = {"running": False, "message": str(exc), "mode": "idle"}
         except Exception as exc:
             self.db.finish_task_run(task_id, "failed", str(exc), {"error": str(exc), "removed": removed})
             self._status = {"running": False, "message": f"仅保留贴文处理失败: {exc}", "mode": "idle"}
@@ -1154,8 +1158,8 @@ class PullManager:
             "开始清理重复图片",
         )
         try:
-            if expected_generation is not None and self.duplicate_service.action_summary(signature)["cache_generation"] != expected_generation:
-                raise RuntimeError("重复检测结果已更新，请重新确认处理范围")
+            if expected_generation is not None and self.duplicate_service.action_summary(signature)["action_revision"] != expected_generation:
+                raise DuplicateActionObsolete("此重复分组已更新，请重新确认处理范围")
             if targets is None:
                 targets = self.duplicate_service.cleanup_plan(signature)["targets"]
             with self.duplicate_service.track_deletions(asset_ids=[int(target["asset_id"]) for target in targets]) as change:
@@ -1168,6 +1172,9 @@ class PullManager:
             }
             self.db.finish_task_run(task_id, "success", "重复图片清理完成", details)
             self._status = {"running": False, "message": "重复图片清理完成", "mode": "idle", "stats": details}
+        except DuplicateActionObsolete as exc:
+            self.db.finish_task_run(task_id, "cancelled", str(exc), {})
+            self._status = {"running": False, "message": str(exc), "mode": "idle"}
         except Exception as exc:
             self.db.finish_task_run(task_id, "failed", str(exc), {"error": str(exc)})
             self._status = {"running": False, "message": f"重复图片清理失败: {exc}", "mode": "idle"}
@@ -1186,16 +1193,24 @@ class PullManager:
         task_id = self.db.create_task_run("file-cleanup", "running", "清理已删除文件")
         completed = 0
         try:
-            with self.storage.reference_protection() as protection:
-                while (path := self._cleanup_jobs.next_job()) is not None:
+            while self._cleanup_jobs.next_job() is not None:
+                self._cooperate()
+                try:
+                    with self.storage.reference_protection() as protection:
+                        while (path := self._cleanup_jobs.next_job()) is not None:
+                            self._cooperate()
+                            job = self._cleanup_jobs.read(path)
+                            kind = job.get("kind")
+                            if kind not in {"_remove_folder_files", "_remove_pair_files", "_remove_duplicate_pair_files"}:
+                                raise RuntimeError("后台文件清理记录类型无效")
+                            getattr(self, kind)(*job["args"], protection=protection)
+                            self._cleanup_jobs.complete(path)
+                            completed += 1
+                except ReferenceSnapshotChanged:
+                    # The unfinished job is durable and unlink is idempotent. Recheck
+                    # all references with a fresh snapshot before resuming it.
                     self._cooperate()
-                    job = self._cleanup_jobs.read(path)
-                    kind = job.get("kind")
-                    if kind not in {"_remove_folder_files", "_remove_pair_files", "_remove_duplicate_pair_files"}:
-                        raise RuntimeError("后台文件清理记录类型无效")
-                    getattr(self, kind)(*job["args"], protection=protection)
-                    self._cleanup_jobs.complete(path)
-                    completed += 1
+                    time.sleep(0.25)
             if completed:
                 self.cleanup.run()
                 self._refresh_storage_stats_cache()

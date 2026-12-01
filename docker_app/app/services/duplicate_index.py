@@ -146,6 +146,7 @@ class DuplicateIndex:
 
     def write_group(self, generation: str, group: dict[str, Any]) -> None:
         payload = dict(group)
+        payload["action_revision"] = uuid.uuid4().hex
         edges = payload.pop("_image_links", ())
         items = payload.pop("items", ())
         targets = payload.pop("_cleanup_targets", ())
@@ -242,6 +243,7 @@ class DuplicateIndex:
                 return None
             group = json.loads(row[0])
             return {"signature": signature, "cache_generation": metadata["revision"],
+                    "action_revision": group.get("action_revision", metadata["generation"]),
                     "group_items_total": int(group["post_count"]), "post_count": int(group["post_count"]),
                     "cleanup_target_count": int(group.get("cleanup_candidate_count", 0)),
                     "cleanup_candidate_count": int(group.get("cleanup_candidate_count", 0)),

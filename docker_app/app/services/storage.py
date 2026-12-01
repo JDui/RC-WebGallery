@@ -72,6 +72,10 @@ def _watch_reference_tables(connection):
     return True
 
 
+class ReferenceSnapshotChanged(RuntimeError):
+    """A cleanup must rescan before deciding whether to unlink another file."""
+
+
 class _ReferenceWatch:
     """Detect changed references, schema changes and database file replacement."""
     def __init__(self, db):
@@ -101,8 +105,13 @@ class _ReferenceWatch:
             raise RuntimeError('数据库布局已更新，请重新执行清理')
         for path, device, inode, connection, query, revision in self.entries:
             stat = path.stat()
-            if (stat.st_dev, stat.st_ino) != (device, inode) or connection.execute(query).fetchone() != revision:
-                raise RuntimeError('图库引用已更新，清理已安全停止，请重新执行清理')
+            if (stat.st_dev, stat.st_ino) != (device, inode):
+                raise RuntimeError('数据库文件已替换，请重新执行清理')
+            current = connection.execute(query).fetchone()
+            if not current or current[0] != revision[0]:
+                raise RuntimeError('数据库结构已更新，请重新执行清理')
+            if current != revision:
+                raise ReferenceSnapshotChanged('图库引用已更新，清理已安全停止，请重新执行清理')
 
     def close(self):
         self.stack.close()

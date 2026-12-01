@@ -86,6 +86,10 @@ class BKNode:
             pending.extend(child for edge, child in node.children.items() if minimum <= edge <= maximum)
 
 
+class DuplicateActionObsolete(RuntimeError):
+    """The confirmed duplicate group no longer exists or has changed."""
+
+
 class DuplicateService:
     def __init__(
         self,
@@ -205,7 +209,7 @@ class DuplicateService:
             raise RuntimeError("重复检测正在进行，请检测完成后再处理")
         summary = self.index.action_summary(self._resolve_signature(signature))
         if summary is None:
-            raise RuntimeError("重复内容项不存在或已经处理")
+            raise DuplicateActionObsolete("重复内容项不存在或已经处理")
         # The worker owns the full current-content digest and original-file
         # validation. Request admission must not decode or load an entire group.
         if not summary["cache_key"].startswith(f"v{DUPLICATE_CACHE_VERSION}:{self._image_threshold()}:"):

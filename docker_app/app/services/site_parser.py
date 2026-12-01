@@ -154,6 +154,15 @@ class PageFetcher:
             if len(content) > MAX_PAGE_BYTES:
                 raise SitePageTooLarge('站点页面超过 8 MiB，未解析不完整内容')
             return content.decode('utf-8')
+        try:
+            return self._get_remote_text(url)
+        except requests.exceptions.SSLError as exc:
+            if 'UNEXPECTED_EOF_WHILE_READING' not in str(exc):
+                raise
+            self._checkpoint()
+            return self._get_remote_text(url)
+
+    def _get_remote_text(self, url: str) -> str:
         with self.session.get(url, timeout=self.timeout, stream=True) as response:
             response.raise_for_status()
             content = bytearray()

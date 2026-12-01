@@ -410,7 +410,7 @@ def resolve_duplicate(signature: str, payload: dict[str, Any] = Body(...)) -> di
         member = duplicates.group_member(signature, keep_folder_name)
         if not member or not member.get("can_keep_only"):
             raise RuntimeError("所选贴文不能完整保留本组内容，请使用仅清理重复或逐条处理")
-        return pull_manager.start_duplicate_resolve(signature, keep_folder_name, expected_generation=summary["cache_generation"])
+        return pull_manager.start_duplicate_resolve(signature, keep_folder_name, expected_generation=summary["action_revision"])
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -423,7 +423,7 @@ def cleanup_duplicate_images(signature: str, payload: dict[str, Any] = Body(...)
         summary = duplicates.action_summary(signature)
         if not summary["cleanup_target_count"]:
             raise HTTPException(status_code=400, detail="此分组没有可清理的重复图片")
-        result = pull_manager.start_duplicate_cleanup(signature, expected_generation=summary["cache_generation"])
+        result = pull_manager.start_duplicate_cleanup(signature, expected_generation=summary["action_revision"])
         return {**result, "target_count": summary["cleanup_target_count"]}
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
