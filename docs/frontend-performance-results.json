@@ -1,0 +1,264 @@
+{
+  "date": "2026-12-01",
+  "timezone": "Asia/Shanghai",
+  "baseline_commit": "34517ff029e5b59032fe0cdc2f1699c8480d4c3d",
+  "current_assets_sha256": {
+    "app.js": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "progressive-images.js": "f4c5563e6e1f2182bc77444358dc33c90b5354eefc53dc93fb8896881eb43276"
+  },
+  "node_regressions": {
+    "total": 296,
+    "passed": 296,
+    "failed": 0,
+    "skipped": 0
+  },
+  "scope": "Local Node VM benchmarks only; no whole-page, network, rendering or physical-device speed claim. Browser results pending CI.",
+  "gallery": {
+    "environment": "Node v24.22.3, VM + synthetic DOM; no rendering/network/device timing",
+    "method": "One warmup per arm, then five measured repetitions with alternating arm order; ratios compare median elapsed times",
+    "baselineSha256": "e2ee1bf6c65d5b68dbfc990378be93631d650c2d4e090d652dd47c0855331912",
+    "currentSha256": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "workload": "10,000 loaded records; 108 mounted cards; 100 anchors; 30 exposures of 36 cards; 30 appends of 39 records; 2,000 subscriptions",
+    "before": {
+      "anchor": {
+        "milliseconds": {
+          "median": 1196.604,
+          "min": 1139.974,
+          "max": 1331.898,
+          "samples": [
+            1139.974,
+            1156.362,
+            1196.604,
+            1266.229,
+            1331.898
+          ]
+        },
+        "work": {
+          "selectors": 989700,
+          "geometry": 500,
+          "keys": 989700,
+          "dateParses": 0
+        },
+        "value": {
+          "key": "item-9896",
+          "top": -100
+        }
+      },
+      "exposure": {
+        "milliseconds": {
+          "median": 2255.069,
+          "min": 2181.185,
+          "max": 2576.305,
+          "samples": [
+            2181.185,
+            2229.691,
+            2255.069,
+            2319.249,
+            2576.305
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 10704420,
+          "dateParses": 0
+        },
+        "value": {
+          "count": 36,
+          "keysSha256": "10fc0f3196cf33b1fe4e3ae86006ea13fda3b904017d0f523eb868522b1c208c"
+        }
+      },
+      "append": {
+        "milliseconds": {
+          "median": 537.422,
+          "min": 445.818,
+          "max": 570.096,
+          "samples": [
+            445.818,
+            446.936,
+            537.422,
+            546.979,
+            570.096
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 1267530,
+          "dateParses": 0
+        },
+        "value": {
+          "count": 11110,
+          "keysSha256": "1c14284f8a30583f3625f6246a50bab33081a6127cf760a65489cb1030b4c94d"
+        }
+      },
+      "subscriptionSort": {
+        "milliseconds": {
+          "median": 23.435,
+          "min": 20.818,
+          "max": 25.58,
+          "samples": [
+            20.818,
+            22.783,
+            23.435,
+            24.558,
+            25.58
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 0,
+          "dateParses": 37096
+        },
+        "value": {
+          "count": 2000,
+          "first": "source-321",
+          "last": "source-0",
+          "orderSha256": "793d41373157f131f35af6a1b7c5660b8a02e30b510e9a636e4a9ab93972399a"
+        }
+      }
+    },
+    "after": {
+      "anchor": {
+        "milliseconds": {
+          "median": 0.125,
+          "min": 0.115,
+          "max": 0.825,
+          "samples": [
+            0.115,
+            0.115,
+            0.125,
+            0.187,
+            0.825
+          ]
+        },
+        "work": {
+          "selectors": 100,
+          "geometry": 500,
+          "keys": 0,
+          "dateParses": 0
+        },
+        "value": {
+          "key": "item-9896",
+          "top": -100
+        }
+      },
+      "exposure": {
+        "milliseconds": {
+          "median": 0.807,
+          "min": 0.682,
+          "max": 3.821,
+          "samples": [
+            0.682,
+            0.691,
+            0.807,
+            1.678,
+            3.821
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 0,
+          "dateParses": 0
+        },
+        "value": {
+          "count": 36,
+          "keysSha256": "10fc0f3196cf33b1fe4e3ae86006ea13fda3b904017d0f523eb868522b1c208c"
+        }
+      },
+      "append": {
+        "milliseconds": {
+          "median": 6.956,
+          "min": 6.153,
+          "max": 26.091,
+          "samples": [
+            6.153,
+            6.698,
+            6.956,
+            20.509,
+            26.091
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 11170,
+          "dateParses": 0
+        },
+        "value": {
+          "count": 11110,
+          "keysSha256": "1c14284f8a30583f3625f6246a50bab33081a6127cf760a65489cb1030b4c94d"
+        }
+      },
+      "subscriptionSort": {
+        "milliseconds": {
+          "median": 2.941,
+          "min": 2.248,
+          "max": 4.138,
+          "samples": [
+            2.248,
+            2.395,
+            2.941,
+            3.943,
+            4.138
+          ]
+        },
+        "work": {
+          "selectors": 0,
+          "geometry": 0,
+          "keys": 0,
+          "dateParses": 2000
+        },
+        "value": {
+          "count": 2000,
+          "first": "source-321",
+          "last": "source-0",
+          "orderSha256": "793d41373157f131f35af6a1b7c5660b8a02e30b510e9a636e4a9ab93972399a"
+        }
+      }
+    },
+    "measuredTimeRatio": {
+      "anchor": 9572.83,
+      "exposure": 2794.39,
+      "append": 77.26,
+      "subscriptionSort": 7.97
+    }
+  },
+  "media": {
+    "workload": "Sustained vertical pointer movement plus both neighbor URL bindings near the end of a loaded sequence",
+    "scope": "Node VM synchronous JavaScript only; excludes DOM, Alpine effects, network, decode, rendering and real-device latency",
+    "runtime": "v24.22.3",
+    "entries": 10000,
+    "moves": 1200,
+    "samples": 5,
+    "order": "Alternating baseline/current then current/baseline by round",
+    "baseline_sha256": "e2ee1bf6c65d5b68dbfc990378be93631d650c2d4e090d652dd47c0855331912",
+    "current_sha256": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "baseline": {
+      "median_ms": 1194.151,
+      "samples_ms": [
+        1156.282,
+        1381.114,
+        1243.552,
+        1143.875,
+        1194.151
+      ],
+      "inspected_entries": 35996400
+    },
+    "current": {
+      "median_ms": 6.218,
+      "samples_ms": [
+        6.218,
+        8.519,
+        6.803,
+        5.034,
+        4.2
+      ],
+      "inspected_entries": 3600
+    },
+    "median_speedup": 192.05,
+    "lookup_reduction": 9999
+  }
+}

@@ -211,9 +211,13 @@ function galleryApp(initialSettings = {}) {
   // Keep native Window objects outside Alpine's reactive proxies.
   let masonryObserver = null;
   const masonryElements = new Set();
+  const galleryAppendIndexes = new WeakMap();
+  const subscriptionNameCollator = new Intl.Collator("zh-Hans-CN");
   let detailResizeObserver = null;
   let galleryFetchController = null;
   let detailFetchController = null;
+  let videoFeedFetchController = null;
+  const viewerSequenceCursors = new WeakMap();
   const folderMutationQueues = new Map();
   let webkitFullscreenVideo = null;
   let fullscreenOverlayExitPromise = null;
@@ -227,6 +231,14 @@ function galleryApp(initialSettings = {}) {
   let settingsGroupToken = 0;
   let galleryWindowShiftToken = 0;
   const panelRequestTokens = {};
+  const panelFetchControllers = new Map();
+  const keyedIdleTasks = new Map();
+  let recentUpdatesFetchController = null;
+  let recentUpdatesRequestKind = null;
+  let metaFetchController = null;
+  let metaRequestToken = 0;
+  let settingsReadToken = 0;
+  let settingsAuxController = null;
   let taskInspectorToken = 0;
   const layerMotionOrigins = new Map();
   const layerMotionGenerations = {};
@@ -826,6 +838,12 @@ function galleryApp(initialSettings = {}) {
       lifecycleCleanups.splice(0).forEach(cleanup => cleanup());
       galleryFetchController?.abort();
       detailFetchController?.abort();
+      this.cancelVideoFeedRead();
+      recentUpdatesFetchController?.abort();
+      metaFetchController?.abort();
+      settingsAuxController?.abort();
+      for (const controller of panelFetchControllers.values()) controller?.abort();
+      panelFetchControllers.clear();
       for (const controller of activeApiRequests) controller.abort();
       activeApiRequests.clear();
       this.cancelViewerOriginal();
@@ -892,6 +910,7 @@ function galleryApp(initialSettings = {}) {
       this.startPerformanceSampling();
       this.installMotionLifecycle();
       this.$watch("currentView", () => {
+        this.cancelInactiveViewReads();
         this.scheduleQrStatusRefresh();
         this.scheduleDuplicateRefresh();
       });
@@ -916,12 +935,16 @@ function galleryApp(initialSettings = {}) {
       return window.setTimeout(() => callback(), delay);
     },
 
-    scheduleIdleWork(callback, timeout = 700) {
+    scheduleIdleWork(callback, timeout = 700, key = "") {
+      if (appDestroyed) return null;
+      if (key && keyedIdleTasks.has(key)) this.cancelIdleWork(keyedIdleTasks.get(key));
       const id = this.nextIdleTaskId;
       this.nextIdleTaskId += 1;
+      if (key) keyedIdleTasks.set(key, id);
       const wrapped = () => {
         delete this.idleTaskHandles[id];
-        callback();
+        if (key && keyedIdleTasks.get(key) === id) keyedIdleTasks.delete(key);
+        if (!appDestroyed) callback();
       };
       if (typeof window.requestIdleCallback === "function") {
         this.idleTaskHandles[id] = window.requestIdleCallback(wrapped, { timeout });
@@ -933,7 +956,7 @@ function galleryApp(initialSettings = {}) {
 
     cancelIdleWork(id) {
       const handle = this.idleTaskHandles[id];
-      if (!handle) {
+      if (handle === undefined) {
         return;
       }
       if (typeof window.cancelIdleCallback === "function") {
@@ -942,6 +965,9 @@ function galleryApp(initialSettings = {}) {
         window.clearTimeout(handle);
       }
       delete this.idleTaskHandles[id];
+      for (const [key, taskId] of keyedIdleTasks) {
+        if (taskId === Number(id)) keyedIdleTasks.delete(key);
+      }
     },
 
     deferHeavyUiWork(callback, delay = 220) {
@@ -2068,21 +2094,28 @@ function galleryApp(initialSettings = {}) {
     },
 
     async loadPanel(key, url, apply) {
+      if (appDestroyed) return;
       const token = panelRequestTokens[key] = (panelRequestTokens[key] || 0) + 1;
+      panelFetchControllers.get(key)?.abort();
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      panelFetchControllers.set(key, controller);
       this.panelLoading = { ...this.panelLoading, [key]: true };
       this.panelErrors = { ...this.panelErrors, [key]: '' };
       try {
-        const payload = await this.api(url);
-        if (panelRequestTokens[key] !== token) return;
+        const payload = await this.api(url, { signal: controller?.signal });
+        if (panelRequestTokens[key] !== token || appDestroyed) return;
         apply(payload);
         this.panelLoaded = { ...this.panelLoaded, [key]: true };
+        return true;
       } catch (error) {
+        if (panelRequestTokens[key] !== token || appDestroyed || error.name === "AbortError") return;
         if (panelRequestTokens[key] === token) {
           this.panelErrors = { ...this.panelErrors, [key]: error.message || '加载失败，请重试' };
         }
         throw error;
       } finally {
         if (panelRequestTokens[key] === token) {
+          panelFetchControllers.delete(key);
           this.panelLoading = { ...this.panelLoading, [key]: false };
         }
       }
@@ -2091,6 +2124,27 @@ function galleryApp(initialSettings = {}) {
     panelEmptyReady(key) {
       // An already loaded empty result is cached content too; keep it during refresh.
       return !!this.panelLoaded[key] && !this.panelErrors[key];
+    },
+
+    cancelInactiveViewReads() {
+      if (this.currentView !== "gallery") this.cancelGalleryRead();
+      if (this.currentView !== "recent-updates") this.cancelRecentUpdatesRead();
+      if (this.currentView !== "settings") {
+        settingsReadToken += 1;
+        settingsAuxController?.abort();
+        settingsAuxController = null;
+      }
+      const visible = {
+        review: ["review"], tasks: ["tasks", "settings"], trash: ["trash"],
+        logs: ["logs"], settings: ["settings"], siteLogs: ["subscriptions"],
+      };
+      for (const [key, controller] of panelFetchControllers) {
+        if (!visible[key] || visible[key].includes(this.currentView)) continue;
+        panelRequestTokens[key] = (panelRequestTokens[key] || 0) + 1;
+        controller?.abort();
+        panelFetchControllers.delete(key);
+        this.panelLoading = { ...this.panelLoading, [key]: false };
+      }
     },
 
     async api(url, options = {}) {
@@ -2509,6 +2563,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     applySearch(query = this.searchDraft) {
+      this.cancelGalleryRead();
       this.searchDraft = String(query || "").trim();
       this.searchQuery = this.searchDraft;
       this.searchResultCount = null;
@@ -2536,6 +2591,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     clearSearch() {
+      this.cancelGalleryRead();
       this.searchDraft = "";
       this.searchQuery = "";
       this.searchResultCount = null;
@@ -3200,7 +3256,7 @@ function galleryApp(initialSettings = {}) {
       this.galleryColumnCount = Number(value);
       this.galleryColumnCache = null;
       this.setInteracting(220);
-      this.scheduleIdleWork(() => localStorage.setItem("gallery_column_count", String(this.galleryColumnCount)), 500);
+      this.scheduleIdleWork(() => localStorage.setItem("gallery_column_count", String(this.galleryColumnCount)), 500, "gallery-columns");
       this.$nextTick(() => {
         this.observeGalleryCards();
         this.scheduleGallerySmallPromotion(120);
@@ -3211,7 +3267,7 @@ function galleryApp(initialSettings = {}) {
       this.detailColumnCount = Number(value);
       this.detailColumnCache = null;
       this.setInteracting(220);
-      this.scheduleIdleWork(() => localStorage.setItem("detail_column_count", String(this.detailColumnCount)), 500);
+      this.scheduleIdleWork(() => localStorage.setItem("detail_column_count", String(this.detailColumnCount)), 500, "detail-columns");
       this.detailRenderEnd = Math.min(
         (this.detail.pairs || []).length,
         this.detailRenderStart + this.detailWindowSize(),
@@ -3245,18 +3301,34 @@ function galleryApp(initialSettings = {}) {
     },
 
     async refreshMeta() {
-      const previousCounts = this.meta.counts || {};
-      const payload = await this.api("/api/gallery/meta");
-      this.meta = {
-        ...payload,
-        counts: { ...previousCounts, ...(payload.counts || {}) },
-      };
-      this.sidebarCounts = { ...this.sidebarCounts, ...(payload.counts || {}) };
-      if (!this.selectedSubscriptionUids.length) {
-        this.subscriptions = (this.subscriptions || []).map((item) => {
-          const metaItem = (this.meta.subscriptions || []).find((entry) => entry.uid === item.uid);
-          return metaItem ? { ...item, folder_count: metaItem.count } : item;
-        });
+      if (appDestroyed) return;
+      const token = ++metaRequestToken;
+      metaFetchController?.abort();
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      metaFetchController = controller;
+      try {
+        const payload = await this.api("/api/gallery/meta", { signal: controller?.signal });
+        if (token !== metaRequestToken || appDestroyed) return;
+        this.meta = {
+          ...payload,
+          counts: { ...(this.meta.counts || {}), ...(payload.counts || {}) },
+        };
+        this.sidebarCounts = { ...this.sidebarCounts, ...(payload.counts || {}) };
+        if (!this.selectedSubscriptionUids.length) {
+          const byUid = new Map();
+          for (const entry of this.meta.subscriptions || []) {
+            if (!byUid.has(entry.uid)) byUid.set(entry.uid, entry);
+          }
+          this.subscriptions = (this.subscriptions || []).map((item) => {
+            const metaItem = byUid.get(item.uid);
+            return metaItem ? { ...item, folder_count: metaItem.count } : item;
+          });
+        }
+      } catch (error) {
+        if (token !== metaRequestToken || appDestroyed || error.name === "AbortError") return;
+        throw error;
+      } finally {
+        if (metaFetchController === controller) metaFetchController = null;
       }
     },
 
@@ -3401,13 +3473,13 @@ function galleryApp(initialSettings = {}) {
         if (key === "assets") return this.subscriptionImageTotal(item);
         return String(item.uname || item.name || item.uid || "").toLowerCase();
       };
-      return [...items].sort((left, right) => {
-        const mode = this.subscriptionOverviewSort;
-        if (mode === "posts" || mode === "assets" || mode === "recent") {
-          return valueFor(right, mode) - valueFor(left, mode);
-        }
-        return String(valueFor(left, "name")).localeCompare(String(valueFor(right, "name")), "zh-Hans-CN");
-      });
+      const mode = this.subscriptionOverviewSort;
+      const numeric = mode === "posts" || mode === "assets" || mode === "recent";
+      // Parse each date/count once, rather than again for every sort comparison.
+      return items.map(item => ({ item, value: valueFor(item, numeric ? mode : "name") }))
+        .sort((left, right) => numeric ? right.value - left.value
+          : subscriptionNameCollator.compare(left.value, right.value))
+        .map(entry => entry.item);
     },
 
     subscriptionOverviewGroups() {
@@ -3578,7 +3650,22 @@ function galleryApp(initialSettings = {}) {
       return source.slice(0, 1).toUpperCase() || "?";
     },
 
+    cancelGalleryRead() {
+      galleryFetchController?.abort();
+      galleryFetchController = null;
+      this.galleryRequestId += 1;
+      this.galleryRenderToken += 1;
+      this.cancelGalleryBatchWork();
+      window.clearTimeout(this.deferredGalleryRefreshTimer);
+      this.deferredGalleryRefreshTimer = null;
+      this.galleryLoading = false;
+      this.galleryFetching = false;
+      this.gallerySkeletonCount = 0;
+      this.galleryMinHeight = 0;
+    },
+
     async refreshGallery(reset = false, targetPage = null, direction = "replace", anchor = null) {
+      if (appDestroyed) return;
       const mutationRevision = this.galleryMutationRevision;
       if (reset) this.galleryHasLocalEdits = false;
       galleryFetchController?.abort();
@@ -3661,7 +3748,7 @@ function galleryApp(initialSettings = {}) {
       }
       try {
         const payload = await this.api(`/api/gallery/items?${params.toString()}`, { signal: fetchSignal });
-        if (requestId !== this.galleryRequestId || (this.galleryHasLocalEdits && mutationRevision !== this.galleryMutationRevision)) {
+        if (appDestroyed || requestId !== this.galleryRequestId || (this.galleryHasLocalEdits && mutationRevision !== this.galleryMutationRevision)) {
           return;
         }
         if (searchSignature && this.searchActive() && searchSignature === this.searchSignature()) {
@@ -3683,6 +3770,7 @@ function galleryApp(initialSettings = {}) {
         if (error.name !== "AbortError") throw error;
       } finally {
         if (requestId === this.galleryRequestId) {
+          galleryFetchController = null;
           this.galleryLoading = false;
           this.galleryFetching = false;
           if (reset) {
@@ -3717,6 +3805,40 @@ function galleryApp(initialSettings = {}) {
         output.push(item);
       });
       return output;
+    },
+
+    appendGalleryItems(incomingItems) {
+      if (!this.gallery.items) this.gallery.items = [];
+      let items = this.gallery.items;
+      let index = galleryAppendIndexes.get(items);
+      if (!index || index.length !== items.length) {
+        const keys = new Set();
+        const unique = [];
+        for (const item of items) {
+          const key = this.galleryItemKey(item);
+          if (!key || keys.has(key)) continue;
+          keys.add(key);
+          unique.push(item);
+        }
+        if (unique.length !== items.length) {
+          this.gallery.items = unique;
+          items = this.gallery.items;
+        }
+        index = { length: items.length, keys };
+        galleryAppendIndexes.set(items, index);
+      }
+      const additions = [];
+      for (const item of incomingItems || []) {
+        const key = this.galleryItemKey(item);
+        if (!key || index.keys.has(key)) continue;
+        index.keys.add(key);
+        additions.push(item);
+      }
+      // Alpine tracks array length/index writes. Retain existing item objects and
+      // avoid copying or re-keying the full browsing history on every small batch.
+      if (additions.length) items.push(...additions);
+      index.length = items.length;
+      return additions.length;
     },
 
     galleryPageNumbers() {
@@ -3791,10 +3913,7 @@ function galleryApp(initialSettings = {}) {
         }
         const batch = this.filterDeletedGalleryItems(this.galleryBatchQueue.splice(0, this.visibleGalleryBatchSize()));
         if (batch.length) {
-          this.gallery = {
-            ...this.gallery,
-            items: this.mergeGalleryItems(this.gallery.items || [], batch),
-          };
+          this.appendGalleryItems(batch);
           this.galleryRenderEnd = Math.min(this.gallery.items.length, this.galleryRenderStart + this.galleryWindowSize());
         }
         this.$nextTick(() => {
@@ -3833,11 +3952,12 @@ function galleryApp(initialSettings = {}) {
       this.cancelGalleryBatchWork();
       const previousItems = sameMode ? (this.gallery.items || []) : [];
       const existingItems = direction === "next" ? previousItems : [];
-      const previousByKey = new Map(previousItems.map(item => [this.galleryItemKey(item), item]));
+      const previousByKey = direction === "next" ? null
+        : new Map(previousItems.map(item => [this.galleryItemKey(item), item]));
       const prevKeys = direction === "next" ? null
         : new Set((this.gallery.items || []).map((item) => this.galleryItemKey(item)).filter(Boolean));
       const preparedItems = this.prepareGalleryItems(incomingItems, page, prevKeys).map(item => {
-        const previous = previousByKey.get(this.galleryItemKey(item));
+        const previous = previousByKey?.get(this.galleryItemKey(item));
         if (!previous) return item;
         // Existing keys retain their DOM while metadata and changed media are updated.
         return { ...item, __appearing: false };
@@ -3909,7 +4029,7 @@ function galleryApp(initialSettings = {}) {
         } catch (_error) {
           return;
         }
-      }, 1200);
+      }, 1200, `gallery-cache:${key}`);
     },
 
     clearLocalGalleryCaches() {
@@ -3934,34 +4054,20 @@ function galleryApp(initialSettings = {}) {
     },
 
     captureGalleryAnchor() {
-      const viewportTop = window.scrollY || window.pageYOffset || 0;
-      const viewportBottom = viewportTop + (window.innerHeight || 0);
-      for (const item of this.gallery.items || []) {
-        if (item.__deleted_placeholder) {
-          continue;
-        }
-        const key = this.galleryItemKey(item);
-        if (!key) {
-          continue;
-        }
-        const element = document.querySelector(`[data-gallery-key="${this.cssEscape(key)}"]`);
-        if (element) {
-          const rect = element.getBoundingClientRect();
-          const absoluteTop = rect.top + viewportTop;
-          if (absoluteTop + rect.height >= viewportTop && absoluteTop <= viewportBottom) {
-            return { key, top: rect.top };
-          }
-        }
+      const viewportHeight = window.innerHeight || 0;
+      let fallback = null;
+      // Only mounted cards can anchor the current view. Searching every loaded
+      // record performs thousands of selector queries after a long scroll.
+      for (const element of document.querySelectorAll(".gallery-item-card[data-gallery-key]")) {
+        if (element.isConnected === false || element.classList.contains("deleted-placeholder-card")) continue;
+        const key = element.getAttribute("data-gallery-key");
+        if (!key) continue;
+        const rect = element.getBoundingClientRect();
+        const anchor = { key, top: rect.top };
+        if (!fallback) fallback = anchor;
+        if (rect.top + rect.height >= 0 && rect.top <= viewportHeight) return anchor;
       }
-      const fallback = (this.gallery.items || []).find((item) => !item.__deleted_placeholder && this.galleryItemKey(item));
-      if (fallback) {
-        const key = this.galleryItemKey(fallback);
-        const element = document.querySelector(`[data-gallery-key="${this.cssEscape(key)}"]`);
-        if (element) {
-          return { key, top: element.getBoundingClientRect().top };
-        }
-      }
-      return null;
+      return fallback;
     },
 
     restoreGalleryAnchor(anchor) {
@@ -4013,13 +4119,13 @@ function galleryApp(initialSettings = {}) {
               return;
             }
             const key = entry.target.getAttribute("data-gallery-key");
-            if (!key || entry.target.classList.contains("deleted-placeholder-card")) {
+            if (!key || this.galleryObservedCardElements[key] !== entry.target
+                || entry.target.isConnected === false || entry.target.classList.contains("deleted-placeholder-card")) {
               return;
             }
             const current = this.galleryCardQuality[key] || "pending";
             if (this.galleryQualityRank(current) < this.galleryQualityRank("small")) {
-              const item = (this.gallery.items || []).find((candidate) => this.galleryItemKey(candidate) === key);
-              this.queueGallerySmallItem(item);
+              this.promoteGalleryQuality(key, "small");
             }
           });
         }, { root: null, rootMargin: "100% 0px", threshold: 0 });
@@ -4076,9 +4182,6 @@ function galleryApp(initialSettings = {}) {
       const viewportHeight = window.innerHeight || 720;
       const topLimit = -viewportHeight * 1.1;
       const bottomLimit = viewportHeight * 2.1;
-      const itemsByKey = new Map(
-        this.galleryWindowItems().map((item) => [this.galleryItemKey(item), item]),
-      );
       document.querySelectorAll(".gallery-item-card[data-gallery-key]").forEach((element) => {
         const key = element.getAttribute("data-gallery-key");
         if (!key || element.classList.contains("deleted-placeholder-card")) {
@@ -4088,7 +4191,7 @@ function galleryApp(initialSettings = {}) {
         if (rect.bottom >= topLimit && rect.top <= bottomLimit) {
           const current = this.galleryCardQuality[key] || "pending";
           if (this.galleryQualityRank(current) < this.galleryQualityRank("small")) {
-            this.queueGallerySmallItem(itemsByKey.get(key));
+            this.promoteGalleryQuality(key, "small");
           }
         }
       });
@@ -4160,7 +4263,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.refreshGalleryImmediately(true);
-      this.scheduleIdleWork(() => this.refreshSidebarCounts([category]).catch(() => {}), 800);
+      this.scheduleIdleWork(() => this.refreshSidebarCounts([category]).catch(() => {}), 800, "navigation-counts");
     },
 
     openSubscriptions(panel = null) {
@@ -4231,7 +4334,7 @@ function galleryApp(initialSettings = {}) {
       this.currentView = "recent-updates";
       this.closeSidebarDrawer();
       this.scrollViewTop();
-      this.refreshRecentUpdates();
+      this.refreshRecentUpdates().catch(() => {});
       this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
     },
 
@@ -4251,7 +4354,7 @@ function galleryApp(initialSettings = {}) {
       this.timeFilterOpen = false;
       this.scrollViewTop();
       this.refreshGalleryImmediately(true);
-      this.scheduleIdleWork(() => this.refreshSidebarCounts(["all"]).catch(() => {}), 800);
+      this.scheduleIdleWork(() => this.refreshSidebarCounts(["all"]).catch(() => {}), 800, "navigation-counts");
     },
 
     toggleSubscriptionFilter(uid) {
@@ -4279,7 +4382,7 @@ function galleryApp(initialSettings = {}) {
       this.closeGalleryLayers();
       this.scrollViewTop();
       if (this.currentView === "recent-updates") {
-        this.refreshRecentUpdates();
+        this.refreshRecentUpdates().catch(() => {});
         return;
       }
       this.refreshGalleryImmediately(true);
@@ -4527,6 +4630,8 @@ function galleryApp(initialSettings = {}) {
 
     prepareVideoFeed(folder) {
       if (this.currentView !== 'gallery') return;
+      this.videoFeedToken += 1;
+      this.cancelVideoFeedRead();
       this.videoFeedQueuedDirection = 0;
       const seen = new Set();
       const items = [...(this.gallery.items || []), ...(this.galleryBatchQueue || [])]
@@ -4560,6 +4665,9 @@ function galleryApp(initialSettings = {}) {
       // can render. Clearing it here caused a spring-back before every switch.
       if (fromGesture && this.videoFeedMotionPreference() === 'slide') this.videoFeedDragY = dragY;
       const token = ++this.videoFeedToken;
+      this.cancelVideoFeedRead();
+      const controller = new AbortController();
+      videoFeedFetchController = controller;
       this.videoFeed.busy = true;
       this.videoFeedPositionTotal = this.videoFeed.items.length;
       this.videoFeedMessage = '';
@@ -4570,7 +4678,7 @@ function galleryApp(initialSettings = {}) {
           const page = this.videoFeed.page + 1;
           const params = new URLSearchParams(this.videoFeed.params);
           params.set('page', String(page));
-          const payload = await this.api(`/api/gallery/items?${params}`);
+          const payload = await this.api(`/api/gallery/items?${params}`, { signal: controller.signal });
           if (token !== this.videoFeedToken || !this.videoNote.open) return;
           const seen = new Set(this.videoFeed.items.map(item => item.folder_name));
           const items = (payload.items || []).filter(item => this.isStandaloneVideoFolder(item) && !seen.has(item.folder_name) && seen.add(item.folder_name));
@@ -4583,7 +4691,7 @@ function galleryApp(initialSettings = {}) {
           return;
         }
         const item = this.videoFeed.items[index];
-        const payload = this.cachedDetail(item.folder_name) || await this.api(`/api/gallery/folders/${encodeURIComponent(item.folder_name)}`);
+        const payload = this.cachedDetail(item.folder_name) || await this.api(`/api/gallery/folders/${encodeURIComponent(item.folder_name)}`, { signal: controller.signal });
         if (token !== this.videoFeedToken || !this.videoNote.open) return;
         if (!payload.videos?.length) {
           this.videoFeedMessage = '这条视频暂时无法播放，请重试或切换下一条';
@@ -4605,8 +4713,9 @@ function galleryApp(initialSettings = {}) {
           if (video?.readyState >= 2) this.videoNotePlayerReady({ key: this.videoNotePlayerKey(payload.folder, payload.videos[0]) });
         });
       } catch (error) {
-        if (token === this.videoFeedToken) this.videoFeedMessage = error.message || '读取视频失败，请重试';
+        if (token === this.videoFeedToken && !controller.signal.aborted) this.videoFeedMessage = error.message || '读取视频失败，请重试';
       } finally {
+        if (videoFeedFetchController === controller) videoFeedFetchController = null;
         if (token === this.videoFeedToken && !this.videoFeedPending && !this.videoFeedAnimating) {
           if (this.videoFeedPositionTotal !== null && this.videoFeedPositionTotal !== this.videoFeed.items.length) {
             await this.fadeVideoFeedCaption(() => { this.videoFeedPositionTotal = null; }, token);
@@ -4618,6 +4727,11 @@ function galleryApp(initialSettings = {}) {
           this.flushVideoFeedGestureQueue();
         }
       }
+    },
+
+    cancelVideoFeedRead() {
+      videoFeedFetchController?.abort();
+      videoFeedFetchController = null;
     },
 
     flushVideoFeedGestureQueue() {
@@ -5114,6 +5228,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     closeVideoNote(skipAnimation = false) {
+      this.cancelVideoFeedRead();
+      if (this.videoNote.loading) {
+        detailFetchController?.abort();
+        detailFetchController = null;
+      }
       if (!this.videoNote.open && !this.videoNoteClosing) return;
       const motionGeneration = this.prepareLayerExit("video");
       this.cancelVideoNoteClose();
@@ -5386,7 +5505,7 @@ function galleryApp(initialSettings = {}) {
         this.viewerEntryCancel = null;
       }
       this.viewerPendingEntry = null;
-      const index = this.resolvedViewerSequence().findIndex(candidate => this.viewerEntryKey(candidate) === this.viewerEntryKey(entry));
+      const index = this.viewerSequenceIndexForKey(this.viewerEntryKey(entry));
       if (index < 0 && this.resolvedViewerSequence().length) return;
       if (index >= 0) this.viewerIndex = index;
       this.viewerPreparedPreview = readyUrl;
@@ -6663,9 +6782,29 @@ function galleryApp(initialSettings = {}) {
       this.$nextTick(() => this.applyPlaybackMode(video, true));
     },
 
+    viewerSequenceIndexForKey(key, sequence = this.resolvedViewerSequence()) {
+      if (!sequence?.length) return -1;
+      const cached = viewerSequenceCursors.get(sequence);
+      // Pointer moves and neighbor bindings repeatedly ask about the same cursor.
+      // Validate its actual entry so in-place edits and deletions cannot reuse a
+      // stale index; WeakMap ownership does not retain a closed viewer sequence.
+      if (cached?.key === key && this.viewerEntryKey(sequence[cached.index]) === key) return cached.index;
+      const cursor = Number(this.viewerIndex);
+      for (const index of [cursor, cursor + 1, cursor - 1]) {
+        if (Number.isInteger(index) && index >= 0 && index < sequence.length
+            && this.viewerEntryKey(sequence[index]) === key) {
+          viewerSequenceCursors.set(sequence, { key, index });
+          return index;
+        }
+      }
+      const index = sequence.findIndex(entry => this.viewerEntryKey(entry) === key);
+      if (index >= 0) viewerSequenceCursors.set(sequence, { key, index });
+      return index;
+    },
+
     currentViewerSequenceIndex(sequence = this.resolvedViewerSequence()) {
       const currentKey = this.viewerPendingEntry ? this.viewerEntryKey(this.viewerPendingEntry) : this.currentViewerEntryKey();
-      const currentIndex = (sequence || []).findIndex((entry) => this.viewerEntryKey(entry) === currentKey);
+      const currentIndex = this.viewerSequenceIndexForKey(currentKey, sequence);
       if (currentIndex >= 0) {
         return currentIndex;
       }
@@ -7389,7 +7528,7 @@ function galleryApp(initialSettings = {}) {
       this.cancelPendingViewerEntry();
       this.viewerPreparedPreview = preview.url;
       this.viewerHandoff = { key: this.viewerEntryKey(entry), url: preview.url };
-      const index = this.resolvedViewerSequence().findIndex(item => this.viewerEntryKey(item) === this.viewerEntryKey(entry));
+      const index = this.viewerSequenceIndexForKey(this.viewerEntryKey(entry));
       if (index >= 0) this.viewerIndex = index;
       this.commitViewerEntry(entry, true, true);
       return true;
@@ -8061,22 +8200,37 @@ function galleryApp(initialSettings = {}) {
       });
     },
 
+    cancelRecentUpdatesRead() {
+      recentUpdatesFetchController?.abort();
+      recentUpdatesFetchController = null;
+      recentUpdatesRequestKind = null;
+      this.recentUpdatesRequestId += 1;
+      this.recentUpdatesLoading = false;
+      this.recentUpdatesPendingRefresh = false;
+    },
+
     async refreshRecentUpdates() {
-      if (this.recentUpdatesLoading) {
-        // 加载中收到新的刷新请求（例如切换来源页签）时记一次待办，结束后补跑，避免停留在旧来源的数据。
+      if (appDestroyed) return;
+      const requestKind = ["all", "up", "site", "xhs"].includes(this.sourceKind) ? this.sourceKind : "all";
+      if (this.recentUpdatesLoading && recentUpdatesRequestKind === requestKind) {
+        // A same-source refresh may follow a mutation; keep one fresh reread.
         this.recentUpdatesPendingRefresh = true;
         return;
       }
       const requestId = ++this.recentUpdatesRequestId;
-      const requestKind = ["all", "up", "site", "xhs"].includes(this.sourceKind) ? this.sourceKind : "all";
+      recentUpdatesFetchController?.abort();
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      recentUpdatesFetchController = controller;
+      recentUpdatesRequestKind = requestKind;
+      this.recentUpdatesPendingRefresh = false;
       this.recentUpdatesLoading = true;
       try {
         const params = new URLSearchParams({ limit: "50" });
         if (requestKind !== "all") {
           params.set("source_kind", requestKind);
         }
-        const payload = await this.api(`/api/gallery/recent-updates?${params.toString()}`);
-        if (requestId !== this.recentUpdatesRequestId || requestKind !== this.sourceKind) {
+        const payload = await this.api(`/api/gallery/recent-updates?${params.toString()}`, { signal: controller?.signal });
+        if (appDestroyed || requestId !== this.recentUpdatesRequestId || requestKind !== this.sourceKind) {
           return;
         }
         const groups = (Array.isArray(payload?.groups) ? payload.groups : [])
@@ -8090,13 +8244,19 @@ function galleryApp(initialSettings = {}) {
         };
         this.lazyLoaded.recentUpdates = true;
         this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
+      } catch (error) {
+        if (appDestroyed || requestId !== this.recentUpdatesRequestId || error.name === "AbortError") return;
+        this.notify("error", "更新读取失败", error.message || "请重试");
+        return false;
       } finally {
         if (requestId === this.recentUpdatesRequestId) {
+          recentUpdatesFetchController = null;
+          recentUpdatesRequestKind = null;
           this.recentUpdatesLoading = false;
-        }
-        if (this.recentUpdatesPendingRefresh) {
-          this.recentUpdatesPendingRefresh = false;
-          this.refreshRecentUpdates();
+          if (this.recentUpdatesPendingRefresh && !appDestroyed) {
+            this.recentUpdatesPendingRefresh = false;
+            this.refreshRecentUpdates().catch(() => {});
+          }
         }
       }
     },
@@ -9491,10 +9651,14 @@ function galleryApp(initialSettings = {}) {
     },
 
     async loadSettings() {
+      const token = ++settingsReadToken;
+      settingsAuxController?.abort();
+      settingsAuxController = null;
       if (this.settingsDirty()) return;
       const fingerprint = this.settingsFingerprint();
-      await this.loadPanel("settings", "/api/settings", (settings) => {
-        if (this.settingsSaving || this.settingsDirty() || fingerprint !== this.settingsFingerprint()) return;
+      let applied = false;
+      const loaded = await this.loadPanel("settings", "/api/settings", (settings) => {
+        if (token !== settingsReadToken || this.settingsSaving || this.settingsDirty() || fingerprint !== this.settingsFingerprint()) return;
         this.settings = settings;
         this.savedGalleryDefaultRandom = settings.gallery_default_random === true;
         this.settingsError = settings.intranet_config_error || "";
@@ -9503,14 +9667,26 @@ function galleryApp(initialSettings = {}) {
         this.syncThemeState(settings);
         this.settingsBaseline = this.settingsFingerprint();
         this.lazyLoaded.settings = true;
+        applied = true;
       });
+      if (!loaded || !applied || token !== settingsReadToken || appDestroyed || this.currentView !== "settings") return;
       // Secondary maintenance statistics never hold the settings form hostage.
-      await Promise.allSettled([
-        this.api("/api/health").then(health => { this.galleryIndexStatus = health.gallery_index || {}; }),
-        this.api("/api/settings/storage-stats").then(result => { this.storageStats = result.stats || {}; }),
-        this.api("/api/settings/theme").then(spec => this.applyThemeSpec(spec)),
-        this.checkDataUpgrade(),
-      ]);
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      settingsAuxController = controller;
+      const read = (url, apply) => this.api(url, { signal: controller?.signal }).then(payload => {
+        if (token === settingsReadToken && !appDestroyed && this.currentView === "settings"
+            && !controller?.signal.aborted) apply(payload);
+      });
+      try {
+        await Promise.allSettled([
+          read("/api/health", health => { this.galleryIndexStatus = health.gallery_index || {}; }),
+          read("/api/settings/storage-stats", result => { this.storageStats = result.stats || {}; }),
+          read("/api/settings/theme", spec => { if (!this.settingsDirty()) this.applyThemeSpec(spec); }),
+          read("/api/settings/data-upgrade", result => { this.dataUpgrade = result; }),
+        ]);
+      } finally {
+        if (settingsAuxController === controller) settingsAuxController = null;
+      }
     },
 
     async checkDataUpgrade() {
@@ -10297,11 +10473,11 @@ function galleryApp(initialSettings = {}) {
       this.duplicateHasMore = false;
       for (const key of ["review", "logs", "tasks", "trash"]) {
         panelRequestTokens[key] = (panelRequestTokens[key] || 0) + 1;
+        panelFetchControllers.get(key)?.abort();
+        panelFetchControllers.delete(key);
         this.panelLoading = { ...this.panelLoading, [key]: false };
       }
-      this.recentUpdatesRequestId += 1;
-      this.recentUpdatesLoading = false;
-      this.recentUpdatesPendingRefresh = false;
+      this.cancelRecentUpdatesRead();
       this.resetRecentUpdateDisclosure();
       this.recentUpdates = { groups: [], total_groups: 0, total_items: 0 };
     },

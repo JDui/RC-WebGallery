@@ -30,12 +30,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Run interaction state regressions
         run: node --test docker_app/checks/*.test.cjs
       - name: Install browser test dependencies
+        id: dependencies
         run: |
           python -m pip install playwright==1.62.0 Jinja2==3.1.6
           python -m playwright install --with-deps chromium
@@ -43,6 +45,15 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-noto-cjk
       - name: Exercise the real mobile UI
         run: python docker_app/checks/mobile_touch_browser.py
+      - name: Compare interaction performance with the reviewed touch baseline
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          mkdir -p temp/mobile-touch/performance/baseline-static
+          git show 34517ff029e5b59032fe0cdc2f1699c8480d4c3d:docker_app/app/static/app.js > temp/mobile-touch/performance/baseline-static/app.js
+          git show 34517ff029e5b59032fe0cdc2f1699c8480d4c3d:docker_app/app/static/progressive-images.js > temp/mobile-touch/performance/baseline-static/progressive-images.js
+          node docker_app/checks/gallery_performance.cjs temp/mobile-touch/performance/baseline-static/app.js > temp/mobile-touch/gallery-performance.json
+          node docker_app/checks/benchmark_media_interactions.cjs --baseline temp/mobile-touch/performance/baseline-static/app.js > temp/mobile-touch/media-benchmark.json
+          python docker_app/checks/interaction_performance_browser.py --baseline-static temp/mobile-touch/performance/baseline-static
       - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
         with:

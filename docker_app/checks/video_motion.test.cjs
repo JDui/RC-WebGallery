@@ -11,7 +11,7 @@ function setup({ reduced = false, low = false } = {}) {
     removeAttribute() {}, load() {}, getBoundingClientRect: () => ({ bottom: 800 }) };
   let mountedPending = null;
   const context = vm.createContext({
-    Date: class extends Date { static now() { return now; } }, Intl, URLSearchParams, console,
+    Date: class extends Date { static now() { return now; } }, Intl, URLSearchParams, console, AbortController,
     localStorage: { getItem: () => null },
     window: { innerHeight: 800, matchMedia: () => ({ matches: reduced }),
       setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },

@@ -7,7 +7,7 @@ function state(reduced = true) {
   const timers = new Map(); let id = 0;
   const oldPlayer = { readyState: 4, paused: false, pause() { this.paused = true; }, removeAttribute() {}, load() {} };
   let pendingPlayer = null;
-  const context = vm.createContext({ localStorage: {getItem:()=>null}, Date, Intl, URLSearchParams, console,
+  const context = vm.createContext({ localStorage: {getItem:()=>null}, Date, Intl, URLSearchParams, console, AbortController,
     window: {setTimeout(fn){timers.set(++id,fn);return id;},clearTimeout(key){timers.delete(key);},matchMedia:()=>({matches:reduced})},
     document: {querySelector: selector=>selector.includes(':not(.is-retiring)') ? pendingPlayer : oldPlayer} });
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../app/static/app.js'),'utf8'),context);

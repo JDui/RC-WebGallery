@@ -171,11 +171,11 @@ test('cache warming releases its decoded Image and handlers after completion', a
 test('global stream limits concurrent decodes and cancelled queued sources never start', async () => {
   const h=harness(); const controllers=[];
   for(let index=0;index<10;index++) {const image=new h.image.constructor();const controller=h.manager.attach(image);controllers.push(controller);controller.setSource(`queued-${index}`);}
-  assert.equal(h.requests.filter(node=>node.onload).length,6);
+  assert.equal(h.requests.filter(node=>node.onload).length,5);
   controllers[7].dispose();
   await h.loaded('queued-0');
-  assert.ok(h.requests.some(node=>node.src==='queued-6'));
-  assert.equal(h.requests.filter(node=>node.onload).length,6);
+  assert.ok(h.requests.some(node=>node.src==='queued-5'));
+  assert.equal(h.requests.filter(node=>node.onload).length,5);
   assert.equal(h.requests.some(node=>node.src==='queued-7'),false);
   h.manager.dispose(); h.manager.flush(); assert.equal(h.manager.active.size,0);assert.equal(h.timers.size,0);
 });
@@ -205,6 +205,61 @@ test('cancelled viewer preparation cannot keep an in-flight slot or decoded imag
   const ready=h.manager.prepare('prepared');const image=await h.loaded('prepared');
   assert.equal(await ready.promise,true);h.manager.flush();assert.equal(image.src,'');
   assert.equal(h.timers.size,0);
+});
+
+test('an explicit viewer prepare starts while every passive slot is stalled', async () => {
+  const h = harness();
+  for (let index = 0; index < 30; index++) {
+    const image = new h.image.constructor();
+    h.manager.attach(image).setSource(`slow-gallery-${index}`);
+  }
+  assert.equal(h.requests.filter(node => node.onload).length, 5);
+  const requested = h.manager.prepare('requested-photo');
+  assert.ok(h.requests.some(node => node.src === 'requested-photo' && node.onload),
+    'interactive work must not wait for any of the five stalled thumbnails');
+  assert.equal(h.requests.filter(node => node.onload).length, 6, 'the total decode budget stays bounded');
+  await h.loaded('requested-photo');
+  assert.equal(await requested.promise, true);
+  assert.equal(h.requests.filter(node => node.onload).length, 5);
+  h.manager.dispose();
+  assert.equal(h.timers.size, 0);
+});
+
+test('rapid neighbor warming deduplicates identical work and bounds obsolete requests', async () => {
+  const h = harness();
+  const same = h.manager.warm('same-neighbor');
+  for (let index = 0; index < 100; index++) assert.equal(h.manager.warm('same-neighbor'), same);
+  assert.equal(h.requests.filter(node => node.onload).length, 1);
+  const promises = [same];
+  for (let index = 0; index < 200; index++) promises.push(h.manager.warm(`neighbor-${index}`));
+  await h.tick();
+  assert.equal(h.requests.filter(node => node.onload).length, 5);
+  assert.equal(h.requests.filter(node => node.src).length, 5,
+    'cancelled unmounted Images must release their source immediately');
+  const priority = h.manager.prepare('active-image');
+  await h.loaded('active-image');
+  assert.equal(await priority.promise, true);
+  h.manager.dispose();
+  assert.equal((await Promise.all(promises)).filter(Boolean).length, 0);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.requests.filter(node => node.src).length, 0);
+});
+
+test('disposing the image manager settles standalone warming and viewer work without late jobs', async () => {
+  const h = harness();
+  const warming = h.manager.warm('speculative');
+  const prepared = h.manager.prepare('explicit');
+  const late = h.requests.find(node => node.src === 'explicit');
+  const onload = late.onload;
+  h.manager.dispose();
+  assert.equal(await warming, false);
+  assert.equal(await prepared.promise, false);
+  late.naturalWidth = 100;
+  await onload(); await h.tick();
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.requests.filter(node => node.src).length, 0);
+  assert.equal(await h.manager.prepare('after-dispose').promise, false);
+  assert.equal(await h.manager.warm('after-dispose'), false);
 });
 
 test('a previously seen replacement still overlaps the old pixels smoothly', async () => {
@@ -246,6 +301,37 @@ test('page hiding during mounted decode retains the committed frame until resume
   h.image.decode=decode;h.controller.suspend(false);await h.loaded('second');
   assert.equal(h.image.src,'second');
   h.manager.dispose();assert.equal(h.timers.size,0);
+});
+
+test('a never-settling mounted decode rolls back and releases the newest queued source at its deadline', async () => {
+  const h = harness(); await h.show('committed');
+  const decode = h.image.decode;
+  h.image.decode = () => new Promise(() => {});
+  h.controller.setSource('stalled'); await h.loaded('stalled');
+  h.controller.setSource('newest');
+  assert.equal(h.requests.some(node => node.src === 'newest'), false);
+  const deadline = [...h.timers].find(([, timer]) => timer.ms === 8000);
+  assert.ok(deadline);
+  deadline[1].fn(); await h.tick();
+  assert.equal(h.image.src, 'committed');
+  assert.equal(h.image.siblings.length, 0);
+  assert.ok(h.requests.some(node => node.src === 'newest' && node.onload));
+  h.image.decode = decode;
+  await h.loaded('newest');
+  assert.equal(h.image.src, 'newest');
+  h.manager.dispose();
+  assert.equal(h.timers.size, 0);
+});
+
+test('disposing during an unresolved mounted decode cancels its deadline and releases both frames', async () => {
+  const h = harness(); await h.show('committed');
+  h.image.decode = () => new Promise(() => {});
+  h.controller.setSource('stalled'); await h.loaded('stalled');
+  h.manager.dispose(); await h.tick();
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.image.src, '');
+  assert.equal(h.image.siblings.length, 0);
+  assert.equal(h.manager.dirty.size, 0);
 });
 
 test('the actual video teardown directive cancels hover retirement and releases removed feed players', () => {

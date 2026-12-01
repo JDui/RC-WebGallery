@@ -22,7 +22,7 @@ function setup() {
     removeEventListener() {},
   };
   const context = vm.createContext({
-    Date: class extends Date { static now() { return now; } }, Intl, URLSearchParams, console,
+    Date: class extends Date { static now() { return now; } }, Intl, URLSearchParams, console, AbortController,
     localStorage: { getItem: () => null, setItem() {} }, document,
     window: {
       innerWidth: 390, innerHeight: 800, scrollY: 0,

@@ -3,6 +3,7 @@
   function createManager(env) {
     const dirty = new Map();
     const active = new Set();
+    let managerDisposed = false;
     let idle = null, sweepTimer = null;
     const clearImage = (image) => {
       image.onload = image.onerror = null;
@@ -20,6 +21,11 @@
       }
     }
     function retire(node, dispose = () => clearImage(node)) {
+      if (managerDisposed) {
+        dispose();
+        node.removeAttribute("data-image-dirty");
+        return;
+      }
       node.setAttribute("data-image-dirty", "1");
       dirty.set(node, dispose);
       if (sweepTimer === null) {
@@ -29,10 +35,17 @@
     }
     const waiting = [];
     const seenUrls = new Map();
-    let inflight = 0;
+    const jobs = new Set();
+    const warmTasks = new Map();
+    let inflight = 0, passiveInflight = 0;
     function pump() {
+      if (managerDisposed) return;
       while (inflight < 6 && waiting.length) {
-        const job = waiting.shift();
+        // Gallery loading must not occupy the slot needed by an explicit open
+        // or swipe. Keep the total decode budget at six, with five passive jobs.
+        const index = waiting.findIndex(job => job.priority || passiveInflight < 5);
+        if (index < 0) break;
+        const [job] = waiting.splice(index, 1);
         if (!job.cancelled) job.start();
       }
     }
@@ -42,6 +55,7 @@
       if (seenUrls.size > 512) seenUrls.delete(seenUrls.keys().next().value);
     }
     function preload(url, priority = false) {
+      if (managerDisposed) return { promise: Promise.resolve(null), cancel() {} };
       const image = new env.Image();
       let resolve, settled = false, started = false, timer = null;
       const promise = new Promise((done) => { resolve = done; });
@@ -50,19 +64,26 @@
         settled = true;
         if (timer !== null) env.clearTimeout(timer);
         job.cancelled = true;
-        if (started) inflight--;
+        jobs.delete(job);
+        if (started) {
+          inflight--;
+          if (!priority) passiveInflight--;
+        }
         else {
           const index = waiting.indexOf(job);
           if (index >= 0) waiting.splice(index, 1);
         }
         image.onload = image.onerror = null;
         resolve(ok ? image : null);
-        if (!ok) retire(image);
+        // These Images are unmounted candidates. Abort their source immediately
+        // so rapid cancellation cannot leave old transfers occupying the network.
+        if (!ok) clearImage(image);
         pump();
       };
-      const job = {cancelled: false, start() {
+      const job = {cancelled: false, priority, cancel: () => finish(false), start() {
         started = true;
         inflight++;
+        if (!priority) passiveInflight++;
         timer = env.setTimeout(() => finish(false), 8000);
         image.decoding = "async";
         image.onload = async () => {
@@ -73,6 +94,7 @@
         image.src = url;
         if (image.complete && image.naturalWidth > 0) image.onload();
       }};
+      jobs.add(job);
       if (priority) waiting.unshift(job); else waiting.push(job);
       pump();
       return {promise, cancel: () => finish(false)};
@@ -84,8 +106,27 @@
     function attach(image, {transition = true} = {}) {
       let latest = "", committed = "", failed = "", epoch = 0, disposed = false, suspended = false, committing = false;
       let loading = false, pending = null, old = null, animation = null, finishTimer = null;
+      let decodeCancel = null;
       let visible = true, pageHidden = false;
       image.setAttribute("data-progressive-image", "1");
+      function decodeForCommit(target) {
+        if (typeof target.decode !== "function") return Promise.resolve();
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = error => {
+            if (settled) return;
+            settled = true;
+            env.clearTimeout(timer);
+            if (decodeCancel === cancel) decodeCancel = null;
+            if (error) reject(error); else resolve();
+          };
+          const cancel = () => finish(new Error("Image decode cancelled"));
+          const timer = env.setTimeout(() => finish(new Error("Image decode timed out")), 8000);
+          decodeCancel = cancel;
+          try { Promise.resolve(target.decode()).then(() => finish(), finish); }
+          catch (error) { finish(error); }
+        });
+      }
       function finishFade() {
         if (finishTimer !== null) env.clearTimeout(finishTimer);
         finishTimer = null;
@@ -127,7 +168,7 @@
           const visual = env.getComputedStyle(image);
           for (const key of ["objectFit", "objectPosition", "filter", "transform", "borderRadius"]) snapshot.style[key] = visual[key];
           snapshot.src = previous;
-          try { if (snapshot.decode) await snapshot.decode(); }
+          try { await decodeForCommit(snapshot); }
           catch (_) {
             retire(snapshot); retire(candidate);
             if (!disposed && token === epoch) { loading = false; failed = url; }
@@ -144,7 +185,7 @@
         // Visibility and concurrency are managed above; native lazy loading can defer decode.
         image.loading = "eager";
         image.src = url;
-        try { if (image.decode) await image.decode(); }
+        try { await decodeForCommit(image); }
         catch (_) {
           retire(candidate);
           if (disposed || token !== epoch) return;
@@ -184,6 +225,7 @@
           if (!url || (!animation && !committing)) {
             ++epoch;
             pending?.cancel(); pending = null;
+            decodeCancel?.();
             loading = false;
             if (!url) {
               committed = "";
@@ -203,6 +245,7 @@
           if (suspended) {
             ++epoch;
             pending?.cancel(); pending = null; loading = false;
+            decodeCancel?.();
             // The mounted replacement may still be decoding. Keep the last
             // committed pixels when hiding a page without releasing its image.
             if (committing && !animation && !release) {
@@ -221,6 +264,7 @@
           disposed = true;
           ++epoch;
           pending?.cancel(); pending = null;
+          decodeCancel?.();
           loading = false;
           finishFade();
           clearImage(image);
@@ -239,11 +283,32 @@
       }
       return controller;
     }
-    function dispose() { for (const controller of active) controller.dispose(); exposure?.disconnect(); flush(); }
-    async function warm(url) {
-      const candidate = await preload(url).promise;
-      if (candidate) retire(candidate);
-      return !!candidate;
+    function dispose() {
+      managerDisposed = true;
+      for (const controller of active) controller.dispose();
+      for (const job of [...jobs]) job.cancel();
+      warmTasks.clear();
+      exposure?.disconnect();
+      flush();
+    }
+    function warm(url) {
+      if (!url || managerDisposed) return Promise.resolve(false);
+      if (warmTasks.has(url)) return warmTasks.get(url).promise;
+      // A fast sequence of gestures should warm only a small neighborhood,
+      // never enqueue an unbounded trail of obsolete speculative thumbnails.
+      while (warmTasks.size >= 8) {
+        const [key, oldest] = warmTasks.entries().next().value;
+        warmTasks.delete(key);
+        oldest.cancel();
+      }
+      const task = preload(url);
+      const warming = { cancel: task.cancel, promise: task.promise.then(candidate => {
+        if (warmTasks.get(url) === warming) warmTasks.delete(url);
+        if (candidate) retire(candidate);
+        return !!candidate;
+      }) };
+      warmTasks.set(url, warming);
+      return warming.promise;
     }
     function prepare(url) {
       const task = preload(url, true);
