@@ -1667,14 +1667,28 @@ function galleryApp(initialSettings = {}) {
     endTouchBack(event) {
       const gesture = this.touchBackGesture;
       this.cancelTouchBack();
-      if (!gesture || !gesture.locked) return;
-      // Also suppress synthetic clicks after an abandoned horizontal drag.
-      this.touchBackClickUntil = Date.now() + 450;
-      if (event.cancelable) event.preventDefault();
+      if (!gesture) return;
+      if (gesture.locked) {
+        // Also suppress synthetic clicks after an abandoned horizontal drag.
+        this.touchBackClickUntil = Date.now() + 450;
+        if (event.cancelable) event.preventDefault();
+      }
       const touch = Array.from(event.changedTouches).find(item => item.identifier === gesture.id);
       if (!touch || event.touches.length
           || this.touchBackLayer() !== gesture.layer || this.touchBackContextKey() !== gesture.location) return;
       const dx = touch.clientX - gesture.x;
+      if (!gesture.locked) {
+        const dy = touch.clientY - gesture.y;
+        // A short native-video contact can deliver only touchstart/touchend.
+        // Recover its direction at release without taking ambiguous diagonals.
+        if (gesture.layer !== "video-note" || event.cancelable === false || dx <= 0
+            || this.touchGestureAxis(dx, dy) !== "x" || dx < Math.abs(dy) * 1.2) return;
+        this.cancelRandomPull();
+        this.cancelVideoFeedGesture();
+        this.cancelMediaLongPress();
+        this.touchBackClickUntil = Date.now() + 450;
+        if (event.cancelable) event.preventDefault();
+      }
       const velocity = this.touchGestureVelocity(gesture, "x", touch);
       if ((dx >= this.touchBackThreshold() || (dx >= 30 && velocity >= 0.5))
           && velocity > -0.2) {
@@ -1732,6 +1746,15 @@ function galleryApp(initialSettings = {}) {
         const touch = event.touches[0];
         if (event.touches.length !== 1 || touch.identifier !== mediaLongPressStart.id
             || Math.hypot(touch.clientX - mediaLongPressStart.x, touch.clientY - mediaLongPressStart.y) > 10) this.cancelMediaLongPress();
+      }, { capture: true, passive: true });
+      // Pointer movement can arrive even when no intermediate touchmove does.
+      // It only cancels the hold timer; touch handlers retain gesture ownership.
+      this.listenLifecycle(document, "pointermove", event => {
+        if (event.pointerType === "touch" && mediaLongPressStart
+            && Math.hypot(event.clientX - mediaLongPressStart.x, event.clientY - mediaLongPressStart.y) > 10) this.cancelMediaLongPress();
+      }, { capture: true, passive: true });
+      this.listenLifecycle(document, "pointercancel", event => {
+        if (event.pointerType === "touch") this.cancelMediaLongPress();
       }, { capture: true, passive: true });
       this.listenLifecycle(document, "touchend", event => {
         this.cancelMediaLongPress();
@@ -5010,11 +5033,21 @@ function galleryApp(initialSettings = {}) {
       const touch = start && Array.from(event.changedTouches || []).find(item => item.identifier === start.id);
       if (!touch || event.touches?.length || start.context !== this.touchBackContextKey()
           || start.playerKey !== this.videoNotePlayerKey() || !this.videoNote.open) return;
+      const dy = touch.clientY - start.y;
+      if (!start.locked) {
+        const dx = touch.clientX - start.x;
+        // A short video contact can arrive without touchmove. Its final
+        // coordinates still establish intent after ownership is checked.
+        if (event.cancelable === false || this.touchGestureAxis(dx, dy) !== 'y'
+            || Math.abs(dy) < Math.abs(dx) * 1.2) return;
+        start.locked = true;
+        this.cancelTouchBack();
+        this.cancelMediaLongPress();
+      }
       if (start.locked) {
         this.touchBackClickUntil = Date.now() + 450;
         if (event.cancelable) event.preventDefault();
       }
-      const dy = touch.clientY - start.y;
       const velocity = this.touchGestureVelocity(start, 'y', touch);
       const threshold = Math.max(48, Math.min(72, (window.innerHeight || 720) * 0.09));
       const projectedVelocity = velocity * Math.sign(dy);

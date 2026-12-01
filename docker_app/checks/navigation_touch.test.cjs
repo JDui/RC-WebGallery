@@ -95,6 +95,79 @@ test('short fast video flicks commit, while the same drag after a pause springs 
   }
 });
 
+test('video start/end without touchmove still commits qualified flicks and full-distance drags once', () => {
+  for (const [dy, elapsed, direction] of [[-55, 58, 1], [55, 58, -1], [-90, 1800, 1], [90, 1800, -1]]) {
+    const { app, openVideo, advance } = setup(); openVideo();
+    const steps = [];
+    app.stepVideoFeed = (value, options) => steps.push({ value, options });
+    app.startVideoFeedGesture(move(190, 400));
+    advance(elapsed);
+    const end = release(192, 400 + dy);
+    app.endVideoFeedGesture(end);
+    app.endVideoFeedGesture(end);
+    assert.equal(steps.length, 1, `dy=${dy}, elapsed=${elapsed}`);
+    assert.equal(steps[0].value, direction);
+    assert.equal(steps[0].options.fromGesture, true);
+    assert.equal(steps[0].options.dragY, 0, 'no unseen movement invents a painted drag offset');
+    assert.equal(end.prevented, true, 'accepted release cannot also activate native playback');
+    assert.ok(app.touchBackClickUntil > 1000 + elapsed);
+    assert.equal(app.videoFeedGesture, null);
+    assert.equal(app.videoFeedDragY, 0);
+  }
+});
+
+test('release-only video contacts keep distance, speed and clear-axis requirements', () => {
+  for (const [dx, dy, elapsed] of [[0, -23, 20], [0, -55, 180], [0, -55, 2000],
+    [60, -20, 30], [55, -55, 40], [50, -55, 40], [8, -8, 20], [0, 0, 30]]) {
+    const { app, openVideo, advance } = setup(); openVideo();
+    let stepped = 0; app.stepVideoFeed = () => { stepped++; };
+    app.startVideoFeedGesture(move(190, 400));
+    advance(elapsed);
+    const end = release(190 + dx, 400 + dy);
+    app.endVideoFeedGesture(end);
+    assert.equal(stepped, 0, `dx=${dx}, dy=${dy}, elapsed=${elapsed}`);
+    assert.equal(app.videoFeedGesture, null);
+    if (dx === 0 && dy === 0) assert.equal(end.prevented, undefined, 'a tap keeps its native action');
+  }
+});
+
+test('release-only video fallback cannot revive cancelled or disowned contacts', () => {
+  for (const reason of ['cancel', 'second-finger', 'remaining-finger', 'wrong-finger', 'context', 'player', 'closed', 'native']) {
+    const { app, openVideo, advance } = setup(); openVideo();
+    let stepped = 0; app.stepVideoFeed = () => { stepped++; };
+    app.startVideoFeedGesture(move(190, 400));
+    advance(58);
+    const end = release(190, 345);
+    if (reason === 'cancel') app.cancelVideoFeedGesture();
+    if (reason === 'second-finger') app.startVideoFeedGesture({ touches: [touch(190, 400), touch(230, 400, 2)] });
+    if (reason === 'remaining-finger') end.touches = [touch(230, 400, 2)];
+    if (reason === 'wrong-finger') end.changedTouches = [touch(190, 345, 2)];
+    if (reason === 'context') app.videoFeedToken++;
+    if (reason === 'player') app.videoNote.video = { url: 'another.mp4' };
+    if (reason === 'closed') app.videoNote.open = false;
+    if (reason === 'native') end.cancelable = false;
+    app.endVideoFeedGesture(end);
+    assert.equal(stepped, 0, reason);
+    assert.equal(end.prevented, undefined, reason);
+    assert.equal(app.videoFeedGesture, null, reason);
+  }
+});
+
+test('release-only video fallback never takes contacts that began on controls', () => {
+  for (const control of ['button', 'header', '.video-feed-caption', '[role="slider"]', '[data-gesture-ignore]', 'native-strip']) {
+    const { app, openVideo, advance } = setup(); openVideo();
+    let stepped = 0; app.stepVideoFeed = () => { stepped++; };
+    const element = { closest: selector => control !== 'native-strip' && selector.includes(control) ? {} : null };
+    const y = control === 'native-strip' ? 760 : 400;
+    app.startVideoFeedGesture(move(190, y, element));
+    advance(58);
+    const end = release(190, y - 55);
+    app.endVideoFeedGesture(end);
+    assert.equal(stepped, 0, control);
+    assert.equal(end.prevented, undefined, control);
+  }
+});
+
 test('a hold before a quick flick does not dilute release velocity', () => {
   const { app, openVideo, advance } = setup(); openVideo();
   let direction = 0; app.stepVideoFeed = value => { direction = value; };
@@ -350,6 +423,52 @@ test('deliberate short back flicks work and slow full-distance back gestures hav
   }
 });
 
+test('release-only video back uses the same real contact and cannot also switch the feed', () => {
+  for (const [dx, elapsed] of [[55, 58], [110, 1800]]) {
+    const { app, openVideo, advance, dispatch } = setup(); openVideo(); app.installTouchNavigation();
+    let closed = 0, stepped = 0;
+    app.closeVideoNote = () => { closed++; };
+    app.stepVideoFeed = () => { stepped++; };
+    const start = move(190, 400);
+    dispatch('touchstart', start); app.startVideoFeedGesture(start);
+    advance(elapsed);
+    const end = release(190 + dx, 402);
+    dispatch('touchend', end); app.endVideoFeedGesture(end);
+    dispatch('touchend', end); app.endVideoFeedGesture(end);
+    assert.equal(closed, 1);
+    assert.equal(stepped, 0);
+    assert.equal(end.prevented, true);
+    assert.equal(app.touchBackGesture, null);
+    assert.equal(app.videoFeedGesture, null);
+  }
+});
+
+test('release-only video back rejects vertical, ambiguous, cancelled, stale and multi-touch contacts', () => {
+  for (const reason of ['vertical', 'diagonal', 'left', 'short', 'slow', 'cancel', 'second-finger',
+    'remaining-finger', 'wrong-finger', 'context', 'closed', 'native', 'controls']) {
+    const { app, openVideo, advance } = setup(); openVideo();
+    let closed = 0; app.closeVideoNote = () => { closed++; };
+    const element = reason === 'controls' ? { closest: selector => selector.includes('button:not') ? {} : null } : target();
+    app.startTouchBack(move(190, 400, element));
+    advance(reason === 'slow' ? 200 : 58);
+    const end = release(245, 402);
+    if (reason === 'vertical') end.changedTouches = [touch(192, 345)];
+    if (reason === 'diagonal') end.changedTouches = [touch(245, 345)];
+    if (reason === 'left') end.changedTouches = [touch(135, 402)];
+    if (reason === 'short') end.changedTouches = [touch(215, 402)];
+    if (reason === 'cancel') app.cancelTouchBack();
+    if (reason === 'second-finger') app.startTouchBack({ touches: [touch(190, 400), touch(230, 400, 2)] });
+    if (reason === 'remaining-finger') end.touches = [touch(230, 400, 2)];
+    if (reason === 'wrong-finger') end.changedTouches = [touch(245, 402, 2)];
+    if (reason === 'context') app.videoFeedToken++;
+    if (reason === 'closed') app.videoNote.open = false;
+    if (reason === 'native') end.cancelable = false;
+    app.endTouchBack(end);
+    assert.equal(closed, 0, reason);
+    assert.equal(app.touchBackGesture, null, reason);
+  }
+});
+
 test('a synthetic click after a drag is suppressed but an immediate deliberate tap remains usable', () => {
   const { app, dispatch } = setup();
   app.installTouchNavigation();
@@ -405,4 +524,39 @@ test('long press cannot target a recycled card or capture the native video contr
   dispatch('touchstart', move(190, 760, video));
   dispatch('touchend', release(190, 760));
   assert.equal(opened, 0);
+});
+
+test('touch pointer movement cancels a pending long press even without touchmove', () => {
+  for (const eventType of ['pointermove', 'pointercancel']) {
+    const { app, dispatch, timers } = setup(); app.installMediaContextMenu();
+    let opened = 0; app.openMediaContextMenu = () => { opened++; };
+    const card = { isConnected: true, dataset: { mediaMenuFolder: 'original' },
+      closest: selector => selector === '[data-media-menu-folder]' ? card : null };
+    dispatch('touchstart', move(190, 300, card));
+    const [timerId, timer] = [...timers].find(([, value]) => value.delay === 550);
+    const feed = app.videoFeedGesture = { locked: false };
+    const back = app.touchBackGesture = { locked: false };
+    dispatch(eventType, { pointerType: 'touch', clientX: 190, clientY: 289,
+      preventDefault() { assert.fail('pointer observation must remain passive'); },
+      stopPropagation() { assert.fail('pointer observation must not take ownership'); } });
+    assert.equal(timers.has(timerId), false, eventType);
+    timer.fn();
+    assert.equal(opened, 0, 'even an already queued hold callback sees cancellation');
+    assert.equal(app.videoFeedGesture, feed);
+    assert.equal(app.touchBackGesture, back);
+  }
+});
+
+test('small touch pointer jitter and unrelated mouse input preserve a valid long press', () => {
+  for (const [type, pointerType, x, y] of [['pointermove', 'touch', 196, 308],
+    ['pointermove', 'mouse', 300, 100], ['pointercancel', 'mouse', 190, 300]]) {
+    const { app, dispatch, runDelay } = setup(); app.installMediaContextMenu();
+    let opened = 0; app.openMediaContextMenu = () => { opened++; };
+    const card = { isConnected: true, dataset: { mediaMenuFolder: 'original' },
+      closest: selector => selector === '[data-media-menu-folder]' ? card : null };
+    dispatch('touchstart', move(190, 300, card));
+    dispatch(type, { pointerType, clientX: x, clientY: y });
+    runDelay(550);
+    assert.equal(opened, 1, `${type}/${pointerType}`);
+  }
 });

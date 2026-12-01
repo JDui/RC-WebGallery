@@ -68,11 +68,13 @@ def swipe(page, cdp, x, y, dx=0, dy=-90, duration=120, *, cancel=False, pause=0)
     touch(cdp, "touchCancel" if cancel else "touchEnd", [])
 
 
-def quick_flick(page, cdp, x, y, label, threshold):
+def quick_flick(page, cdp, x, y, label, threshold, *, axis="y", direction=-1):
     # Individual synchronous CDP sends add acknowledgement delays to each move.
     # Let Chromium generate this velocity-sensitive contact internally. Its
     # preventFling option must be false: true deliberately pauses before release.
     # Chromium also adds touch slop; validate the delivered, not requested, path.
+    if axis not in ("x", "y") or direction not in (-1, 1):
+        raise ValueError("A flick needs axis x/y and direction -1/1")
     page.evaluate("""() => {
       window.__mobileTouchTrace = [];
       window.__mobileQuickFlick = null;
@@ -91,11 +93,11 @@ def quick_flick(page, cdp, x, y, label, threshold):
         document.addEventListener(type, record, {capture:true,passive:true});
     }""")
     cdp.send("Input.synthesizeScrollGesture", {
-        "x": x, "y": y, "yDistance": -40, "speed": 1100,
+        "x": x, "y": y, f"{axis}Distance": direction * 40, "speed": 1100,
         "gestureSourceType": "touch", "preventFling": False,
     })
     page.wait_for_function("() => window.__mobileTouchTrace.some(event => event.type === 'pointerup')")
-    evidence = page.evaluate("""threshold => {
+    evidence = page.evaluate("""({threshold,axis,direction}) => {
       const trace = window.__mobileTouchTrace.slice();
       const down = trace.find(event => event.type === 'pointerdown');
       const contact = trace.filter(event => event.id === down?.id);
@@ -103,20 +105,24 @@ def quick_flick(page, cdp, x, y, label, threshold):
       const recent = up ? contact.filter(event => event.wall_ms >= up.wall_ms - 100
         && event.wall_ms <= up.wall_ms) : [];
       const first = recent[0] || up;
+      const dx = down && up ? up.x - down.x : null;
       const dy = down && up ? up.y - down.y : null;
-      const velocity = first && up ? (up.y - first.y) / Math.max(8, up.wall_ms - first.wall_ms) : 0;
-      const evidence = {requested_dy:-40,requested_speed_px_s:1100,threshold_px:threshold,
-        delivered_dy:dy,wall_duration_ms:down && up ? up.wall_ms - down.wall_ms : null,
+      const velocity = first && up ? (up[axis] - first[axis]) / Math.max(8, up.wall_ms - first.wall_ms) : 0;
+      const evidence = {axis,direction,requested_dx:axis === 'x' ? direction * 40 : 0,
+        requested_dy:axis === 'y' ? direction * 40 : 0,requested_speed_px_s:1100,threshold_px:threshold,
+        delivered_dx:dx,delivered_dy:dy,wall_duration_ms:down && up ? up.wall_ms - down.wall_ms : null,
         event_duration_ms:down && up ? up.event_ms - down.event_ms : null,
         recent_velocity_px_ms:velocity,cancelled:contact.some(event => event.type === 'pointercancel'),trace,
         video_input_trace:(window.__mobileVideoInputTrace || []).slice()};
       window.__mobileQuickFlick = evidence;
       return evidence;
-    }""", threshold)
-    displacement = evidence["delivered_dy"]
-    check(label + " receives a velocity-qualified short upward contact",
-          displacement is not None and 24 <= -displacement < threshold
-          and evidence["recent_velocity_px_ms"] <= -.45 and not evidence["cancelled"], evidence)
+    }""", {"threshold": threshold, "axis": axis, "direction": direction})
+    displacement = evidence[f"delivered_d{axis}"]
+    minimum_distance, minimum_velocity = (30, .5) if axis == "x" else (24, .45)
+    heading = ("rightward" if direction > 0 else "leftward") if axis == "x" else ("downward" if direction > 0 else "upward")
+    check(label + f" receives a velocity-qualified short {heading} contact",
+          displacement is not None and minimum_distance <= direction * displacement < threshold
+          and direction * evidence["recent_velocity_px_ms"] >= minimum_velocity and not evidence["cancelled"], evidence)
     return evidence
 
 
@@ -370,6 +376,15 @@ def video_checks(browser, base_url):
         check("video header favorite tap performs its action", bool(state(page, "a.videoNote.folder.is_favorite")) != favorite)
         check("video header tap does not navigate", state(page, "a.videoNote.open && a.videoFeed.index === 0"))
         page.screenshot(path=str(OUT / "normal-video.png"))
+        x, y = point(page, ".xhs-video-shell video.is-current", fy=.45)
+        quick_flick(page, cdp, x, y, "video back flick", state(page, "a.touchBackThreshold()"),
+                    axis="x", direction=1)
+        wait_state(page, "!a.videoNote.open && !a.videoNoteClosing")
+        check("video short right flick returns to its gallery once", state(page,
+              "a.currentView === 'gallery' && !a.detail.open && !a.sidebarDrawerOpen"))
+        page.locator('.gallery-item-card[data-media-menu-folder="sample-2"] .card-open-button').tap()
+        wait_state(page, "a.videoNote.open && !!a.videoNote.video && !a.videoNote.loading")
+        check("new touch reopens the same video after swipe back", state(page, "a.videoNote.folder.folder_name") == old_key)
         page.locator(".xhs-video-head-actions [data-modal-close]").tap()
         wait_state(page, "!a.videoNote.open && !a.videoNoteClosing")
         scroll_before = page.evaluate("scrollY")

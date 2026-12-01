@@ -3,34 +3,35 @@
   "timezone": "Asia/Shanghai",
   "baseline_commit": "34517ff029e5b59032fe0cdc2f1699c8480d4c3d",
   "current_assets_sha256": {
-    "app.js": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "app.js": "f5c28a938101f017779620eb11cb92ce8aeae36a3dca67868f210eee24165664",
     "progressive-images.js": "f4c5563e6e1f2182bc77444358dc33c90b5354eefc53dc93fb8896881eb43276"
   },
   "node_regressions": {
-    "total": 296,
-    "passed": 296,
+    "total": 304,
+    "passed": 304,
     "failed": 0,
-    "skipped": 0
+    "skipped": 0,
+    "log_sha256": "1ef8bcc83f73b48905fdf5aef65e02f26f3e0d44271cc9b902774d6b3574e3f9"
   },
   "scope": "Local Node VM hot-path benchmarks and observed Chromium mobile-emulation CI. No whole-page20x, universal zero-blocking, physical-device or field-INP claim. Independent video touch acceptance remains incomplete in the recorded CI snapshot.",
   "gallery": {
     "environment": "Node v24.22.3, VM + synthetic DOM; no rendering/network/device timing",
     "method": "One warmup per arm, then five measured repetitions with alternating arm order; ratios compare median elapsed times",
     "baselineSha256": "e2ee1bf6c65d5b68dbfc990378be93631d650c2d4e090d652dd47c0855331912",
-    "currentSha256": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "currentSha256": "f5c28a938101f017779620eb11cb92ce8aeae36a3dca67868f210eee24165664",
     "workload": "10,000 loaded records; 108 mounted cards; 100 anchors; 30 exposures of 36 cards; 30 appends of 39 records; 2,000 subscriptions",
     "before": {
       "anchor": {
         "milliseconds": {
-          "median": 1196.604,
-          "min": 1139.974,
-          "max": 1331.898,
+          "median": 1269.517,
+          "min": 1158.03,
+          "max": 1550.656,
           "samples": [
-            1139.974,
-            1156.362,
-            1196.604,
-            1266.229,
-            1331.898
+            1158.03,
+            1251.879,
+            1269.517,
+            1299.59,
+            1550.656
           ]
         },
         "work": {
@@ -46,15 +47,15 @@
       },
       "exposure": {
         "milliseconds": {
-          "median": 2255.069,
-          "min": 2181.185,
-          "max": 2576.305,
+          "median": 2339.196,
+          "min": 2137.205,
+          "max": 2479.112,
           "samples": [
-            2181.185,
-            2229.691,
-            2255.069,
-            2319.249,
-            2576.305
+            2137.205,
+            2236.729,
+            2339.196,
+            2445.812,
+            2479.112
           ]
         },
         "work": {
@@ -70,15 +71,15 @@
       },
       "append": {
         "milliseconds": {
-          "median": 537.422,
-          "min": 445.818,
-          "max": 570.096,
+          "median": 533.222,
+          "min": 507.829,
+          "max": 607.046,
           "samples": [
-            445.818,
-            446.936,
-            537.422,
-            546.979,
-            570.096
+            507.829,
+            518.7,
+            533.222,
+            555.704,
+            607.046
           ]
         },
         "work": {
@@ -94,15 +95,15 @@
       },
       "subscriptionSort": {
         "milliseconds": {
-          "median": 23.435,
-          "min": 20.818,
-          "max": 25.58,
+          "median": 23.009,
+          "min": 21.665,
+          "max": 35.43,
           "samples": [
-            20.818,
-            22.783,
-            23.435,
-            24.558,
-            25.58
+            21.665,
+            22.257,
+            23.009,
+            29.428,
+            35.43
           ]
         },
         "work": {
@@ -122,15 +123,15 @@
     "after": {
       "anchor": {
         "milliseconds": {
-          "median": 0.125,
-          "min": 0.115,
-          "max": 0.825,
+          "median": 0.134,
+          "min": 0.117,
+          "max": 0.167,
           "samples": [
-            0.115,
-            0.115,
-            0.125,
-            0.187,
-            0.825
+            0.117,
+            0.124,
+            0.134,
+            0.14,
+            0.167
           ]
         },
         "work": {
@@ -146,15 +147,15 @@
       },
       "exposure": {
         "milliseconds": {
-          "median": 0.807,
-          "min": 0.682,
-          "max": 3.821,
+          "median": 0.741,
+          "min": 0.54,
+          "max": 1.206,
           "samples": [
-            0.682,
-            0.691,
-            0.807,
-            1.678,
-            3.821
+            0.54,
+            0.555,
+            0.741,
+            0.758,
+            1.206
           ]
         },
         "work": {
@@ -170,15 +171,15 @@
       },
       "append": {
         "milliseconds": {
-          "median": 6.956,
-          "min": 6.153,
-          "max": 26.091,
+          "median": 6.889,
+          "min": 5.772,
+          "max": 9.703,
           "samples": [
-            6.153,
-            6.698,
-            6.956,
-            20.509,
-            26.091
+            5.772,
+            6.829,
+            6.889,
+            8.491,
+            9.703
           ]
         },
         "work": {
@@ -194,15 +195,15 @@
       },
       "subscriptionSort": {
         "milliseconds": {
-          "median": 2.941,
-          "min": 2.248,
-          "max": 4.138,
+          "median": 2.682,
+          "min": 2.395,
+          "max": 3.43,
           "samples": [
-            2.248,
             2.395,
-            2.941,
-            3.943,
-            4.138
+            2.625,
+            2.682,
+            3.271,
+            3.43
           ]
         },
         "work": {
@@ -220,10 +221,10 @@
       }
     },
     "measuredTimeRatio": {
-      "anchor": 9572.83,
-      "exposure": 2794.39,
-      "append": 77.26,
-      "subscriptionSort": 7.97
+      "anchor": 9474.01,
+      "exposure": 3156.81,
+      "append": 77.4,
+      "subscriptionSort": 8.58
     }
   },
   "media": {
@@ -235,33 +236,33 @@
     "samples": 5,
     "order": "Alternating baseline/current then current/baseline by round",
     "baseline_sha256": "e2ee1bf6c65d5b68dbfc990378be93631d650c2d4e090d652dd47c0855331912",
-    "current_sha256": "ad56fd2f06aba6d683b7d8c2cdd0af1718ff504065000f99ba428a36274ca335",
+    "current_sha256": "f5c28a938101f017779620eb11cb92ce8aeae36a3dca67868f210eee24165664",
     "baseline": {
-      "median_ms": 1194.151,
+      "median_ms": 1105.975,
       "samples_ms": [
-        1156.282,
-        1381.114,
-        1243.552,
-        1143.875,
-        1194.151
+        965.101,
+        1056.227,
+        1105.975,
+        1318.122,
+        1375.317
       ],
       "inspected_entries": 35996400
     },
     "current": {
-      "median_ms": 6.218,
+      "median_ms": 5.756,
       "samples_ms": [
-        6.218,
-        8.519,
-        6.803,
-        5.034,
-        4.2
+        4.609,
+        7.966,
+        5.756,
+        7.059,
+        5.553
       ],
       "inspected_entries": 3600
     },
-    "median_speedup": 192.05,
+    "median_speedup": 192.14,
     "lookup_reduction": 9999
   },
-  "current_assets_sha256_scope": "These hashes identify the measured performance revision, including CI39d162dba014918983c3bf0c581d612d5739f061; they do not automatically identify later commits.",
+  "current_assets_sha256_scope": "Latest frozen-runtime local benchmarks and304-test gate. The browser_ci snapshot retains its earlier tested commit and independent asset hashes; final runtime browser acceptance is still pending.",
   "browser_ci": {
     "run_id": 46611569967,
     "run_url": "https://github.com/JDui/RC-WebGallery/actions/runs/46611569967",
@@ -2334,5 +2335,12 @@
       "status": "pending",
       "required": "Complete subsequent video touch and retirement scenarios after fix; record the new CI run and any runtime-change revalidation."
     }
+  },
+  "local_benchmark_refresh": {
+    "baseline_commit": "34517ff029e5b59032fe0cdc2f1699c8480d4c3d",
+    "current_app_sha256": "f5c28a938101f017779620eb11cb92ce8aeae36a3dca67868f210eee24165664",
+    "method": "Existing five-round alternating benchmarks, gallery then media sequentially; repeated after known concurrent agent reads stopped. The preceding contended run is excluded.",
+    "gallery_log_sha256": "400ef266426ad12b0aa550998ca38d6fd4a5fc70a7ab8ed059c820163d516e4c",
+    "media_log_sha256": "ba4b6ebb46cdc27d89f277b8ee798fa57c1ffafb6ab90e71100324d81012c642"
   }
 }
