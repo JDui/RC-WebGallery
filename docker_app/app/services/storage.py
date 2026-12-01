@@ -37,8 +37,43 @@ class _DiskPaths:
         self.directory.cleanup()
 
 
+# Physical tables may live in the main database or in a content partition.
+_REFERENCE_FIELDS = {
+    'assets': ('rel_path', 'small_thumb_rel_path', 'cover_rel_path', 'reverse_rel_path',
+               'thumb_rel_path', 'tiny_thumb_rel_path'),
+    'livephoto_pairs': ('image_path', 'video_path'),
+    'site_assets': ('rel_path',),
+    'subscriptions': ('avatar_url', 'avatar_tiny_url'),
+    'site_sources': ('icon_url', 'icon_tiny_url'),
+    'folder_locations': ('folder_name', 'media_type', 'rel_dir'),
+}
+
+
+def _watch_reference_tables(connection):
+    """Install transactional change counters on the physical tables used by cleanup."""
+    tables = {row[0] for row in connection.execute("select name from sqlite_master where type='table'")}
+    watched = tables.intersection(_REFERENCE_FIELDS)
+    if not watched:
+        return False
+    with connection:
+        connection.execute('begin immediate')
+        connection.execute('create table if not exists cleanup_reference_epoch '
+                           '(id integer primary key check(id=1), revision integer not null)')
+        connection.execute('insert or ignore into cleanup_reference_epoch values(1,0)')
+        for table in sorted(watched):
+            fields = _REFERENCE_FIELDS[table]
+            changed = ' or '.join(f'new.{field} is not old.{field}' for field in fields)
+            for operation, event in [('insert', 'after insert'), ('delete', 'after delete'),
+                                     ('update', 'after update of ' + ','.join(fields))]:
+                condition = ' when ' + changed if operation == 'update' else ''
+                connection.execute(f'create trigger if not exists cleanup_ref_{table}_{operation} '
+                                   f'{event} on {table}{condition} begin '
+                                   'update cleanup_reference_epoch set revision=revision+1 where id=1; end')
+    return True
+
+
 class _ReferenceWatch:
-    """Detect commits/replacement across all physical databases during a scan."""
+    """Detect changed references, schema changes and database file replacement."""
     def __init__(self, db):
         self.db = db
         self.stack = ExitStack()
@@ -48,11 +83,15 @@ class _ReferenceWatch:
             for name in self.names:
                 path = db.db_path if name == 'app' else db.db_path.with_name(f'{name}.db')
                 stat = path.stat()
-                connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+                connection = sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)
                 self.stack.callback(connection.close)
                 connection.execute('pragma cache_size=-256')
-                revision = connection.execute('pragma data_version').fetchone()[0]
-                self.entries.append((path, stat.st_dev, stat.st_ino, connection, revision))
+                tracked = _watch_reference_tables(connection)
+                connection.execute('pragma query_only=on')
+                query = ('select schema_version, revision from pragma_schema_version, cleanup_reference_epoch where id=1'
+                         if tracked else 'pragma schema_version')
+                revision = connection.execute(query).fetchone()
+                self.entries.append((path, stat.st_dev, stat.st_ino, connection, query, revision))
         except BaseException:
             self.stack.close()
             raise
@@ -60,9 +99,9 @@ class _ReferenceWatch:
     def check(self):
         if tuple(self.db.database_names()) != self.names:
             raise RuntimeError('数据库布局已更新，请重新执行清理')
-        for path, device, inode, connection, revision in self.entries:
+        for path, device, inode, connection, query, revision in self.entries:
             stat = path.stat()
-            if (stat.st_dev, stat.st_ino) != (device, inode) or connection.execute('pragma data_version').fetchone()[0] != revision:
+            if (stat.st_dev, stat.st_ino) != (device, inode) or connection.execute(query).fetchone() != revision:
                 raise RuntimeError('图库引用已更新，清理已安全停止，请重新执行清理')
 
     def close(self):
@@ -395,9 +434,9 @@ class StorageService:
     def _reference_paths(self, *, include_legacy_thumbnails: bool = True) -> Iterator[Path]:
         if self.db is None:
             return
-        asset_fields = ('rel_path', 'small_thumb_rel_path', 'cover_rel_path', 'reverse_rel_path')
-        if include_legacy_thumbnails:
-            asset_fields += ('thumb_rel_path', 'tiny_thumb_rel_path')
+        asset_fields = _REFERENCE_FIELDS['assets']
+        if not include_legacy_thumbnails:
+            asset_fields = tuple(field for field in asset_fields if field not in ('thumb_rel_path', 'tiny_thumb_rel_path'))
         tables = (
             ('assets', ('id',), asset_fields, False),
             ('livephoto_pairs', ('folder_name', 'pair_index'), ('image_path', 'video_path'), False),

@@ -332,6 +332,9 @@ def test_delayed_folder_cleanup_preserves_cross_folder_references(tmp_path, prot
         if protected_field != 'rel_path':
             conn.execute('update assets set ' + protected_field + "=rel_path, rel_path='data/images/live/original.jpg'")
     with storage.reference_protection() as protection:
+        db.create_task_run('test', 'running', 'unrelated commit')
+        with db.connect() as conn:
+            conn.execute("update assets set updated_at='later', rel_path=rel_path")
         assert storage.remove_unreferenced_asset_files({'folder_name': 'retired', 'rel_path': 'data/images/retired/shared.jpg'}, protection) == 0
         assert storage.remove_unreferenced_folder_files('retired', protection) == 1
     assert protected.read_bytes() == b'shared'
