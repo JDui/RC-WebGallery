@@ -76,13 +76,15 @@ def quick_flick(page, cdp, x, y, label, threshold):
     page.evaluate("""() => {
       window.__mobileTouchTrace = [];
       window.__mobileQuickFlick = null;
+      window.__mobileVideoInputTrace = [];
       if (window.__mobileTouchTraceInstalled) return;
       window.__mobileTouchTraceInstalled = true;
       const record = event => {
         if (event.pointerType !== 'touch') return;
         const trace = window.__mobileTouchTrace;
         trace.push({type:event.type,id:event.pointerId,x:event.clientX,y:event.clientY,
-          wall_ms:Date.now(),event_ms:event.timeStamp});
+          wall_ms:Date.now(),event_ms:event.timeStamp,cancelable:event.cancelable,
+          target:event.target?.tagName || null});
         if (trace.length > 128) trace.splice(0, trace.length - 128);
       };
       for (const type of ['pointerdown','pointermove','pointerup','pointercancel'])
@@ -106,7 +108,8 @@ def quick_flick(page, cdp, x, y, label, threshold):
       const evidence = {requested_dy:-40,requested_speed_px_s:1100,threshold_px:threshold,
         delivered_dy:dy,wall_duration_ms:down && up ? up.wall_ms - down.wall_ms : null,
         event_duration_ms:down && up ? up.event_ms - down.event_ms : null,
-        recent_velocity_px_ms:velocity,cancelled:contact.some(event => event.type === 'pointercancel'),trace};
+        recent_velocity_px_ms:velocity,cancelled:contact.some(event => event.type === 'pointercancel'),trace,
+        video_input_trace:(window.__mobileVideoInputTrace || []).slice()};
       window.__mobileQuickFlick = evidence;
       return evidence;
     }""", threshold)
@@ -115,6 +118,63 @@ def quick_flick(page, cdp, x, y, label, threshold):
           displacement is not None and 24 <= -displacement < threshold
           and evidence["recent_velocity_px_ms"] <= -.45 and not evidence["cancelled"], evidence)
     return evidence
+
+
+def install_video_input_diagnostics(page):
+    # TouchEvents and PointerEvents can take different paths through native
+    # video controls. Observe both delivery phases and the real app handlers;
+    # the wrappers preserve their receiver, result, exceptions and promises.
+    page.evaluate("""() => {
+      if (window.__mobileVideoInputInstalled) return;
+      window.__mobileVideoInputInstalled = true;
+      window.__mobileVideoInputTrace = [];
+      const a = Alpine.$data(document.body);
+      const snapshot = () => ({open:a.videoNote.open,loading:a.videoNote.loading,
+        active:a.videoFeed.active,index:a.videoFeed.index,busy:a.videoFeed.busy,
+        dragY:a.videoFeedDragY,token:a.videoFeedToken,message:a.videoFeedMessage,
+        error:a.videoNote.error,playerKey:a.videoNotePlayerKey(),
+        pending:a.videoFeedPending ? {index:a.videoFeedPending.index,token:a.videoFeedPending.token} : null,
+        gesture:a.videoFeedGesture ? {id:a.videoFeedGesture.id,x:a.videoFeedGesture.x,y:a.videoFeedGesture.y,
+          locked:a.videoFeedGesture.locked,playerKey:a.videoFeedGesture.playerKey,
+          context:a.videoFeedGesture.context,samples:(a.videoFeedGesture.samples || []).map(p => ({...p}))} : null,
+        contact:a.videoFeedTouchContact ? {...a.videoFeedTouchContact} : null});
+      const eventInfo = event => event?.type ? {type:event.type,cancelable:event.cancelable,
+        defaultPrevented:event.defaultPrevented,event_ms:event.timeStamp,
+        target:event.target?.tagName || null,videoKey:event.target?.closest?.('video')?.dataset?.videoKey || null,
+        touches:Array.from(event.touches || [], p => ({id:p.identifier,x:p.clientX,y:p.clientY})),
+        changedTouches:Array.from(event.changedTouches || [], p => ({id:p.identifier,x:p.clientX,y:p.clientY}))} : null;
+      const record = (phase, event, detail = null) => {
+        const trace = window.__mobileVideoInputTrace;
+        trace.push({phase,wall_ms:Date.now(),event:eventInfo(event),detail,state:snapshot()});
+        if (trace.length > 256) trace.splice(0, trace.length - 256);
+      };
+      const backdrop = document.querySelector('.xhs-video-backdrop');
+      for (const type of ['touchstart','touchmove','touchend','touchcancel']) {
+        for (const [surface,name] of [[document,'document'],[backdrop,'backdrop']]) {
+          for (const capture of [true,false]) {
+            surface.addEventListener(type, event => record(`${name}:${capture ? 'capture' : 'bubble'}`, event),
+              {capture,passive:true});
+          }
+        }
+      }
+      for (const name of ['startVideoFeedGesture','moveVideoFeedGesture','endVideoFeedGesture',
+        'cancelVideoFeedGesture','stepVideoFeed','failPendingVideo','videoNotePlayerReady']) {
+        const original = a[name];
+        a[name] = function(...args) {
+          const event = args.find(arg => arg && typeof arg.type === 'string');
+          const detail = name === 'stepVideoFeed' ? {direction:args[0]} : null;
+          record(`${name}:before`, event, detail);
+          try {
+            const result = Reflect.apply(original, this, args);
+            record(`${name}:after`, event, detail);
+            return result;
+          } catch (error) {
+            record(`${name}:throw`, event, {error:String(error)});
+            throw error;
+          }
+        };
+      }
+    }""")
 
 
 def point(page, selector, fx=.5, fy=.5):
@@ -143,6 +203,15 @@ def save_failure(page, label):
           viewerGesture:a.viewerGesture,videoOpen:a.videoNote.open,videoIndex:a.videoFeed.index,
           videoBusy:a.videoFeed.busy,videoGesture:a.videoFeedGesture,
           videoRetiringTouchHeld:a.videoFeedRetiringTouchHeld,
+          videoFeedActive:a.videoFeed.active,videoFeedToken:a.videoFeedToken,
+          videoFeedMessage:a.videoFeedMessage,videoNoteError:a.videoNote.error,videoNoteLoading:a.videoNote.loading,
+          videoFeedPending:a.videoFeedPending ? {index:a.videoFeedPending.index,token:a.videoFeedPending.token,
+            folder:a.videoFeedPending.payload?.folder?.folder_name} : null,
+          videoPlayers:[...document.querySelectorAll('.xhs-video-shell video')].map(video => ({
+            key:video.dataset.videoKey,current:video.classList.contains('is-current'),readyState:video.readyState,
+            networkState:video.networkState,paused:video.paused,error:video.error?.code || null,
+            touchAction:getComputedStyle(video).touchAction})),
+          videoInputTrace:window.__mobileVideoInputTrace || [],
           inputTrace:window.__mobileTouchTrace || [],lastQuickFlick:window.__mobileQuickFlick || null})""")
     except Exception as capture_error:
         evidence["capture_error"] = f"{type(capture_error).__name__}: {capture_error}"
@@ -276,6 +345,7 @@ def video_checks(browser, base_url):
         wait_state(page, "a.videoNote.open && !!a.videoNote.video && !a.videoNote.loading")
         page.wait_for_function("document.querySelector('.xhs-video-shell video.is-current')?.readyState >= 2")
         wait_surface(page, ".xhs-video-shell video.is-current")
+        install_video_input_diagnostics(page)
         x, y = point(page, ".xhs-video-shell video.is-current", fy=.45)
         old_key = state(page, "a.videoNote.folder.folder_name")
         threshold = state(page, "Math.max(48, Math.min(72, innerHeight * .09))")
@@ -288,6 +358,11 @@ def video_checks(browser, base_url):
         swipe(page, cdp, x, y, dy=-100, duration=160, cancel=True)
         page.wait_for_timeout(280)
         check("video touchcancel neither navigates nor leaves a drag", state(page, "a.videoFeed.index === 0 && !a.videoFeedGesture && a.videoFeedDragY === 0"))
+        player_box = page.locator(".xhs-video-shell video.is-current").bounding_box()
+        swipe(page, cdp, player_box["x"] + player_box["width"] * .5,
+              player_box["y"] + player_box["height"] - 36, dy=-100, duration=160)
+        check("video native-control strip owns its contact without feed navigation", state(page,
+              "a.videoNote.open && a.videoFeed.index === 0 && !a.videoFeed.busy && !a.videoFeedGesture && a.videoFeedDragY === 0"))
         # A header action belongs to its control, not the feed/back recognizers.
         favorite = bool(state(page, "a.videoNote.folder.is_favorite"))
         page.get_by_test_id("video-favorite").tap()
@@ -316,6 +391,7 @@ def video_retirement_checks(browser, base_url):
         wait_state(page, "a.videoNote.open && !!a.videoNote.video && !a.videoNote.loading")
         page.wait_for_function("document.querySelector('.xhs-video-shell video.is-current')?.readyState >= 2")
         wait_surface(page, ".xhs-video-shell video.is-current")
+        install_video_input_diagnostics(page)
         held = []
 
         def hold_next(route):

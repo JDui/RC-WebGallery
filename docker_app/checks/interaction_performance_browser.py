@@ -35,9 +35,14 @@ REVISION_ASSETS = ("app.js", "progressive-images.js")
 INSTRUMENT = r"""
 (() => {
   const report = window.__interactionPerformance = {
-    events: [], longTasks: [], frameGaps: [], errors: [], supported: []
+    events: [], longTasks: [], frameGaps: [], errors: [], supported: [],
+    slowEntries: [], slowEntriesTruncated: false
   };
   const keep = (list, item) => { if (list.length < 20000) list.push(item); };
+  const keepSlow = entry => {
+    if (report.slowEntries.length < 512) report.slowEntries.push(entry);
+    else report.slowEntriesTruncated = true;
+  };
   window.addEventListener('error', event => keep(report.errors, String(event.message)));
   window.addEventListener('unhandledrejection', event => keep(report.errors,
     String(event.reason?.stack || event.reason)));
@@ -49,17 +54,27 @@ INSTRUMENT = r"""
     observer.observe({type, buffered: true, ...extra});
     report.supported.push(type);
   };
-  observe('event', entry => keep(report.events, {
-    name: entry.name, duration: entry.duration,
-    inputDelay: entry.processingStart - entry.startTime,
-    handler: entry.processingEnd - entry.processingStart,
-    interactionId: entry.interactionId
-  }), {durationThreshold: 16});
-  observe('longtask', entry => keep(report.longTasks, entry.duration));
+  observe('event', entry => {
+    const event = {name: entry.name, duration: entry.duration,
+      inputDelay: entry.processingStart - entry.startTime,
+      handler: entry.processingEnd - entry.processingStart,
+      interactionId: entry.interactionId};
+    keep(report.events, event);
+    if (entry.duration >= 100) keepSlow({type: 'event', start_ms: entry.startTime,
+      end_ms: entry.startTime + entry.duration, ...event});
+  }, {durationThreshold: 16});
+  observe('longtask', entry => {
+    keep(report.longTasks, entry.duration);
+    keepSlow({type: 'longtask', start_ms: entry.startTime,
+      end_ms: entry.startTime + entry.duration, duration: entry.duration});
+  });
   let previous = null;
   const frame = now => {
-    if (previous !== null && document.visibilityState === 'visible')
+    if (previous !== null && document.visibilityState === 'visible') {
       keep(report.frameGaps, now - previous);
+      if (now - previous > 50) keepSlow({type: 'frame_gap', start_ms: previous,
+        end_ms: now, duration: now - previous});
+    }
     previous = now;
     requestAnimationFrame(frame);
   };
@@ -148,7 +163,7 @@ def close_detail(page):
 
 def measure(page, results, label, action, condition=None, timeout=DEADLINE_MS):
     start = page.evaluate("performance.now()")
-    result = {"operation": label, "deadline_ms": timeout, "passed": False}
+    result = {"operation": label, "deadline_ms": timeout, "passed": False, "start_ms": start}
     try:
         action()
         remaining = timeout - (page.evaluate("performance.now()") - start)
@@ -164,7 +179,8 @@ def measure(page, results, label, action, condition=None, timeout=DEADLINE_MS):
         result["deadline_exceeded"] = isinstance(error, BrowserTimeout)
         raise
     finally:
-        result["elapsed_ms"] = round(page.evaluate("performance.now()") - start, 3)
+        result["end_ms"] = page.evaluate("performance.now()")
+        result["elapsed_ms"] = round(result["end_ms"] - start, 3)
         results.append(result)
 
 
@@ -183,6 +199,9 @@ def collect(page):
         "frame_gap": {**distribution(frames), "over_50ms": sum(value > 50 for value in frames),
                       "over_100ms": sum(value > 100 for value in frames)},
         "script_errors": raw.get("errors", []),
+        "slow_timeline": raw.get("slowEntries", []),
+        "slow_timeline_limit": 512,
+        "slow_timeline_truncated": raw.get("slowEntriesTruncated", False),
         "dom": page.evaluate("({all:document.querySelectorAll('*').length,cards:document.querySelectorAll('.gallery-item-card').length})"),
     }
 
@@ -370,6 +389,7 @@ def main():
             "Operation durations include automation transport, fixture network delay, rendering and configured animations; they are not CPU-only benchmarks.",
             "Event Timing reports observed events at or above its 16ms threshold; these laboratory samples are not field INP.",
             "requestAnimationFrame gaps include idle and animation periods; a gap alone does not prove that an input was blocked.",
+            "Slow-entry and operation timestamps share the page performance clock; overlaps identify phases, not JavaScript stacks or causality.",
             "Zero observed failed operations only describes this finite workload; no universal zero-blocking or 20x claim is inferred.",
             "An interrupted sample can have unattempted operations; samples_passed must be checked alongside operation_failures.",
         ],
