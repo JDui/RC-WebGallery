@@ -6,11 +6,12 @@ const vm = require('node:vm');
 
 function setup({ reduced = false, low = false } = {}) {
   const timers = new Map(); let timerId = 0;
+  let now = 1000;
   const oldPlayer = { readyState: 4, paused: false, pause() { this.paused = true; },
     removeAttribute() {}, load() {}, getBoundingClientRect: () => ({ bottom: 800 }) };
   let mountedPending = null;
   const context = vm.createContext({
-    Date, Intl, URLSearchParams, console,
+    Date: class extends Date { static now() { return now; } }, Intl, URLSearchParams, console,
     localStorage: { getItem: () => null },
     window: { innerHeight: 800, matchMedia: () => ({ matches: reduced }),
       setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
@@ -46,7 +47,8 @@ function setup({ reduced = false, low = false } = {}) {
     await promise;
     return next;
   }
-  return { app, oldPlayer, timers, played, runDelay, commit, context, mount: player => { mountedPending = player; } };
+  return { app, oldPlayer, timers, played, runDelay, commit, context,
+    advance: milliseconds => { now += milliseconds; }, mount: player => { mountedPending = player; } };
 }
 
 for (const direction of [1, -1]) {

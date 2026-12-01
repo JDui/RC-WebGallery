@@ -1,0 +1,52 @@
+name: Mobile touch regression
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docker_app/app/static/**'
+      - 'docker_app/app/templates/**'
+      - 'docker_app/checks/**'
+      - '.github/workflows/mobile-touch.yml'
+  pull_request:
+    paths:
+      - 'docker_app/app/static/**'
+      - 'docker_app/app/templates/**'
+      - 'docker_app/checks/**'
+      - '.github/workflows/mobile-touch.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-touch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  touch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run interaction state regressions
+        run: node --test docker_app/checks/*.test.cjs
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install playwright==1.62.0 Jinja2==3.1.6
+          python -m playwright install --with-deps chromium
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+      - name: Exercise the real mobile UI
+        run: python docker_app/checks/mobile_touch_browser.py
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: mobile-touch-evidence
+          path: temp/mobile-touch/
+          if-no-files-found: ignore
+          retention-days: 7

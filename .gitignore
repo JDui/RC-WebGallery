@@ -48,6 +48,9 @@ docker_app/checks/*
 !docker_app/checks/async_pressure.test.cjs
 !docker_app/checks/ui_motion_fixture.py
 !docker_app/checks/media_frames.test.cjs
+!docker_app/checks/navigation_touch.test.cjs
+!docker_app/checks/viewer_touch.test.cjs
+!docker_app/checks/mobile_touch_browser.py
 docker_app/scripts/test_*.py
 temp/
 tmp/

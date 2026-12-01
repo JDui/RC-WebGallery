@@ -1,0 +1,202 @@
+/* Browser panning belongs to scroll containers; only direct manipulation
+   surfaces opt out. A touch drag must not become browser zoom or selection. */
+.time-filter-handle {
+    touch-action: none;
+}
+
+.viewer-media.stage {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.viewer-media.stage.dragging :is(.viewer-stage-handoff, .viewer-stage-neighbor) {
+    transition: none;
+    will-change: transform;
+}
+
+/* An active contact still targets its original video after the next one
+   arrives. Keep that paused node mounted and invisible until contact ends. */
+.xhs-video-shell.is-feed-touch-held > video[data-video-player].is-retiring {
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* Keep this after compact layout rules: viewport width must not shrink the
+   touch targets that an earlier coarse-pointer rule has already enlarged. */
+@media (any-pointer: coarse) {
+    .shell .workspace :is(.primary-button, .secondary-button, .chip-button),
+    .shell .workspace .segmented-pill button,
+    .shell .workspace .subscription-segmented button,
+    .shell .workspace .settings-save-bar .chip-button,
+    .shell .workspace .settings-save-bar > .primary-button,
+    .shell .sidebar .sidebar-link,
+    .detail-head-actions.detail-action-bar :is(.primary-button, .secondary-button),
+    .detail-head .detail-close-button,
+    .detail-compact-bar .detail-compact-confirm,
+    .inspector-shell .detail-head .secondary-button,
+    .source-preview-actions > button,
+    .xhs-video-head-actions > button,
+    .xhs-video-head-actions .video-delete-slot > button {
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .shell.compact-layout .topbar .source-kind-switch .chip-button,
+    .shell.compact-layout .topbar .topbar-actions > .secondary-button {
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .shell.compact-layout .topbar .mobile-nav-trigger,
+    .shell .sidebar .sidebar-head .icon-button,
+    .detail-compact-bar .viewer-icon-button,
+    .detail-action-bar .detail-post-nav,
+    .detail-head .detail-favorite-button,
+    .xhs-video-head .video-note-favorite,
+    .video-feed-step {
+        flex: 0 0 44px;
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .shell .gallery-page .favorite-button,
+    .shell .gallery-page .mini-trash-button,
+    .detail-card .mini-trash-button,
+    .toast-close,
+    .search-clear-button {
+        width: 44px;
+        height: 44px;
+        min-width: 44px;
+        min-height: 44px;
+    }
+
+    .shell .workspace .ui-field {
+        --field-height: 44px;
+        font-size: 16px;
+    }
+
+    .shell .workspace .search-engine-field input {
+        padding-right: 64px;
+    }
+
+    .shell .workspace .gallery-sort-label select {
+        height: 44px;
+        min-height: 44px;
+        font-size: 16px;
+    }
+
+    .shell .workspace .time-filter-handle,
+    .shell .workspace .filter-check {
+        min-height: 44px;
+    }
+
+    .shell .workspace .time-filter-track-shell {
+        padding-block: 60px;
+    }
+
+    .viewer-shell.viewer-shell-full .viewer-floating.viewer-floating-right {
+        --viewer-control-size: 44px;
+        top: calc(50% + (env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 2);
+        max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    }
+
+    .xhs-video-shell > video[data-video-player] {
+        touch-action: none;
+        -webkit-touch-callout: none;
+    }
+
+    .xhs-video-backdrop .xhs-video-head {
+        padding-left: max(12px, env(safe-area-inset-left));
+        padding-right: max(12px, env(safe-area-inset-right));
+    }
+
+    .shell.compact-layout {
+        padding-top: max(6px, env(safe-area-inset-top));
+        padding-right: max(6px, env(safe-area-inset-right));
+        padding-bottom: max(8px, env(safe-area-inset-bottom));
+        padding-left: max(6px, env(safe-area-inset-left));
+    }
+
+    .shell.compact-layout .topbar {
+        top: max(6px, env(safe-area-inset-top));
+    }
+
+    .shell.compact-layout .sidebar {
+        top: max(6px, env(safe-area-inset-top));
+        left: max(6px, env(safe-area-inset-left));
+        height: calc(100dvh - max(6px, env(safe-area-inset-top)) - max(6px, env(safe-area-inset-bottom)));
+        max-height: calc(100dvh - max(6px, env(safe-area-inset-top)) - max(6px, env(safe-area-inset-bottom)));
+    }
+
+    .detail-backdrop:not(.source-preview-backdrop) {
+        padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+    }
+
+    .detail-shell,
+    .inspector-shell {
+        max-height: calc(100dvh - max(6px, env(safe-area-inset-top)) - max(6px, env(safe-area-inset-bottom)));
+    }
+}
+
+@media (any-pointer: coarse) and (max-width: 760px), (any-pointer: coarse) and (max-width: 1100px) and (orientation: portrait) {
+    .detail-head-copy {
+        padding-right: 52px;
+    }
+}
+
+/* Narrow phones keep four source filters reachable without tiny tap zones or
+   a horizontal page overflow. Wider touch screens retain the single-row bar. */
+@media (any-pointer: coarse) and (max-width: 420px) {
+    .shell.compact-layout .topbar {
+        display: grid;
+        grid-template-columns: 44px minmax(0, 1fr) auto;
+        gap: 4px 6px;
+    }
+
+    .shell.compact-layout .topbar :is(.topbar-left, .topbar-copy, .topbar-title-row) {
+        display: contents;
+    }
+
+    .shell.compact-layout .topbar .mobile-nav-trigger {
+        grid-column: 1;
+        grid-row: 1;
+    }
+
+    .shell.compact-layout .topbar h2 {
+        grid-column: 2;
+        grid-row: 1;
+        max-width: none;
+    }
+
+    .shell.compact-layout .topbar .topbar-actions {
+        grid-column: 3;
+        grid-row: 1;
+    }
+
+    .shell.compact-layout .topbar .source-kind-switch {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        width: 100%;
+    }
+}
+
+/* Touch browsers can retain :hover after a tap. Do not leave content lifted
+   or enlarged after scrolling back from its detail view. */
+@media (hover: none) {
+    .photo-card:hover,
+    .detail-card:hover {
+        transform: none;
+    }
+
+    .photo-card:hover .photo-visual img,
+    .photo-card:hover .photo-collage-tile img {
+        transform: none;
+    }
+
+    .time-filter-handle:hover {
+        transform: translateX(-50%);
+    }
+}

@@ -464,7 +464,8 @@ test('gesture exit waits for its decoded neighbor and closing during the slide c
     slides.push({direction,url});state.viewerSwipeResolve=resolve;state.viewerSwipeFinish=()=>state.cancelViewerSwipe();
   });
   state.viewerOffsetY=-160;const changing=state.finishViewerVerticalSwipe(1);
-  assert.equal(state.viewerOffsetY,0);assert.equal(state.viewer.pair.pair_index,1);assert.equal(slides.length,0);
+  assert.equal(state.viewerOffsetY,-160,'accepted drag must hold its release position while decoding');
+  assert.equal(state.viewer.pair.pair_index,1);assert.equal(slides.length,0);
   requests[1].resolve(true);await new Promise(setImmediate);
   assert.deepEqual(slides,[{direction:1,url:'thumb-2'}]);assert.equal(state.viewer.pair.pair_index,1);
   state.viewerSwipeFinish();await changing;assert.equal(state.viewer.pair.pair_index,2);
@@ -609,6 +610,7 @@ test('a prepared viewer swipe continues from the rendered spring offset without 
   const pending=state.animatePreparedViewerSwipe(1,'ready-thumb');
   assert.equal(bounceCancelled,true);
   assert.equal(animations[1].frames[0].transform,'matrix(1, 0, 0, 1, 0, -86)');
+  assert.equal(animations[1].frames[1].transform,'translate3d(0, -126px, 0)', 'accepted upward motion must continue upward');
   assert.equal(state.viewerTransitionEnabled,false,'inner CSS transitions must not compete with the sampled parent motion');
   animations[1].onfinish();await pending;
   assert.equal(state.viewerSwipeFinish,null);assert.equal(timers.size,0);

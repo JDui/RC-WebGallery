@@ -569,6 +569,7 @@ function galleryApp(initialSettings = {}) {
     viewerPlaybackTimer: null,
     viewerDeferredTimer: null,
     viewerClickTimer: null,
+    viewerTouchTap: null,
     viewerGesture: {
       pointers: {},
       startX: 0,
@@ -602,12 +603,15 @@ function galleryApp(initialSettings = {}) {
     videoFeed: { active: false, items: [], index: -1, page: 1, totalPages: 1, params: '', busy: false },
     videoFeedToken: 0,
     videoFeedGesture: null,
+    videoFeedTouchContact: null,
+    videoFeedQueuedDirection: 0,
     videoFeedMessage: '',
     videoFeedHintVisible: false,
     videoFeedHintTimer: null,
     videoFeedDirection: 1,
     videoFeedPending: null,
     videoFeedRetiring: null,
+    videoFeedRetiringTouchHeld: false,
     videoFeedSwitching: false,
     videoFeedAnimating: false,
     videoFeedMotionToken: null,
@@ -760,6 +764,9 @@ function galleryApp(initialSettings = {}) {
       this.cancelViewerEdgeBounce();
       this.cancelViewerGesture();
       this.cancelVideoFeedGesture();
+      this.cancelTouchBack();
+      this.cancelRandomPull();
+      this.releaseVideoFeedTouchContact();
       if (this.videoFeedMotionToken !== null) this.finishVideoFeedMotion(this.videoFeedMotionToken);
       window.clearTimeout(this.viewerSwitchTimer);
       this.viewerSwitchTimer = null;
@@ -774,11 +781,13 @@ function galleryApp(initialSettings = {}) {
     cancelViewerGesture() {
       const stage = document.querySelector(".viewer-media.stage");
       const pointers = Object.keys(this.viewerGesture.pointers || {});
+      // Clear ownership before releasing capture: lostpointercapture may run synchronously.
+      this.viewerGesture = { ...this.viewerGesture, pointers: {}, active: false,
+        isPinch: false, dismissAxis: "", startDistance: 0, moved: true, geometry: null };
       for (const id of pointers) {
         try { stage?.releasePointerCapture?.(Number(id)); } catch (_) {}
       }
-      this.viewerGesture = { ...this.viewerGesture, pointers: {}, active: false,
-        isPinch: false, dismissAxis: "", startDistance: 0, moved: true };
+      this.viewerTouchTap = null;
       if (pointers.length) this.viewerSyntheticTapUntil = Date.now() + 450;
       this.viewerVerticalDragging = false;
       this.viewerTransitionEnabled = true;
@@ -1397,6 +1406,25 @@ function galleryApp(initialSettings = {}) {
 
     installTouchNavigation() {
       this.installMediaContextMenu();
+      // A compatibility click belongs to the contact that just ended. A fresh
+      // contact is an intentional new action, even inside the suppression window.
+      this.listenLifecycle(document, "touchstart", event => {
+        if (event.touches.length === 1) {
+          this.touchBackClickUntil = 0;
+          if (this.videoFeedTouchContact && event.touches[0].identifier !== this.videoFeedTouchContact.id) {
+            this.releaseVideoFeedTouchContact();
+          }
+        }
+      }, { capture: true, passive: true });
+      this.listenLifecycle(document, "touchend", event => this.releaseVideoFeedTouchContact(event), { capture: true, passive: true });
+      this.listenLifecycle(document, "touchcancel", event => this.releaseVideoFeedTouchContact(event), { capture: true, passive: true });
+      this.listenLifecycle(window, "blur", () => {
+        this.cancelTouchBack();
+        this.cancelRandomPull();
+        this.cancelMediaLongPress();
+        this.cancelVideoFeedGesture();
+        this.releaseVideoFeedTouchContact();
+      });
       this.listenLifecycle(document, "wheel", event => this.compactTrackpadWheel(event), { capture: true, passive: false });
       this.listenLifecycle(document, "touchstart", event => this.startRandomPull(event), { capture: true, passive: true });
       this.listenLifecycle(document, "touchmove", event => this.moveRandomPull(event), { capture: true, passive: false });
@@ -1427,6 +1455,46 @@ function galleryApp(initialSettings = {}) {
         event.preventDefault();
         event.stopImmediatePropagation();
       }, true);
+    },
+
+    touchGestureAxis(dx, dy) {
+      const x = Math.abs(dx), y = Math.abs(dy);
+      if (Math.max(x, y) < 10) return "";
+      if (x >= y * 1.2) return "x";
+      if (y >= x * 1.2) return "y";
+      // Do not reject a deliberate swipe because its first few pixels were diagonal.
+      return Math.max(x, y) >= 24 ? (x > y ? "x" : "y") : "";
+    },
+
+    trackTouchGesture(gesture, touch) {
+      const now = Date.now();
+      const samples = gesture.samples || (gesture.samples = []);
+      const sample = { x: touch.clientX, y: touch.clientY, at: now };
+      const previous = samples[samples.length - 1];
+      if (!previous || previous.x !== sample.x || previous.y !== sample.y) gesture.lastMotionAt = now;
+      if (previous?.at === now) samples[samples.length - 1] = sample;
+      else samples.push(sample);
+      while (samples.length > 12 || (samples.length > 1 && samples[0].at < now - 120)) samples.shift();
+    },
+
+    touchGestureVelocity(gesture, axis, touch) {
+      this.trackTouchGesture(gesture, touch);
+      const now = Date.now();
+      if (now - gesture.lastMotionAt >= 120) return 0;
+      const samples = gesture.samples;
+      if (samples.length < 2) return 0;
+      const last = samples[samples.length - 1];
+      let first = last, direction = 0;
+      for (let index = samples.length - 2; index >= 0; index -= 1) {
+        const sample = samples[index];
+        if (last.at - sample.at > 100) break;
+        const step = Math.sign(first[axis] - sample[axis]);
+        if (step && direction && step !== direction) break;
+        if (step) direction = step;
+        first = sample;
+      }
+      const elapsed = last.at - first.at;
+      return elapsed > 0 ? (last[axis] - first[axis]) / Math.max(8, elapsed) : 0;
     },
 
     wheelGestureStep(event, field, context) {
@@ -1497,9 +1565,12 @@ function galleryApp(initialSettings = {}) {
       if (event.touches.length !== 1) return;
       const layer = this.touchBackLayer();
       const target = event.target;
-      if (!layer || target.closest?.('input, textarea, select, audio, iframe, [contenteditable]:not([contenteditable="false"]), [role="slider"], [data-gesture-ignore]')
+      if (!layer || target.closest?.('button:not(.card-open-button):not(.detail-content-toggle), a, input, textarea, select, audio, iframe, [contenteditable]:not([contenteditable="false"]), [role="slider"], [data-gesture-ignore]')
           || window.getSelection()?.toString()) return;
       const touch = event.touches[0];
+      // Opening navigation is an edge action; horizontal movement over the
+      // gallery itself must not unexpectedly cover the user's content.
+      if (layer === "open-sidebar" && touch.clientX > Math.max(32, Math.min(56, window.innerWidth * 0.12))) return;
       const video = target.closest?.("video");
       if (video && touch.clientY > video.getBoundingClientRect().bottom - 72) return;
       for (let element = target; element && element !== document.body; element = element.parentElement) {
@@ -1508,6 +1579,7 @@ function galleryApp(initialSettings = {}) {
       }
       this.touchBackGesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY,
         startedAt: Date.now(), layer, location: this.touchBackContextKey(), locked: false };
+      this.trackTouchGesture(this.touchBackGesture, touch);
     },
 
     moveTouchBack(event) {
@@ -1518,10 +1590,16 @@ function galleryApp(initialSettings = {}) {
       const touch = event.touches[0];
       if (touch.identifier !== gesture.id) { this.cancelTouchBack(); return; }
       const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
+      this.trackTouchGesture(gesture, touch);
       if (!gesture.locked) {
-        if (Math.max(Math.abs(dx), Math.abs(dy)) < 12) return;
-        if (dx <= 0 || dx < Math.abs(dy) * 1.4) { this.cancelTouchBack(); return; }
+        const axis = this.touchGestureAxis(dx, dy);
+        if (!axis) return;
+        if (axis !== "x" || dx <= 0) { this.cancelTouchBack(); return; }
+        if (event.cancelable === false) { this.cancelTouchBack(); return; }
         gesture.locked = true;
+        this.cancelRandomPull();
+        this.cancelVideoFeedGesture();
+        this.cancelMediaLongPress();
       }
       if (event.cancelable) event.preventDefault();
       this.touchBackProgress = Math.max(0, Math.min(1, dx / this.touchBackThreshold()));
@@ -1568,16 +1646,19 @@ function galleryApp(initialSettings = {}) {
       this.touchBackClickUntil = Date.now() + 450;
       if (event.cancelable) event.preventDefault();
       const touch = Array.from(event.changedTouches).find(item => item.identifier === gesture.id);
-      if (!touch || event.touches.length || Date.now() - gesture.startedAt > 1400
+      if (!touch || event.touches.length
           || this.touchBackLayer() !== gesture.layer || this.touchBackContextKey() !== gesture.location) return;
-      const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
-      if (dx >= this.touchBackThreshold() && dx > Math.abs(dy) * 1.4) {
+      const dx = touch.clientX - gesture.x;
+      const velocity = this.touchGestureVelocity(gesture, "x", touch);
+      if ((dx >= this.touchBackThreshold() || (dx >= 30 && velocity >= 0.5))
+          && velocity > -0.2) {
         this.cancelVideoFeedGesture();
         this.navigateTouchBack();
       }
     },
 
     cancelTouchBack() {
+      if (this.touchBackGesture?.locked) this.touchBackClickUntil = Date.now() + 450;
       if (this.touchBackGesture?.layer) this.trackpadBackLayer = this.touchBackGesture.layer;
       this.touchBackGesture = null;
       this.touchBackProgress = 0;
@@ -1593,6 +1674,8 @@ function galleryApp(initialSettings = {}) {
       this.listenLifecycle(document, "contextmenu", event => {
         const element = this.mediaMenuTarget(event.target);
         if (!element) return;
+        const video = event.target.closest?.("video");
+        if (video && event.clientY > video.getBoundingClientRect().bottom - 72) return;
         event.preventDefault();
         this.openMediaContextMenu(element, event.clientX, event.clientY);
       }, true);
@@ -1603,10 +1686,17 @@ function galleryApp(initialSettings = {}) {
         const element = this.mediaMenuTarget(event.target);
         if (!element) return;
         const touch = event.touches[0];
-        mediaLongPressStart = { x: touch.clientX, y: touch.clientY };
+        const video = event.target.closest?.("video");
+        if (video && touch.clientY > video.getBoundingClientRect().bottom - 72) return;
+        mediaLongPressStart = { id: touch.identifier, x: touch.clientX, y: touch.clientY,
+          folder: element.dataset.mediaMenuFolder, pair: element.dataset.mediaMenuPair,
+          context: this.touchBackContextKey() };
         mediaLongPressTimer = window.setTimeout(() => {
           mediaLongPressTimer = null;
-          if (!element.isConnected || !mediaLongPressStart) return;
+          if (!element.isConnected || !mediaLongPressStart
+              || mediaLongPressStart.context !== this.touchBackContextKey()
+              || mediaLongPressStart.folder !== element.dataset.mediaMenuFolder
+              || mediaLongPressStart.pair !== element.dataset.mediaMenuPair) return;
           mediaLongPressOpened = true;
           this.openMediaContextMenu(element, touch.clientX, touch.clientY);
         }, 550);
@@ -1614,7 +1704,8 @@ function galleryApp(initialSettings = {}) {
       this.listenLifecycle(document, "touchmove", event => {
         if (!mediaLongPressStart) return;
         const touch = event.touches[0];
-        if (event.touches.length !== 1 || Math.hypot(touch.clientX - mediaLongPressStart.x, touch.clientY - mediaLongPressStart.y) > 10) this.cancelMediaLongPress();
+        if (event.touches.length !== 1 || touch.identifier !== mediaLongPressStart.id
+            || Math.hypot(touch.clientX - mediaLongPressStart.x, touch.clientY - mediaLongPressStart.y) > 10) this.cancelMediaLongPress();
       }, { capture: true, passive: true });
       this.listenLifecycle(document, "touchend", event => {
         this.cancelMediaLongPress();
@@ -4284,7 +4375,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     randomPullThreshold() {
-      return 160;
+      return Math.max(88, Math.min(112, (window.innerHeight || 800) * 0.14));
     },
 
     randomPullVisualProgress() {
@@ -4300,6 +4391,8 @@ function galleryApp(initialSettings = {}) {
           || window.getSelection()?.toString()) return;
       for (let element = event.target; element && element !== document.body; element = element.parentElement) {
         if (element.scrollTop > 2) return;
+        if (element.scrollHeight > element.clientHeight + 2
+            && /^(auto|scroll)$/.test(window.getComputedStyle(element).overflowY)) return;
       }
       const touch = event.touches[0];
       this.randomPullGesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY, locked: false,
@@ -4315,9 +4408,13 @@ function galleryApp(initialSettings = {}) {
       if (touch.identifier !== gesture.id) { this.cancelRandomPull(); return; }
       const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
       if (!gesture.locked) {
-        if (Math.max(Math.abs(dx), Math.abs(dy)) < 12) return;
-        if (dy <= 0 || dy < Math.abs(dx) * 1.4) { this.cancelRandomPull(); return; }
+        const axis = this.touchGestureAxis(dx, dy);
+        if (!axis) return;
+        if (axis !== "y" || dy <= 0) { this.cancelRandomPull(); return; }
+        if (event.cancelable === false) { this.cancelRandomPull(); return; }
         gesture.locked = true;
+        this.cancelTouchBack();
+        this.cancelMediaLongPress();
       }
       if (event.cancelable) event.preventDefault();
       this.randomPullProgress = Math.max(0, Math.min(1, dy / this.randomPullThreshold()));
@@ -4325,19 +4422,21 @@ function galleryApp(initialSettings = {}) {
 
     endRandomPull(event) {
       const gesture = this.randomPullGesture;
-      const touch = event.changedTouches?.[0];
+      const touch = Array.from(event.changedTouches || []).find(item => item.identifier === gesture?.id);
       const ready = gesture?.locked && !event.touches.length && this.randomPullProgress >= 1 && touch?.identifier === gesture.id
         && touch.clientY - gesture.y >= this.randomPullThreshold() && this.randomPullAllowed()
-        && touch.clientY - gesture.y > Math.abs(touch.clientX - gesture.x) * 1.4
         && gesture.location === this.touchBackContextKey();
       this.cancelRandomPull();
+      if (gesture?.locked) {
+        this.touchBackClickUntil = Date.now() + 450;
+        if (event.cancelable) event.preventDefault();
+      }
       if (!ready) return;
-      if (event.cancelable) event.preventDefault();
-      this.touchBackClickUntil = Date.now() + 450;
       this.refreshRandomGallery();
     },
 
     cancelRandomPull() {
+      if (this.randomPullGesture?.locked) this.touchBackClickUntil = Date.now() + 450;
       this.randomPullGesture = null;
       this.randomPullProgress = 0;
     },
@@ -4428,6 +4527,7 @@ function galleryApp(initialSettings = {}) {
 
     prepareVideoFeed(folder) {
       if (this.currentView !== 'gallery') return;
+      this.videoFeedQueuedDirection = 0;
       const seen = new Set();
       const items = [...(this.gallery.items || []), ...(this.galleryBatchQueue || [])]
         .filter(item => !item.__deleted_placeholder && this.isStandaloneVideoFolder(item))
@@ -4449,9 +4549,16 @@ function galleryApp(initialSettings = {}) {
       this.videoFeedMessage = '';
     },
 
-    async stepVideoFeed(direction) {
-      if ((direction !== 1 && direction !== -1) || !this.videoNote.open || this.videoNote.loading || !this.videoNote.video || !this.videoFeed.active || this.videoFeed.busy) return;
+    async stepVideoFeed(direction, { fromGesture = false, dragY = 0 } = {}) {
+      if ((direction !== 1 && direction !== -1) || !this.videoNote.open || this.videoNote.loading || !this.videoNote.video || !this.videoFeed.active) return;
+      if (this.videoFeed.busy) {
+        if (fromGesture) this.videoFeedQueuedDirection = direction;
+        return;
+      }
       this.cancelVideoFeedMotion();
+      // Keep the released frame where the finger left it until the next frame
+      // can render. Clearing it here caused a spring-back before every switch.
+      if (fromGesture && this.videoFeedMotionPreference() === 'slide') this.videoFeedDragY = dragY;
       const token = ++this.videoFeedToken;
       this.videoFeed.busy = true;
       this.videoFeedPositionTotal = this.videoFeed.items.length;
@@ -4507,8 +4614,24 @@ function galleryApp(initialSettings = {}) {
           if (token !== this.videoFeedToken) return;
           this.videoFeed.busy = false;
           this.videoFeedPositionTotal = null;
+          this.videoFeedDragY = 0;
+          this.flushVideoFeedGestureQueue();
         }
       }
+    },
+
+    flushVideoFeedGestureQueue() {
+      const direction = this.videoFeedQueuedDirection;
+      this.videoFeedQueuedDirection = 0;
+      if (!direction || this.videoFeed.busy || !this.videoNote.open || document.hidden) return;
+      const token = this.videoFeedToken;
+      this.$nextTick(() => {
+        const layer = this.topOverlayLayer();
+        if (token !== this.videoFeedToken || !this.videoNote.open || this.videoFeed.busy
+            || this.videoFeedGesture || this.videoFeedTouchContact
+            || (layer !== 'video-note' && !(layer === 'fullscreen' && this.videoNoteFullscreen))) return;
+        this.stepVideoFeed(direction);
+      });
     },
 
     videoNotePlayerKey(folder = this.videoNote.folder, video = this.videoNote.video) {
@@ -4561,19 +4684,30 @@ function galleryApp(initialSettings = {}) {
       this.videoFeedRetireTimer = null;
       this.videoFeedMotionToken = null;
       this.videoFeedAnimating = false;
-      this.videoFeedRetiring = null;
+      // TouchEvents keep the original start target. Retain that single paused,
+      // invisible player until finger-up so its end event still reaches the shell.
+      this.videoFeedRetiringTouchHeld = !!(this.videoFeedRetiring
+        && this.videoFeedTouchContact?.playerKey === this.videoFeedRetiring.key);
+      if (!this.videoFeedRetiringTouchHeld) this.videoFeedRetiring = null;
+      if (this.videoFeedGesture) {
+        const samples = this.videoFeedGesture.samples || [];
+        this.videoFeedGesture.visualStartY = samples[samples.length - 1]?.y ?? this.videoFeedGesture.y;
+      }
       this.videoFeedMotionFromY = 0;
       this.videoFeedDragY = 0;
       this.videoFeedSwitching = false;
       this.videoFeed.busy = false;
+      this.flushVideoFeedGestureQueue();
     },
 
     cancelVideoFeedMotion() {
+      this.releaseVideoFeedTouchContact();
       window.clearTimeout(this.videoFeedRetireTimer);
       this.videoFeedRetireTimer = null;
       this.videoFeedMotionToken = null;
       this.videoFeedAnimating = false;
       this.videoFeedRetiring = null;
+      this.videoFeedRetiringTouchHeld = false;
       this.videoFeedMotionFromY = 0;
       this.videoFeedSwitching = false;
       this.cancelVideoFeedGesture();
@@ -4605,6 +4739,8 @@ function galleryApp(initialSettings = {}) {
       this.videoFeedSwitching = false;
       this.videoFeed.busy = false;
       this.videoFeedPositionTotal = null;
+      this.videoFeedDragY = 0;
+      this.flushVideoFeedGestureQueue();
     },
 
     async fadeVideoFeedCaption(update, token) {
@@ -4633,11 +4769,14 @@ function galleryApp(initialSettings = {}) {
       if (pending.token !== this.videoFeedToken || this.videoFeedPending !== pending || !this.videoNote.open) return;
       motion = this.videoFeedMotionPreference();
       const current = this.currentVideoNotePlayer();
+      const activeGesture = this.videoFeedGesture;
+      const gestureContext = this.touchBackContextKey();
+      const previousPlayerKey = this.videoNotePlayerKey();
       this.videoFeedMotionFromY = motion === 'slide' ? this.videoFeedPlayerOffset(current) : 0;
       this.videoFeedDragY = 0;
-      this.videoFeedGesture = null;
       current?.pause();
       this.videoFeedRetiring = this.videoNote.video ? { key: this.videoNotePlayerKey(), video: this.videoNote.video } : null;
+      this.videoFeedRetiringTouchHeld = false;
       this.videoFeedMotionKind = motion;
       this.videoFeedMotionMs = motion === 'slide' ? 360 : motion === 'fade' ? 160 : 0;
       this.videoFeedMotionToken = pending.token;
@@ -4645,6 +4784,12 @@ function galleryApp(initialSettings = {}) {
       this.videoFeed.index = pending.index;
       this.videoFeedPositionTotal = null;
       this.videoNote = { open: true, loading: false, folder: pending.payload.folder, video: pending.payload.videos[0], error: '' };
+      // A second contact may already be waiting during decoding. Keep its axis
+      // and samples so releasing it can request the next item after this handoff.
+      if (activeGesture && activeGesture.context === gestureContext && activeGesture.playerKey === previousPlayerKey) {
+        activeGesture.context = this.touchBackContextKey();
+        activeGesture.playerKey = this.videoNotePlayerKey();
+      }
       this.videoFeedPending = null;
       await this.$nextTick();
       if (pending.token !== this.videoFeedToken || !this.videoNote.open) return;
@@ -4674,49 +4819,95 @@ function galleryApp(initialSettings = {}) {
     },
 
     startVideoFeedGesture(event) {
-      this.cancelVideoFeedGesture();
-      if (!(this.compactViewport || this.narrowViewport) || !this.videoFeed.active || this.videoFeed.busy || this.videoNote.loading || event.touches.length !== 1 || event.target.closest('button, a, input, header, .video-feed-caption')) return;
+      this.cancelVideoFeedGesture({ preserveOffset: this.videoFeed.busy });
+      if (!(this.compactViewport || this.narrowViewport) || !this.videoNote.open || !this.videoFeed.active || this.videoNote.loading || event.touches.length !== 1) return;
       const touch = event.touches[0];
+      const originPlayerKey = event.target.closest?.('video')?.dataset?.videoKey;
+      if (originPlayerKey) {
+        this.releaseVideoFeedTouchContact();
+        this.videoFeedTouchContact = { id: touch.identifier, playerKey: originPlayerKey };
+      }
+      if (event.target.closest?.('button, a, input, textarea, select, header, .video-feed-caption, [contenteditable]:not([contenteditable="false"]), [role="slider"], [data-gesture-ignore]')) return;
       const player = this.currentVideoNotePlayer();
       if (player && touch.clientY > player.getBoundingClientRect().bottom - 72) return;
-      this.videoFeedGesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY, locked: false };
+      this.videoFeedGesture = { id: touch.identifier, x: touch.clientX, y: touch.clientY, locked: false,
+        visualStartY: touch.clientY, context: this.touchBackContextKey(), playerKey: this.videoNotePlayerKey() };
+      this.trackTouchGesture(this.videoFeedGesture, touch);
     },
 
-    cancelVideoFeedGesture() {
+    cancelVideoFeedGesture({ preserveOffset = false } = {}) {
+      if (this.videoFeedGesture?.locked) this.touchBackClickUntil = Date.now() + 450;
       this.videoFeedGesture = null;
-      this.videoFeedDragY = 0;
+      this.videoFeedQueuedDirection = 0;
+      if (!preserveOffset) this.videoFeedDragY = 0;
+    },
+
+    releaseVideoFeedTouchContact(event = null) {
+      const contact = this.videoFeedTouchContact;
+      if (event && contact && Array.from(event.touches || []).some(touch => touch.identifier === contact.id)) return;
+      this.videoFeedTouchContact = null;
+      if (this.videoFeedRetiringTouchHeld) {
+        this.videoFeedRetiring = null;
+        this.videoFeedRetiringTouchHeld = false;
+      }
     },
 
     moveVideoFeedGesture(event) {
       const gesture = this.videoFeedGesture;
+      if (!gesture) return;
       const touch = event.touches[0];
-      if (event.touches.length !== 1 || !gesture || touch.identifier !== gesture.id) { this.cancelVideoFeedGesture(); return; }
+      if (event.touches.length !== 1 || touch.identifier !== gesture.id || gesture.context !== this.touchBackContextKey()
+          || gesture.playerKey !== this.videoNotePlayerKey() || !this.videoNote.open) {
+        this.cancelVideoFeedGesture({ preserveOffset: this.videoFeed.busy });
+        return;
+      }
       const dy = touch.clientY - gesture.y;
       const dx = touch.clientX - gesture.x;
-      if (!gesture.locked && Math.abs(dx) > 12 && Math.abs(dx) >= Math.abs(dy)) { this.cancelVideoFeedGesture(); return; }
-      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx) * 1.2) gesture.locked = true;
-      if (!gesture.locked) return;
-      if (this.videoFeedMotionPreference() === 'slide') {
-        const boundary = dy > 0 ? this.videoFeed.index <= 0
+      this.trackTouchGesture(gesture, touch);
+      if (!gesture.locked) {
+        const axis = this.touchGestureAxis(dx, dy);
+        if (!axis) return;
+        if (axis !== 'y' || event.cancelable === false) {
+          this.cancelVideoFeedGesture({ preserveOffset: this.videoFeed.busy });
+          return;
+        }
+        gesture.locked = true;
+        this.cancelTouchBack();
+        this.cancelMediaLongPress();
+      }
+      if (!this.videoFeed.busy && this.videoFeedMotionPreference() === 'slide') {
+        const visualY = touch.clientY - gesture.visualStartY;
+        const boundary = visualY > 0 ? this.videoFeed.index <= 0
           : this.videoFeed.index >= this.videoFeed.items.length - 1 && this.videoFeed.page >= this.videoFeed.totalPages;
-        const limit = Math.min(120, (window.innerHeight || 720) * 0.18);
-        this.videoFeedDragY = Math.sign(dy) * Math.min(Math.abs(dy) * (boundary ? 0.16 : 0.55), limit);
+        const limit = Math.min(320, (window.innerHeight || 720) * 0.46);
+        this.videoFeedDragY = Math.sign(visualY) * (boundary
+          ? Math.min(Math.abs(visualY) * 0.18, 64)
+          : limit * (1 - Math.exp(-Math.abs(visualY) / limit)));
       }
       if (event.cancelable) event.preventDefault();
     },
 
     endVideoFeedGesture(event) {
+      this.releaseVideoFeedTouchContact(event);
       const start = this.videoFeedGesture;
-      this.cancelVideoFeedGesture();
+      if (!start) return;
+      const dragY = this.videoFeedDragY;
+      this.cancelVideoFeedGesture({ preserveOffset: this.videoFeed.busy });
       const touch = start && Array.from(event.changedTouches || []).find(item => item.identifier === start.id);
-      if (!start || !touch || event.touches?.length) return;
+      if (!touch || event.touches?.length || start.context !== this.touchBackContextKey()
+          || start.playerKey !== this.videoNotePlayerKey() || !this.videoNote.open) return;
       if (start.locked) {
         this.touchBackClickUntil = Date.now() + 450;
         if (event.cancelable) event.preventDefault();
       }
-      const dx = touch.clientX - start.x;
       const dy = touch.clientY - start.y;
-      if (Math.abs(dy) >= 60 && Math.abs(dy) > Math.abs(dx) * 1.4) this.stepVideoFeed(dy < 0 ? 1 : -1);
+      const velocity = this.touchGestureVelocity(start, 'y', touch);
+      const threshold = Math.max(48, Math.min(72, (window.innerHeight || 720) * 0.09));
+      const projectedVelocity = velocity * Math.sign(dy);
+      const committed = Math.abs(dy) >= threshold || (Math.abs(dy) >= 24 && projectedVelocity >= 0.45);
+      if (start.locked && committed && projectedVelocity > -0.2) {
+        this.stepVideoFeed(dy < 0 ? 1 : -1, { fromGesture: true, dragY });
+      }
     },
 
     async openFolder(folderName, previewOverride = null, trigger = null) {
@@ -4853,6 +5044,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     openVideoNoteLoading(folder) {
+      this.videoFeedQueuedDirection = 0;
       const motion = !this.videoNote.open ? this.prepareLayerEntrance("video") : 0;
       if (this.videoNoteClosing) this.cancelVideoFeedMotion();
       this.cancelVideoNoteClose();
@@ -4870,6 +5062,7 @@ function galleryApp(initialSettings = {}) {
       const standalone = this.isStandaloneVideoFolder(folder)
         || (isXhs && payload?.videos?.length > 0 && !folder?.has_livephoto);
       if (!standalone || !payload?.videos?.length) return false;
+      this.videoFeedQueuedDirection = 0;
       const motion = !this.videoNote.open ? this.prepareLayerEntrance("video") : 0;
       if (this.videoNoteClosing) this.cancelVideoFeedMotion();
       this.cancelVideoNoteClose();
@@ -4930,6 +5123,7 @@ function galleryApp(initialSettings = {}) {
         this.exitCurrentFullscreen();
       }
       this.videoNoteFullscreen = false;
+      this.videoFeedQueuedDirection = 0;
       window.clearTimeout(this.videoFeedReadyTimer);
       window.clearTimeout(this.videoFeedRetireTimer);
       this.videoFeedReadyTimer = null;
@@ -4945,7 +5139,8 @@ function galleryApp(initialSettings = {}) {
       this.videoFeedToken += 1;
       this.videoFeed.active = false;
       this.videoFeed.busy = false;
-      this.videoFeedGesture = null;
+      this.cancelVideoFeedGesture({ preserveOffset: true });
+      this.releaseVideoFeedTouchContact();
       this.videoFeedMessage = '';
       const video = this.currentVideoNotePlayer();
       const players = new Set([video, ...(document.querySelectorAll?.('.xhs-video-shell video[data-video-player]') || [])].filter(Boolean));
@@ -5176,6 +5371,10 @@ function galleryApp(initialSettings = {}) {
         this.viewerEntryCancel = null;
         if (!readyUrl) {
           this.viewerPendingEntry = null;
+          if (swipeDirection && this.viewer.open && !this.viewerGesture.active) {
+            this.viewerVerticalDragging = false;
+            this.springViewerEdge();
+          }
           this.notify("error", videoUrl ? "媒体加载失败" : "图片加载失败", "当前画面已保留，请重试或切换其他图片。");
           return;
         }
@@ -6333,6 +6532,39 @@ function galleryApp(initialSettings = {}) {
       }, 220);
     },
 
+    handleViewerTouchTap(event) {
+      const now = Date.now();
+      const fitted = this.viewerZoom <= 1.02;
+      const media = fitted ? this.viewerVisibleMedia() : null;
+      const insideMedia = !!media && this.pointInsideRect(event.clientX, event.clientY,
+        this.viewerMediaDisplayRect(event.currentTarget, media));
+      // At fit, a Live Photo tap belongs to playback and responds immediately.
+      // Pinch provides zoom without delaying or undoing that action.
+      if (fitted && insideMedia && this.viewer.pair?.livephoto) {
+        window.clearTimeout(this.viewerClickTimer);
+        this.viewerClickTimer = null;
+        this.viewerTouchTap = null;
+        this.toggleViewerPlayback();
+        return;
+      }
+      const previous = this.viewerTouchTap;
+      if (previous && previous.token === this.viewerToken && now - previous.at <= 220
+          && Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= 32) {
+        window.clearTimeout(this.viewerClickTimer);
+        this.viewerClickTimer = null;
+        this.viewerTouchTap = null;
+        if (this.viewerZoom > 1.02) this.resetViewerTransform();
+        else this.setViewerZoomLevel(2, event);
+        return;
+      }
+      this.viewerTouchTap = { x: event.clientX, y: event.clientY, at: now, token: this.viewerToken };
+      window.clearTimeout(this.viewerClickTimer);
+      this.viewerClickTimer = null;
+      // Static image taps and zoomed taps have no single-tap action. Only letterbox
+      // dismissal needs to wait for a potential second tap.
+      if (fitted && !insideMedia) this.queueViewerTap(event.clientX, event.clientY, event.currentTarget);
+    },
+
     viewerVideoReady(video) {
       if (!this.viewer.open || this.playbackMode === "pause" || video.readyState < 2
           || video.dataset.viewerToken !== String(this.viewerToken)
@@ -6533,6 +6765,7 @@ function galleryApp(initialSettings = {}) {
       this.viewerOffsetX = 0;
       this.viewerOffsetY = 0;
       this.viewerTransitionEnabled = true;
+      this.viewerTouchTap = null;
       if (this.viewerWheelTimer) {
         window.clearTimeout(this.viewerWheelTimer);
         this.viewerWheelTimer = null;
@@ -6743,6 +6976,8 @@ function galleryApp(initialSettings = {}) {
     viewerDoubleClick(event) {
       event.preventDefault();
       event.stopPropagation();
+      // Touch double-taps are handled by pointerup; ignore the browser's duplicate dblclick.
+      if (Date.now() < this.viewerSyntheticTapUntil) return;
       if (this.viewerClickTimer) {
         window.clearTimeout(this.viewerClickTimer);
         this.viewerClickTimer = null;
@@ -6877,9 +7112,11 @@ function galleryApp(initialSettings = {}) {
     finishViewerVerticalSwipe(direction) {
       const canMove = direction > 0 ? this.canShowNextPair() : this.canShowPreviousPair();
       if (!canMove) { this.springViewerEdge(); return; }
-      // Return the displayed frame to rest while the target is still loading.
-      this.cancelViewerSwipe();
-      this.springViewerEdge();
+      // Keep the release position until the decoded neighbor can take over. Returning
+      // to the center first makes an accepted upward gesture visibly travel backward.
+      this.cancelViewerEdgeBounce();
+      this.viewerTransitionEnabled = false;
+      this.viewerVerticalDragging = true;
       return direction > 0 ? this.showNextPair(true) : this.showPreviousPair(true);
     },
 
@@ -6888,6 +7125,7 @@ function galleryApp(initialSettings = {}) {
       const visual = media && window.getComputedStyle?.(media);
       const startTransform = visual?.transform && visual.transform !== "none"
         ? visual.transform : `translate3d(0, ${this.viewerOffsetY}px, 0)`;
+      const startOffset = this.viewerRenderedOffsetY();
       this.cancelViewerSwipe();
       this.cancelViewerEdgeBounce();
       this.viewerTransitionEnabled = false;
@@ -6922,7 +7160,7 @@ function galleryApp(initialSettings = {}) {
               ], options));
               animations.push(current.animate([
                 {transform: startTransform, opacity: 1},
-                {transform: `translate3d(0, ${-direction * 24}px, 0)`, opacity: 0},
+                {transform: `translate3d(0, ${startOffset - direction * 40}px, 0)`, opacity: 0},
               ], options));
             }
           }
@@ -6953,23 +7191,28 @@ function galleryApp(initialSettings = {}) {
       this.viewerEdgeCancel = null;
     },
 
-    viewerRenderedOffsetY() {
+    viewerRenderedOffsets() {
       const media = this.viewerVisibleMedia();
       const transform = media && window.getComputedStyle?.(media)?.transform;
       const match = transform?.match(/^matrix(3d)?\(([^)]+)\)$/);
-      if (!match) return this.viewerOffsetY;
+      if (!match) return { x: this.viewerOffsetX, y: this.viewerOffsetY };
       const values = match[2].split(",").map(Number);
-      const offset = values[match[1] ? 13 : 5];
-      return Number.isFinite(offset) ? offset : this.viewerOffsetY;
+      const x = values[match[1] ? 12 : 4], y = values[match[1] ? 13 : 5];
+      return { x: Number.isFinite(x) ? x : this.viewerOffsetX, y: Number.isFinite(y) ? y : this.viewerOffsetY };
+    },
+
+    viewerRenderedOffsetY() {
+      return this.viewerRenderedOffsets().y;
     },
 
     springViewerEdge() {
-      const offset = this.viewerEdgeCancel ? this.viewerRenderedOffsetY() : this.viewerOffsetY;
+      const offsets = this.viewerEdgeCancel ? this.viewerRenderedOffsets() : { x: this.viewerOffsetX, y: this.viewerOffsetY };
+      const offset = offsets.y, offsetX = offsets.x;
       this.cancelViewerEdgeBounce();
       this.viewerOffsetX = 0;
       this.viewerOffsetY = 0;
       this.viewerTransitionEnabled = true;
-      if (!offset || document.hidden || this.resolvedPerformanceMode === "low"
+      if ((!offset && !offsetX) || document.hidden || this.resolvedPerformanceMode === "low"
           || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
       const animations = [];
       const cancel = () => animations.forEach(animation => {
@@ -6982,10 +7225,9 @@ function galleryApp(initialSettings = {}) {
         )) {
           if (typeof node.animate !== "function") continue;
           animations.push(node.animate([
-            { transform: `translate3d(0, ${offset}px, 0) scale(1)`, offset: 0 },
-            { transform: `translate3d(0, ${-offset * 0.12}px, 0) scale(1)`, offset: 0.65 },
+            { transform: `translate3d(${offsetX}px, ${offset}px, 0) scale(1)`, offset: 0 },
             { transform: "translate3d(0, 0, 0) scale(1)", offset: 1 },
-          ], { duration: 460, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" }));
+          ], { duration: 220, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)" }));
         }
       } catch (_) {
         cancel();
@@ -7076,7 +7318,7 @@ function galleryApp(initialSettings = {}) {
     setViewerZoomLevel(nextZoom, event = null, snap = true) {
       const requestedZoom = Math.max(1, Math.min(3, Number(nextZoom) || 1));
       const zoom = snap ? this.nearestViewerZoomStep(requestedZoom) : requestedZoom;
-      this.viewerTransitionEnabled = true;
+      this.viewerTransitionEnabled = snap;
       if (zoom <= 1.02) {
         this.resetViewerTransform();
         return;
@@ -7084,8 +7326,8 @@ function galleryApp(initialSettings = {}) {
       const previousZoom = Math.max(1, Number(this.viewerZoom) || 1);
       const stage = event?.currentTarget?.closest?.(".viewer-media") || event?.currentTarget;
       const rect = stage?.getBoundingClientRect?.();
-      const anchorX = rect ? event.clientX - (rect.left + rect.width / 2) : 0;
-      const anchorY = rect ? event.clientY - (rect.top + rect.height / 2) : 0;
+      const anchorX = rect && Number.isFinite(event?.clientX) ? event.clientX - (rect.left + rect.width / 2) : 0;
+      const anchorY = rect && Number.isFinite(event?.clientY) ? event.clientY - (rect.top + rect.height / 2) : 0;
       const ratio = zoom / previousZoom;
       this.viewerZoom = zoom;
       this.viewerOffsetX = (this.viewerOffsetX * ratio) - (anchorX * (ratio - 1));
@@ -7100,42 +7342,81 @@ function galleryApp(initialSettings = {}) {
         this.viewerOffsetY = 0;
         return;
       }
-      const stageElement = stage || document.querySelector(".viewer-media.stage");
-      const media = this.viewerVisibleMedia();
-      if (!stageElement || !media) {
-        return;
-      }
-      const stageRect = stageElement.getBoundingClientRect();
-      const displayRect = this.viewerMediaDisplayRect(stageElement, media);
-      const displayWidth = displayRect.width || stageRect.width;
-      const displayHeight = displayRect.height || stageRect.height;
-      const maxX = Math.max(0, (displayWidth * this.viewerZoom - stageRect.width) / 2 + 24);
-      const maxY = Math.max(0, (displayHeight * this.viewerZoom - stageRect.height) / 2 + 24);
+      const geometry = this.viewerGesture.active && this.viewerGesture.geometry
+        ? this.viewerGesture.geometry : this.viewerGestureGeometry(stage);
+      if (!geometry) return;
+      const maxX = Math.max(0, (geometry.displayWidth * this.viewerZoom - geometry.width) / 2);
+      const maxY = Math.max(0, (geometry.displayHeight * this.viewerZoom - geometry.height) / 2);
       this.viewerOffsetX = Math.max(-maxX, Math.min(maxX, this.viewerOffsetX));
       this.viewerOffsetY = Math.max(-maxY, Math.min(maxY, this.viewerOffsetY));
     },
 
+    viewerGestureGeometry(stage = null) {
+      const element = stage || document.querySelector(".viewer-media.stage");
+      const rect = element?.getBoundingClientRect?.();
+      if (!rect) return null;
+      const media = this.viewerVisibleMedia();
+      const display = media ? this.viewerMediaDisplayRect(element, media) : rect;
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+        displayWidth: display.width || rect.width, displayHeight: display.height || rect.height };
+    },
+
+    rebaseViewerPinch() {
+      const gesture = this.viewerGesture;
+      const points = Object.values(gesture.pointers);
+      if (points.length < 2) return;
+      const geometry = gesture.geometry;
+      gesture.isPinch = true;
+      gesture.moved = true;
+      gesture.startDistance = Math.max(1, this.pointerDistance(points[0], points[1]));
+      gesture.startZoom = this.viewerZoom;
+      gesture.startOffsetX = this.viewerOffsetX;
+      gesture.startOffsetY = this.viewerOffsetY;
+      gesture.pinchX = (points[0].x + points[1].x) / 2 - (geometry ? geometry.left + geometry.width / 2 : 0);
+      gesture.pinchY = (points[0].y + points[1].y) / 2 - (geometry ? geometry.top + geometry.height / 2 : 0);
+      this.viewerVerticalDragging = false;
+      this.viewerTouchTap = null;
+      window.clearTimeout(this.viewerClickTimer);
+      this.viewerClickTimer = null;
+    },
+
+    settleViewerPreparedSwipe() {
+      const entry = this.viewerPendingEntry;
+      const preview = this.viewerSwipePreview;
+      if (!entry || !preview?.url || !this.viewerSwipeFinish) return false;
+      // Commit the decoded target before accepting the next pointer. Resolving an
+      // animation Promise alone would reset the new gesture in the next microtask.
+      this.cancelPendingViewerEntry();
+      this.viewerPreparedPreview = preview.url;
+      this.viewerHandoff = { key: this.viewerEntryKey(entry), url: preview.url };
+      const index = this.resolvedViewerSequence().findIndex(item => this.viewerEntryKey(item) === this.viewerEntryKey(entry));
+      if (index >= 0) this.viewerIndex = index;
+      this.commitViewerEntry(entry, true, true);
+      return true;
+    },
+
     viewerPointerDown(event) {
-      if (this.viewerSwipeFinish) this.viewerSwipeFinish();
-      const springOffset = this.viewerEdgeCancel && this.viewerZoom <= 1.02 ? this.viewerRenderedOffsetY() : null;
-      this.cancelViewerEdgeBounce();
-      if (event.pointerType === "mouse" && event.button !== 0) return;
-      if (springOffset !== null) this.viewerOffsetY = springOffset;
-      if (event.currentTarget?.setPointerCapture) {
-        event.currentTarget.setPointerCapture(event.pointerId);
+      if (!this.viewer.open || this.viewerClosing || (event.pointerType === "mouse" && event.button !== 0)) return;
+      if (!Object.keys(this.viewerGesture.pointers).length) {
+        this.settleViewerPreparedSwipe();
+        if (this.viewerPendingEntry) this.cancelPendingViewerEntry();
       }
+      const springOffset = this.viewerEdgeCancel && this.viewerZoom <= 1.02 ? this.viewerRenderedOffsets() : null;
+      this.cancelViewerEdgeBounce();
+      if (springOffset !== null) {
+        this.viewerOffsetX = springOffset.x;
+        this.viewerOffsetY = springOffset.y;
+      }
+      try { event.currentTarget?.setPointerCapture?.(event.pointerId); } catch (_) {}
       this.viewerTransitionEnabled = false;
       const pointers = { ...this.viewerGesture.pointers, [event.pointerId]: { x: event.clientX, y: event.clientY } };
       this.viewerGesture.pointers = pointers;
       const values = Object.values(pointers);
       if (values.length >= 2) {
-        this.viewerGesture.isPinch = true;
-        this.viewerGesture.startDistance = this.pointerDistance(values[0], values[1]);
-        this.viewerGesture.startZoom = this.viewerZoom;
+        this.rebaseViewerPinch();
         return;
       }
       this.viewerGesture.active = true;
-      // Keep a pinch marked until every finger is released.
       this.viewerGesture.isPinch = false;
       this.viewerGesture.dismissAxis = "";
       this.viewerGesture.startX = event.clientX;
@@ -7144,6 +7425,9 @@ function galleryApp(initialSettings = {}) {
       this.viewerGesture.startOffsetX = this.viewerOffsetX;
       this.viewerGesture.startOffsetY = this.viewerOffsetY;
       this.viewerGesture.moved = false;
+      this.viewerGesture.geometry = this.viewerGestureGeometry(event.currentTarget);
+      this.viewerGesture.samples = [];
+      this.trackTouchGesture(this.viewerGesture, event);
     },
 
     viewerPointerMove(event) {
@@ -7152,16 +7436,17 @@ function galleryApp(initialSettings = {}) {
       }
       this.viewerGesture.pointers[event.pointerId] = { x: event.clientX, y: event.clientY };
       const values = Object.values(this.viewerGesture.pointers);
-      if (values.length === 2 && this.viewerGesture.startDistance > 0) {
+      if (values.length >= 2 && this.viewerGesture.startDistance > 0) {
         const distance = this.pointerDistance(values[0], values[1]);
         const zoom = Math.max(1, Math.min(3, this.viewerGesture.startZoom * (distance / this.viewerGesture.startDistance)));
+        const geometry = this.viewerGesture.geometry;
+        const centerX = (values[0].x + values[1].x) / 2 - (geometry ? geometry.left + geometry.width / 2 : 0);
+        const centerY = (values[0].y + values[1].y) / 2 - (geometry ? geometry.top + geometry.height / 2 : 0);
+        const ratio = zoom / this.viewerGesture.startZoom;
         this.viewerZoom = zoom;
-        if (zoom === 1) {
-          this.viewerOffsetX = 0;
-          this.viewerOffsetY = 0;
-        } else {
-          this.clampViewerTransform(event.currentTarget);
-        }
+        this.viewerOffsetX = centerX - (this.viewerGesture.pinchX - this.viewerGesture.startOffsetX) * ratio;
+        this.viewerOffsetY = centerY - (this.viewerGesture.pinchY - this.viewerGesture.startOffsetY) * ratio;
+        this.clampViewerTransform(event.currentTarget);
         return;
       }
       if (!this.viewerGesture.active) {
@@ -7169,8 +7454,12 @@ function galleryApp(initialSettings = {}) {
       }
       const deltaX = event.clientX - this.viewerGesture.startX;
       const deltaY = event.clientY - this.viewerGesture.startY;
+      this.trackTouchGesture(this.viewerGesture, event);
       if (Math.abs(deltaX) > 8 || Math.abs(deltaY) > 8) {
         this.viewerGesture.moved = true;
+        this.viewerTouchTap = null;
+        window.clearTimeout(this.viewerClickTimer);
+        this.viewerClickTimer = null;
       }
       if (this.viewerZoom > 1) {
         this.viewerOffsetX = this.viewerGesture.startOffsetX + deltaX;
@@ -7179,21 +7468,39 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       if (this.viewerGesture.isPinch) return;
-      if (!this.viewerGesture.dismissAxis && Math.max(Math.abs(deltaX), Math.abs(deltaY)) > 12) {
-        if (Math.abs(deltaY) > Math.abs(deltaX) * 1.2) this.viewerGesture.dismissAxis = "vertical";
-        else if (Math.abs(deltaX) > Math.abs(deltaY) * 1.4) this.viewerGesture.dismissAxis = "horizontal";
+      if (!this.viewerGesture.dismissAxis) {
+        const axis = this.touchGestureAxis(deltaX, deltaY);
+        if (!axis) return;
+        this.viewerGesture.dismissAxis = axis === "y" ? "vertical" : "horizontal";
       }
       this.viewerVerticalDragging = this.viewerGesture.dismissAxis === "vertical";
       this.viewerOffsetX = this.viewerGesture.dismissAxis === "vertical" ? 0
-        : deltaX * (this.viewerGesture.dismissAxis === "horizontal" && deltaX > 0 ? 0.65 : 0.35);
+        : deltaX * (deltaX > 0 ? 0.65 : 0.35);
       const dragY = this.viewerGesture.startOffsetY + deltaY;
       const canMove = dragY < 0 ? this.canShowNextPair() : this.canShowPreviousPair();
       this.viewerOffsetY = this.viewerGesture.dismissAxis === "vertical"
-        ? (canMove ? dragY : this.viewerGesture.startOffsetY + this.viewerEdgeOffset(deltaY)) : deltaY * 0.25;
+        ? (canMove ? dragY : this.viewerGesture.startOffsetY + this.viewerEdgeOffset(deltaY)) : 0;
+    },
+
+    viewerPointerCancel(event) {
+      if (!(event.pointerId in this.viewerGesture.pointers)) return;
+      this.cancelViewerGesture();
+      if (!this.viewer.open || this.viewerClosing) return;
+      if (this.viewerZoom <= 1.02) this.springViewerEdge();
+      else this.clampViewerTransform(event.currentTarget);
     },
 
     viewerPointerUp(event) {
-      const wasPinch = this.viewerGesture.isPinch;
+      if (event.type === "pointercancel" || event.type === "lostpointercapture") {
+        this.viewerPointerCancel(event);
+        return;
+      }
+      const gesture = this.viewerGesture;
+      const wasPinch = gesture.isPinch;
+      const pointer = gesture.pointers[event.pointerId];
+      if (!pointer) return;
+      // Remove the pointer before releasing capture so its normal loss is not a cancellation.
+      delete gesture.pointers[event.pointerId];
       if (event.currentTarget?.releasePointerCapture) {
         try {
           event.currentTarget.releasePointerCapture(event.pointerId);
@@ -7201,12 +7508,19 @@ function galleryApp(initialSettings = {}) {
           void error;
         }
       }
-      const pointer = this.viewerGesture.pointers[event.pointerId];
-      delete this.viewerGesture.pointers[event.pointerId];
-      if (!pointer) {
+      const remaining = Object.values(gesture.pointers);
+      if (remaining.length >= 2) {
+        this.rebaseViewerPinch();
         return;
       }
-      if (Object.keys(this.viewerGesture.pointers).length >= 1) {
+      if (remaining.length === 1) {
+        gesture.startX = remaining[0].x;
+        gesture.startY = remaining[0].y;
+        gesture.startOffsetX = this.viewerOffsetX;
+        gesture.startOffsetY = this.viewerOffsetY;
+        gesture.startDistance = 0;
+        gesture.samples = [];
+        // Keep isPinch until all fingers lift; the remaining finger can pan, never navigate.
         return;
       }
       const deltaX = event.clientX - this.viewerGesture.startX;
@@ -7216,45 +7530,56 @@ function galleryApp(initialSettings = {}) {
       if (absX > 8 || absY > 8) this.viewerGesture.moved = true;
       const moved = this.viewerGesture.moved;
       const elapsed = Math.max(1, Date.now() - (this.viewerGesture.startedAt || Date.now()));
+      if (!wasPinch && this.viewerZoom <= 1.02 && !gesture.dismissAxis) {
+        const axis = this.touchGestureAxis(deltaX, deltaY);
+        if (axis) gesture.dismissAxis = axis === "y" ? "vertical" : "horizontal";
+      }
       const atVerticalEdge = !wasPinch && this.viewerZoom <= 1.02
         && this.viewerGesture.dismissAxis === "vertical"
         && (deltaY < 0 ? !this.canShowNextPair() : !this.canShowPreviousPair());
-      const verticalSwipe = absY >= 56 || (absY >= 24 && elapsed <= 250 && absY / elapsed >= 0.35);
-      if (event.type === "pointercancel") {
-        this.viewerSyntheticTapUntil = Date.now() + 450;
-      } else if (wasPinch) {
+      let velocityY = this.touchGestureVelocity(gesture, "y", event);
+      const samples = gesture.samples || [];
+      const sampleSpan = samples.length ? samples.at(-1).at - samples[0].at : 0;
+      if (sampleSpan < 8 && elapsed <= 250) velocityY = deltaY / Math.max(16, elapsed);
+      const threshold = Math.min(80, Math.max(48, (gesture.geometry?.height || window.innerHeight || 700) * 0.08));
+      const reversed = Math.abs(velocityY) >= 0.25 && Math.sign(velocityY) !== Math.sign(deltaY);
+      const verticalSwipe = !reversed && (absY >= threshold
+        || (absY >= 18 && Math.abs(velocityY) >= 0.45 && absY + Math.abs(velocityY) * 140 >= threshold));
+      const velocityX = this.touchGestureVelocity(gesture, "x", event);
+      const reversedX = Math.abs(velocityX) >= 0.25 && Math.sign(velocityX) !== Math.sign(deltaX);
+      const horizontalThreshold = Math.min(96, Math.max(56, (gesture.geometry?.width || window.innerWidth || 400) * 0.22));
+      const horizontalSwipe = !reversedX && (absX >= horizontalThreshold
+        || (absX >= 18 && Math.abs(velocityX) >= 0.45 && absX + Math.abs(velocityX) * 140 >= horizontalThreshold));
+      let committed = false;
+      if (wasPinch) {
         this.setViewerZoomLevel(this.viewerZoom, null, false);
+      } else if (!moved && event.pointerType !== "mouse") {
+        this.viewerSyntheticTapUntil = Date.now() + 450;
+        this.handleViewerTouchTap(event);
       } else if (this.viewerZoom <= 1.02) {
-        if (this.viewerGesture.dismissAxis === "horizontal" && deltaX >= 96 && deltaX > absY * 1.4) {
+        if (this.viewerGesture.dismissAxis === "horizontal" && deltaX > 0 && horizontalSwipe) {
           this.viewerSyntheticTapUntil = Date.now() + 450;
           this.closeViewer();
-        } else if (this.viewerGesture.dismissAxis === "horizontal" && deltaX <= -72 && -deltaX > absY * 1.4) {
+        } else if (this.viewerGesture.dismissAxis === "horizontal" && deltaX < 0 && horizontalSwipe) {
           this.revealViewerToolbar();
-        } else if (!atVerticalEdge && this.viewerGesture.dismissAxis === "vertical" && verticalSwipe && absY > absX * 1.2) {
+        } else if (!atVerticalEdge && this.viewerGesture.dismissAxis === "vertical" && verticalSwipe) {
+          committed = true;
           if (deltaY < 0) this.finishViewerVerticalSwipe(1); else this.finishViewerVerticalSwipe(-1);
-        } else if (!this.viewerGesture.moved && event.pointerType !== "mouse") {
-          this.viewerSyntheticTapUntil = Date.now() + 220;
-          this.handleViewerTap(event.clientX, event.clientY, event.currentTarget);
         }
       }
       if (moved || wasPinch) this.viewerSyntheticTapUntil = Date.now() + 450;
       this.viewerGesture.active = false;
       this.viewerGesture.isPinch = false;
-      if (this.viewerSwipeFinish) {
-        this.viewerGesture.active = false;
-        this.viewerGesture.isPinch = false;
+      if (committed && (this.viewerPendingEntry || this.viewerSwipeFinish)) {
         return;
       }
       this.viewerVerticalDragging = false;
-      if (atVerticalEdge && !this.viewerClosing) {
+      if (this.viewerZoom === 1 && !this.viewerClosing) {
         this.springViewerEdge();
-      } else if (this.viewerZoom === 1 && !this.viewerClosing) {
-        this.viewerOffsetX = 0;
-        this.viewerOffsetY = 0;
       } else if (!this.viewerClosing) {
         this.clampViewerTransform(event.currentTarget);
       }
-      window.requestAnimationFrame(() => {
+      window.requestAnimationFrame?.(() => {
         if (!this.viewerGesture.active && !this.viewerVerticalDragging) this.viewerTransitionEnabled = true;
       });
     },

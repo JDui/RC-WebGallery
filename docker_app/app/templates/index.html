@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-1' %}
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>{{ app_title }}</title>
     <script defer src="/static/intranet.js?v={{ app_version }}-network-vrb-3"></script>
     <meta name="theme-color" content="{{ theme_color }}">
@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/static/progressive-images.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/layer-motion.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/video-motion.css?v={{ ui_revision }}">
+    <link rel="stylesheet" href="/static/mobile-touch.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/media-frames.css?v={{ ui_revision }}">
     <script defer src="/static/progressive-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/layer-motion.js?v={{ ui_revision }}"></script>
@@ -268,10 +269,10 @@
                                     <span class="time-filter-tick" :style="tick.style"></span>
                                 </template>
                                 <div class="time-filter-range" :style="timeFilterRangeStyle()"></div>
-                                <button class="time-filter-handle start" :style="timeFilterHandleStyle('start')" @pointerdown="timeFilterPointerDown($event, 'start')">
+                                <button type="button" class="time-filter-handle start" data-gesture-ignore aria-label="拖动起始月份" :style="timeFilterHandleStyle('start')" @pointerdown="timeFilterPointerDown($event, 'start')">
                                     <span x-text="currentMonthLabel(availableMonths()[timeFilterDraft.startIndex])"></span>
                                 </button>
-                                <button class="time-filter-handle end" :style="timeFilterHandleStyle('end')" @pointerdown="timeFilterPointerDown($event, 'end')">
+                                <button type="button" class="time-filter-handle end" data-gesture-ignore aria-label="拖动结束月份" :style="timeFilterHandleStyle('end')" @pointerdown="timeFilterPointerDown($event, 'end')">
                                     <span x-text="currentMonthLabel(availableMonths()[timeFilterDraft.endIndex])"></span>
                                 </button>
                             </div>
@@ -1939,7 +1940,7 @@
         </div>
 
         <div class="xhs-video-backdrop" data-testid="xhs-video-backdrop" data-modal-layer="video-note" data-layer-motion="video" :data-layer-motion-pending="layerMotionPending.video ? '' : null" role="dialog" aria-modal="true" aria-label="视频播放器" tabindex="-1" x-show="videoNote.open || videoNoteClosing" :class="{ 'video-feed-active': narrowViewport, open: videoNote.open && !videoNoteClosing, closing: videoNoteClosing }" @click.self="closeVideoNote()" @touchstart.passive="startVideoFeedGesture($event)" @touchmove="moveVideoFeedGesture($event)" @touchend="endVideoFeedGesture($event)" @touchcancel="cancelVideoFeedGesture()" x-cloak>
-            <section class="xhs-video-shell" data-layer-motion="video" :class="{ 'is-switching': videoFeedSwitching, 'is-feed-animating': videoFeedAnimating, 'is-feed-dragging': !!videoFeedGesture?.locked }" :data-media-menu-folder="videoNote.folder?.folder_name" :data-feed-motion="videoFeedMotionKind" :style="`--feed-direction: ${videoFeedDirection}; --feed-duration: ${videoFeedMotionMs}ms; --feed-drag-y: ${videoFeedDragY}px; --feed-start-y: ${videoFeedMotionFromY}px`">
+            <section class="xhs-video-shell" data-layer-motion="video" :class="{ 'is-switching': videoFeedSwitching, 'is-feed-animating': videoFeedAnimating, 'is-feed-dragging': !!videoFeedGesture?.locked, 'is-feed-touch-held': videoFeedRetiringTouchHeld }" :data-media-menu-folder="videoNote.folder?.folder_name" :data-feed-motion="videoFeedMotionKind" :style="`--feed-direction: ${videoFeedDirection}; --feed-duration: ${videoFeedMotionMs}ms; --feed-drag-y: ${videoFeedDragY}px; --feed-start-y: ${videoFeedMotionFromY}px`">
                 <header class="xhs-video-head">
                     <div><h3 x-text="videoNote.folder?.title || '视频笔记'"></h3>
                         <p class="viewer-kicker"><span x-text="displayDate(videoNote.folder?.pub_time)"></span><span> - </span><a class="creator-link" x-show="creatorProfileUrl(videoNote.folder)" :href="creatorProfileUrl(videoNote.folder) || null" target="_blank" rel="noopener noreferrer" x-text="creatorName(videoNote.folder)"></a><span x-show="!creatorProfileUrl(videoNote.folder)" x-text="creatorName(videoNote.folder)"></span></p>
@@ -2061,7 +2062,8 @@
                         @pointerdown="viewerPointerDown($event)"
                         @pointermove="viewerPointerMove($event)"
                         @pointerup="viewerPointerUp($event)"
-                        @pointercancel="viewerPointerUp($event)"
+                        @pointercancel="viewerPointerCancel($event)"
+                        @lostpointercapture="viewerPointerCancel($event)"
                     >
                         <template x-for="direction in [-1, 1]" :key="direction">
                             <div class="viewer-stage-neighbor" :data-neighbor="direction" :style="viewerNeighborStyle(direction)" x-show="viewerVerticalDragging && viewerZoom <= 1.02 && viewerNeighborUrl(direction)" aria-hidden="true"></div>

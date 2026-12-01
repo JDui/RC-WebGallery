@@ -111,6 +111,7 @@ test('XHS QR polling schedules from completion and stop prevents a late reschedu
 
 test('starting a vertical drag during rebound continues at the displayed offset', () => {
   const { app } = setup(); let cancelled = false;
+  app.viewer.open = true;
   app.viewerVisibleMedia = () => ({}); app.viewerEdgeCancel = () => { cancelled = true; };
   app.canShowNextPair = app.canShowPreviousPair = () => true;
   const event = (y, type) => ({ type, pointerId: 1, pointerType: 'touch', clientX: 120, clientY: y,
