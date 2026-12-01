@@ -135,6 +135,17 @@ def assert_state(page, expression):
         raise AssertionError(expression)
 
 
+def close_detail(page):
+    detail = page.get_by_test_id("detail-backdrop")
+    compact_close = detail.get_by_role("button", name="关闭动态详情", exact=True)
+    # The named compact-bar action is hidden at the top of the detail. Use the
+    # visible header's real button; never force a tap onto the hidden toolbar.
+    if compact_close.is_visible():
+        compact_close.tap()
+    else:
+        detail.locator(".detail-close-button").tap()
+
+
 def measure(page, results, label, action, condition=None, timeout=DEADLINE_MS):
     start = page.evaluate("performance.now()")
     result = {"operation": label, "deadline_ms": timeout, "passed": False}
@@ -258,7 +269,7 @@ def run_sample(browser, base_url, server, arm, sample, sources):
         slow_card = page.locator('.gallery-item-card[data-media-menu-folder="sample-3"] .card-open-button')
         measure(page, operations, "slow_detail_opens_shell", slow_card.tap,
                 "a.detail.open && a.detailLoading && a.detail.folder.folder_name === 'sample-3'")
-        measure(page, operations, "close_pending_detail", lambda: page.get_by_role("button", name="关闭动态详情", exact=True).tap(),
+        measure(page, operations, "close_pending_detail", lambda: close_detail(page),
                 "!a.detail.open && !a.detailClosing")
         measure(page, operations, "open_another_detail", lambda: page.locator('.gallery-item-card[data-media-menu-folder="sample-0"] .card-open-button').tap(),
                 "a.detail.open && !a.detailLoading && a.detail.folder.folder_name === 'sample-0' && a.detail.pairs.length === 3")
@@ -277,7 +288,7 @@ def run_sample(browser, base_url, server, arm, sample, sources):
             measure(page, operations, f"viewer_close_{cycle + 1}", lambda: swipe(page, cdp, x - 30, y, dx=130, dy=4, duration=120),
                     "!a.viewer.open && !a.viewerClosing && a.detail.open")
 
-        measure(page, operations, "detail_close_unlocks_page", lambda: page.get_by_role("button", name="关闭动态详情", exact=True).tap(),
+        measure(page, operations, "detail_close_unlocks_page", lambda: close_detail(page),
                 "!a.detail.open && !a.detailClosing && a.bodyLockTop === null")
         measure(page, operations, "gallery_after_round_trips", lambda: swipe(page, cdp, 195, 680, dy=-260, duration=180),
                 "scrollY > 80 && !a.detail.open && !a.viewer.open && !a.mediaContextMenu.open")

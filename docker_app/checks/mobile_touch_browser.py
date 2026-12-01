@@ -68,6 +68,55 @@ def swipe(page, cdp, x, y, dx=0, dy=-90, duration=120, *, cancel=False, pause=0)
     touch(cdp, "touchCancel" if cancel else "touchEnd", [])
 
 
+def quick_flick(page, cdp, x, y, label, threshold):
+    # Individual synchronous CDP sends add acknowledgement delays to each move.
+    # Let Chromium generate this velocity-sensitive contact internally. Its
+    # preventFling option must be false: true deliberately pauses before release.
+    # Chromium also adds touch slop; validate the delivered, not requested, path.
+    page.evaluate("""() => {
+      window.__mobileTouchTrace = [];
+      window.__mobileQuickFlick = null;
+      if (window.__mobileTouchTraceInstalled) return;
+      window.__mobileTouchTraceInstalled = true;
+      const record = event => {
+        if (event.pointerType !== 'touch') return;
+        const trace = window.__mobileTouchTrace;
+        trace.push({type:event.type,id:event.pointerId,x:event.clientX,y:event.clientY,
+          wall_ms:Date.now(),event_ms:event.timeStamp});
+        if (trace.length > 128) trace.splice(0, trace.length - 128);
+      };
+      for (const type of ['pointerdown','pointermove','pointerup','pointercancel'])
+        document.addEventListener(type, record, {capture:true,passive:true});
+    }""")
+    cdp.send("Input.synthesizeScrollGesture", {
+        "x": x, "y": y, "yDistance": -40, "speed": 1100,
+        "gestureSourceType": "touch", "preventFling": False,
+    })
+    page.wait_for_function("() => window.__mobileTouchTrace.some(event => event.type === 'pointerup')")
+    evidence = page.evaluate("""threshold => {
+      const trace = window.__mobileTouchTrace.slice();
+      const down = trace.find(event => event.type === 'pointerdown');
+      const contact = trace.filter(event => event.id === down?.id);
+      const up = contact.find(event => event.type === 'pointerup');
+      const recent = up ? contact.filter(event => event.wall_ms >= up.wall_ms - 100
+        && event.wall_ms <= up.wall_ms) : [];
+      const first = recent[0] || up;
+      const dy = down && up ? up.y - down.y : null;
+      const velocity = first && up ? (up.y - first.y) / Math.max(8, up.wall_ms - first.wall_ms) : 0;
+      const evidence = {requested_dy:-40,requested_speed_px_s:1100,threshold_px:threshold,
+        delivered_dy:dy,wall_duration_ms:down && up ? up.wall_ms - down.wall_ms : null,
+        event_duration_ms:down && up ? up.event_ms - down.event_ms : null,
+        recent_velocity_px_ms:velocity,cancelled:contact.some(event => event.type === 'pointercancel'),trace};
+      window.__mobileQuickFlick = evidence;
+      return evidence;
+    }""", threshold)
+    displacement = evidence["delivered_dy"]
+    check(label + " receives a velocity-qualified short upward contact",
+          displacement is not None and 24 <= -displacement < threshold
+          and evidence["recent_velocity_px_ms"] <= -.45 and not evidence["cancelled"], evidence)
+    return evidence
+
+
 def point(page, selector, fx=.5, fy=.5):
     box = page.locator(selector).bounding_box()
     if not box:
@@ -93,7 +142,8 @@ def save_failure(page, label):
           viewerZoom:a.viewerZoom,viewerOffsetY:a.viewerOffsetY,viewerClosing:a.viewerClosing,
           viewerGesture:a.viewerGesture,videoOpen:a.videoNote.open,videoIndex:a.videoFeed.index,
           videoBusy:a.videoFeed.busy,videoGesture:a.videoFeedGesture,
-          videoRetiringTouchHeld:a.videoFeedRetiringTouchHeld})""")
+          videoRetiringTouchHeld:a.videoFeedRetiringTouchHeld,
+          inputTrace:window.__mobileTouchTrace || [],lastQuickFlick:window.__mobileQuickFlick || null})""")
     except Exception as capture_error:
         evidence["capture_error"] = f"{type(capture_error).__name__}: {capture_error}"
     (OUT / f"{label}-failure.json").write_text(json.dumps(evidence, indent=2, ensure_ascii=False))
@@ -156,7 +206,8 @@ def viewer_checks(browser, base_url, *, reduced=False):
         wait_surface(page, ".viewer-media.stage")
         x, y = point(page, ".viewer-media.stage", fy=.6)
 
-        swipe(page, cdp, x, y, dy=-52, duration=48)
+        threshold = state(page, "Math.min(80, Math.max(48, document.querySelector('.viewer-media.stage').getBoundingClientRect().height * .08))")
+        quick_flick(page, cdp, x, y, label + " viewer flick", threshold)
         wait_state(page, "a.viewerIndex === 1 && !a.viewerSwapPending && !a.viewerVerticalDragging")
         check(label + " quick short flick advances exactly one photo", state(page, "a.viewer.pair.pair_index") == 2)
         swipe(page, cdp, x, y, dy=90, duration=160)
@@ -227,7 +278,8 @@ def video_checks(browser, base_url):
         wait_surface(page, ".xhs-video-shell video.is-current")
         x, y = point(page, ".xhs-video-shell video.is-current", fy=.45)
         old_key = state(page, "a.videoNote.folder.folder_name")
-        swipe(page, cdp, x, y, dy=-52, duration=48)
+        threshold = state(page, "Math.max(48, Math.min(72, innerHeight * .09))")
+        quick_flick(page, cdp, x, y, "video flick", threshold)
         wait_state(page, "a.videoFeed.index === 1 && !a.videoFeed.busy")
         check("video quick flick advances once", state(page, "a.videoNote.folder.folder_name") != old_key)
         x, y = point(page, ".xhs-video-shell video.is-current", fy=.45)
