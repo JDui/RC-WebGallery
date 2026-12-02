@@ -2771,7 +2771,11 @@ class Database:
         if self.modules_enabled:
             with self.browse_connect(read_only=True) as conn:
                 return str(conn.execute('select revision from content_revision where id=1').fetchone()[0])
+        return self.content_cache_signature()
+
+    def content_cache_signature(self) -> str:
         with self.read_connect() as conn:
+            conn.execute('begin')
             return self._content_revision(conn)
 
     def _content_revision(self, conn) -> str:

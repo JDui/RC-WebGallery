@@ -213,6 +213,7 @@ function galleryApp(initialSettings = {}) {
   const masonryElements = new Set();
   const galleryAppendIndexes = new WeakMap();
   const subscriptionNameCollator = new Intl.Collator("zh-Hans-CN");
+  const pendingSubscriptionUids = new Set();
   let detailResizeObserver = null;
   let galleryFetchController = null;
   let detailFetchController = null;
@@ -3359,8 +3360,12 @@ function galleryApp(initialSettings = {}) {
       return this.loadPanel("subscriptions", "/api/subscriptions", (payload) => {
         const previousExpanded = { ...(this.subscriptionExpanded || {}) };
         this.latestSubscriptionPullAt = payload.latest_pull_at || this.latestSubscriptionPullAt || "";
-        this.subscriptions = (payload.items || []).map((item) => this.normalizeSubscriptionItem(item));
-        this.sidebarCounts = { ...this.sidebarCounts, subscriptions: this.subscriptions.length };
+        const saved = (payload.items || []).map((item) => this.normalizeSubscriptionItem(item));
+        const pending = pendingSubscriptionUids.size
+          ? this.subscriptions.filter((item) => item.pendingUid && !saved.some((row) => String(row.uid) === item.pendingUid))
+          : [];
+        this.subscriptions = [...pending, ...saved];
+        this.sidebarCounts = { ...this.sidebarCounts, subscriptions: saved.length };
         this.subscriptionExpanded = Object.fromEntries(
           this.subscriptions.map((item) => [String(item.uid), !!previousExpanded[String(item.uid)]]),
         );
@@ -9156,12 +9161,14 @@ function galleryApp(initialSettings = {}) {
         this.notify("error", "无法添加订阅", "请输入有效的 UID。");
         return;
       }
-      const previousInput = this.newSubscriptionUid;
+      if (pendingSubscriptionUids.has(uid)) return;
+      pendingSubscriptionUids.add(uid);
       const tempUid = `pending-${uid}`;
       this.newSubscriptionUid = "";
-      this.subscriptions = [
-        {
+      if (!this.subscriptions.some((item) => String(item.uid) === uid)) {
+        this.subscriptions = [{
           uid: tempUid,
+          pendingUid: uid,
           uname: `正在添加 ${uid}`,
           status: "pending",
           pull_images: true,
@@ -9171,22 +9178,33 @@ function galleryApp(initialSettings = {}) {
           folder_count: 0,
           image_count: 0,
           livephoto_count: 0,
-        },
-        ...(this.subscriptions || []),
-      ];
+        }, ...this.subscriptions];
+      }
       this.notify("info", "正在添加订阅", `已开始添加 UID ${uid}。`);
+      let result;
       try {
-        const result = await this.api("/api/subscriptions", {
+        result = await this.api("/api/subscriptions", {
           method: "POST",
           body: JSON.stringify({ uid }),
         });
-        await Promise.all([this.loadSubscriptions(), this.refreshMeta()]);
-        this.notify("success", "订阅已添加", result.message);
       } catch (error) {
-        this.subscriptions = (this.subscriptions || []).filter((item) => item.uid !== tempUid);
-        this.newSubscriptionUid = previousInput;
-        this.notify("error", "添加订阅失败", error.message || "订阅已恢复到提交前状态。");
+        this.subscriptions = this.subscriptions.filter((item) => item.uid !== tempUid);
+        if (!this.newSubscriptionUid) this.newSubscriptionUid = uid;
+        this.notify("error", "添加订阅失败", error.message || "请稍后重试。");
+        return;
+      } finally {
+        pendingSubscriptionUids.delete(uid);
       }
+      const existing = this.subscriptions.find((item) => String(item.uid) === uid);
+      const saved = this.normalizeSubscriptionItem({ ...existing, ...result.item });
+      const others = this.subscriptions.filter((item) => item.uid !== tempUid && String(item.uid) !== uid);
+      this.subscriptions = [saved, ...others];
+      this.sidebarCounts = {
+        ...this.sidebarCounts,
+        subscriptions: this.subscriptions.filter((item) => !item.pendingUid).length,
+      };
+      this.notify("success", "订阅已添加", result.message);
+      await Promise.allSettled([this.loadSubscriptions(), this.refreshMeta()]);
     },
 
     async updateSubscriptionSetting(item, field, value) {

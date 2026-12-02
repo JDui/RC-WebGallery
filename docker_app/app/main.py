@@ -956,7 +956,8 @@ def _looks_like_avatar_refresh_risk(message: str | None) -> bool:
 
 @app.get("/api/subscriptions")
 def get_subscriptions() -> dict[str, Any]:
-    signature = db.gallery_page_cache_signature()
+    # The list combines subscription settings, the browse index and site content.
+    signature = db.content_cache_signature()
     cached = db.get_gallery_page_cache('subscription-stats-v1', signature)
     if cached:
         items = loads_json(cached['payload_json'], {}).get('items', [])

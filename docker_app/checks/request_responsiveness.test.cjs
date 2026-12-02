@@ -129,6 +129,46 @@ test('navigation cancels hidden panels while retaining settings task reads and s
   assert.equal(app.panelLoading.logs, false);
 });
 
+test('adding subscriptions keeps pending and confirmed rows through overlapping and failed refreshes', async () => {
+  const { app, reads, notices } = setup();
+  const existing = { uid: '11', uname: '已有订阅', folder_count: 7, status: 'active' };
+  app.subscriptions = [existing];
+  app.newSubscriptionUid = '22';
+  const addition = app.createSubscription();
+  app.newSubscriptionUid = '11';
+  const update = app.createSubscription();
+  app.newSubscriptionUid = '33';
+
+  const initialRead = app.loadSubscriptions();
+  reads[2].resolve({ items: [existing] });
+  await initialRead;
+  assert.equal(app.upSubscriptions().length, 2);
+  assert.equal(app.subscriptions.some(item => item.status === 'pending'), true);
+
+  reads[1].resolve({ item: { uid: '11', uname: '新的昵称' } });
+  await tick();
+  const updated = app.subscriptions.find(item => item.uid === '11');
+  assert.equal(updated.uname, '新的昵称');
+  assert.equal(updated.folder_count, 7);
+  reads[3].resolve({ items: [updated] });
+  reads[4].resolve({ counts: {} });
+  await update;
+  assert.equal(app.subscriptions.some(item => item.status === 'pending'), true);
+
+  reads[0].resolve({ item: { uid: '22', uname: '新订阅', status: 'active' } });
+  await tick();
+  reads[5].reject(new Error('列表刷新失败'));
+  reads[6].reject(new Error('图库刷新失败'));
+  await addition;
+  assert.deepEqual(Array.from(app.upSubscriptions(), item => item.uid).sort(), ['11', '22']);
+  assert.equal(app.subscriptionOverviewItems().length, 2);
+  assert.equal(app.sidebarCount('subscriptions'), 2);
+  assert.equal(app.newSubscriptionUid, '33');
+  assert.equal(notices.filter(([kind]) => kind === 'success').length, 2);
+  assert.equal(notices.some(([, title]) => title === '添加订阅失败'), false);
+  assert.match(app.panelErrors.subscriptions, /列表刷新失败/);
+});
+
 test('cancelled settings loads do not launch secondary maintenance reads after leaving', async () => {
   const { app, reads } = setup();
   app.currentView = 'settings';

@@ -22,6 +22,7 @@ dist/
 test/
 tests/
 docker_app/checks/*
+!docker_app/checks/test_subscriptions.py
 !docker_app/checks/test_duplicates.py
 !docker_app/checks/test_xhs_login_viewer.py
 !docker_app/checks/viewer_interactions.test.cjs
