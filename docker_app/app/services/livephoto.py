@@ -58,10 +58,17 @@ class LivePhotoService:
             raise LivePhotoError((result.stderr or result.stdout or '元数据工具失败').strip()[:500])
         return result.stdout
 
+    def identifier_tags(self, paths):
+        # A phone-originated WebP may still have an Apple MakerNote. Immich
+        # can prefer that UUID over our XMP even when ExifTool returns both.
+        return json.loads(self._run(['-j', '-ContentIdentifier', '-MediaGroupUUID', *paths]))
+
     def read_identifiers(self, paths):
-        # Deliberately read WITHOUT our config, just as Immich does.
-        rows = json.loads(self._run(['-j', '-ContentIdentifier', '-MediaGroupUUID', *paths]))
-        return [row.get('ContentIdentifier') or row.get('MediaGroupUUID') for row in rows]
+        result = []
+        for row in self.identifier_tags(paths):
+            cid, native = row.get('ContentIdentifier'), row.get('MediaGroupUUID')
+            result.append(None if cid and native and cid != native else cid or native)
+        return result
 
     def record(self, folder_name, pair_index):
         with self.db.connect() as conn:
@@ -132,6 +139,39 @@ class LivePhotoService:
             rows = conn.execute('select pair_index,image_path,video_path from livephoto_pairs '
                                 'where folder_name=? and confirmed_pair=1', (folder_name,)).fetchall()
         return {row[key]: int(row['pair_index']) for row in rows for key in ('image_path', 'video_path') if row[key]}
+
+    def collapse_source_copy(self, folder_name, group):
+        """Only a downloaded live_ alias that is identical to BOTH other files."""
+        if (folder_name.startswith(('site_', 'xhs_')) or not group['index']
+                or len(group['videos']) != 1 or len(group['images']) != 2
+                or self.record(folder_name, group['index'])):
+            return False
+        video = group['videos'][0]
+        source = video.parent / '.source_covers' / f'{video.stem}.jpg'
+        prefix = f"{group['index']:03d}__"
+        copies = [p for p in group['images'] if p.name.startswith(prefix + 'live_')]
+        if len(copies) != 1 or not video.name.startswith(prefix):
+            return False
+        extra = copies[0]
+        primary = next(p for p in group['images'] if p != extra)
+        if not primary.name.startswith(prefix):
+            return False
+        for path in (video, source, extra, primary):
+            if not path.is_file() or path.resolve() != path.absolute() or not path.stat().st_size:
+                return False
+        if len({p.stat().st_size for p in (source, primary, extra)}) != 1:
+            return False
+        original = self.checksum(source)
+        if self.checksum(primary) != original or self.checksum(extra) != original:
+            return False
+        # Keep the untouched .source_covers original. No rename or removal is
+        # allowed on a merely similar image, or if pairing failed.
+        self.normalize_pair(folder_name, dict(index=group['index'], images=[primary], videos=[video]))
+        if self.checksum(source) != original or self.checksum(extra) != original:
+            raise LivePhotoError('原封面已变化，保留重复候选图片')
+        extra.unlink()
+        sync_directory(extra.parent)
+        return True
 
     @staticmethod
     def issue_code(group):
@@ -223,12 +263,17 @@ class LivePhotoService:
                     shutil.copy2(path, staged)
                     shutil.copy2(path, backup)
                     journal.append({'target': str(path), 'backup': str(backup), 'staged': str(staged)})
-                self._run(['-config', Path(__file__).with_name('livephoto.config'), '-overwrite_original',
-                           '-P', f'-XMP-rcgallery:ContentIdentifier={cid}', journal[0]['staged']])
+                if identifiers[0] != cid:
+                    # ExifTool only edits an existing Apple MakerNote, it does
+                    # not synthesize Apple EXIF on ordinary images.
+                    self._run(['-config', Path(__file__).with_name('livephoto.config'), '-overwrite_original',
+                               '-P', f'-Apple:MediaGroupUUID={cid}', f'-XMP-rcgallery:ContentIdentifier={cid}',
+                               journal[0]['staged']])
                 # MP4/MOV native QuickTime key; no video transcoding.
-                self._run(['-config', Path(__file__).with_name('livephoto.config'), '-overwrite_original',
-                           '-P', f'-Keys:ContentIdentifier={cid}', f'-XMP-rcgallery:ContentIdentifier={cid}',
-                           journal[1]['staged']])
+                if identifiers[1] != cid:
+                    self._run(['-config', Path(__file__).with_name('livephoto.config'), '-overwrite_original',
+                               '-P', f'-Keys:ContentIdentifier={cid}', f'-XMP-rcgallery:ContentIdentifier={cid}',
+                               journal[1]['staged']])
                 if self.read_identifiers([entry['staged'] for entry in journal]) != [cid, cid]:
                     raise LivePhotoError('配对标识回读失败，已保留原文件')
                 # ExifTool -P may truncate subsecond filesystem timestamps.
@@ -241,8 +286,9 @@ class LivePhotoService:
                     sync_directory(Path(entry['backup']).parent)
                     sync_directory(Path(entry['target']).parent)
                 self._save(folder_name, index, status='writing', transaction_json=json.dumps(journal))
-                for entry in journal:
-                    durable_replace(entry['staged'], entry['target'])
+                for entry, previous in zip(journal, identifiers):
+                    if previous != cid:
+                        durable_replace(entry['staged'], entry['target'])
             # XHS downloads carry checksums; retain their archive integrity check.
             checksums = {'image_checksum': None, 'video_checksum': None}
             if folder_name.startswith('xhs_'):

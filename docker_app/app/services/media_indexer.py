@@ -15,6 +15,7 @@ from app.services.sidecar import SidecarRunner
 from app.services.storage import StorageService
 from app.services.thumb_chain import INDEX_PREVIEW_LEVELS, INDEX_THUMB_LEVELS, pick_thumb_url
 from app.services.livephoto import LivePhotoService
+from app.services.xhs.covers import poster_files
 from app.services.thumbnailer import ThumbnailService
 from app.services.task_priority import TaskPriorityCoordinator
 from app.services.utils import dumps_json, format_pub_time, loads_json, now_iso
@@ -61,8 +62,10 @@ class MediaIndexer:
     ) -> None:
         image_folder = self.storage.image_folder(folder_name)
         livephoto_folder = self.storage.livephoto_folder(folder_name)
-        image_assets = self._index_images(folder_name, image_folder, generate_derivatives=generate_derivatives)
         standalone_video = bool((metadata or {}).get('standalone_video'))
+        posters = poster_files(livephoto_folder) if standalone_video and folder_name.startswith('xhs_') else []
+        image_assets = self._index_images(folder_name, image_folder, generate_derivatives=generate_derivatives,
+                                          posters=posters)
         livephoto_assets = self._index_livephotos(
             folder_name,
             livephoto_folder,
@@ -383,14 +386,18 @@ class MediaIndexer:
             )
         self.db.replace_gallery_index(folder["folder_name"], folder_index, pair_rows)
 
-    def _index_images(self, folder_name: str, folder_path: Path, generate_derivatives: bool = True) -> list[dict]:
-        if not folder_path.exists():
+    def _index_images(self, folder_name: str, folder_path: Path, generate_derivatives: bool = True, *, posters=()) -> list[dict]:
+        if not folder_path.exists() and not posters:
             return []
         assets: list[dict] = []
-        files = sorted(
-            path for path in folder_path.iterdir()
-            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES and not path.name.startswith(".")
-        )
+        files = [path for path in folder_path.iterdir()
+                 if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES and not path.name.startswith(".")
+                 ] if folder_path.exists() else []
+        # Keep the existing image entry for the viewer and pair index. The file
+        # itself belongs to the video, so an external library only sees the MP4.
+        visible_names = {p.name for p in files}
+        files.extend(p for p in posters if p.name not in visible_names)
+        files.sort(key=lambda p: p.name)
         confirmed = self.livephotos.confirmed_indices(folder_name)
         next_pair_index = 1
         for file_path in files:

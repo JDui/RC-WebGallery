@@ -40,6 +40,7 @@ from app.services.xhs.routes import create_router as create_xhs_router
 from app.services.xhs.sync import XhsSyncService
 from app.services.xhs.manager import XhsManager
 from app.services.xhs.archive import migrate_archive
+from app.services.xhs.covers import migrate_video_covers
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -133,6 +134,7 @@ async def lifespan(app: FastAPI):
                 data_upgrade.version = conn.execute('select version from data_layout where id=1').fetchone()[0]
             if not data_upgrade.blocked:
                 await run_in_threadpool(migrate_archive, db, storage)
+                await run_in_threadpool(migrate_video_covers, db, storage)
             if embedded_xhs.enabled:
                 xhs_manager.worker = await run_in_threadpool(embedded_xhs.start)
             xhs_manager.recover()
@@ -1449,6 +1451,8 @@ def check_xhs_authors() -> dict[str, Any]:
 
 @app.post('/api/settings/livephoto/{action}')
 def maintain_livephoto(action: str) -> dict[str, Any]:
+    if action == 'repair-external':
+        return pull_manager.start_livephoto_maintenance(repair=True, external=True)
     if action not in {'check', 'repair'}:
         raise HTTPException(status_code=400, detail='Live Photo 操作无效')
     return pull_manager.start_livephoto_maintenance(repair=action == 'repair')

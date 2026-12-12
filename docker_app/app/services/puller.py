@@ -458,24 +458,28 @@ class PullManager:
         queued = self._queue_or_start("index", "重建页面索引", self._run_gallery_index_rebuild)
         return {"ok": True, "message": "已加入任务队列" if queued else "已开始重建页面索引", "queued": queued}
 
-    def start_livephoto_maintenance(self, repair: bool = False) -> dict[str, Any]:
+    def start_livephoto_maintenance(self, repair: bool = False, *, external=False) -> dict[str, Any]:
         mode = 'livephoto-repair' if repair else 'livephoto-check'
-        label = '修复历史 Live Photo 配对' if repair else '检查 Live Photo 配对'
-        queued = self._queue_or_start(mode, label, self._run_livephoto_maintenance, repair)
+        label = '修复外部图库实况配对' if external else ('修复历史 Live Photo 配对' if repair else '检查 Live Photo 配对')
+        queued = self._queue_or_start(mode, label, self._run_livephoto_maintenance, repair, external)
         return {'ok': True, 'queued': queued, 'message': f'{label}已提交，可在任务队列中查看进度'}
 
-    def _run_livephoto_maintenance(self, repair: bool = False) -> None:
+    def _run_livephoto_maintenance(self, repair: bool = False, external=False) -> None:
         mode = 'livephoto-repair' if repair else 'livephoto-check'
-        label = '修复历史 Live Photo 配对' if repair else '检查 Live Photo 配对'
+        label = '修复外部图库实况配对' if external else ('修复历史 Live Photo 配对' if repair else '检查 Live Photo 配对')
         stats: dict[str, Any] = {}
-        retry = {'kind': mode}
+        retry = {'kind': mode, 'external': external}
         task_id = self.db.create_task_run(mode, 'running', label, {'retry_action': retry})
         try:
             self._set_progress(mode, '正在扫描实况配对', processed=0, total=0, target=label)
             def progress(done, total, current, counters):
                 self._set_progress(mode, label, processed=done, total=total, current=current,
                                    target=label, stats=dict(counters))
-            self.indexer.livephotos.maintain(repair, self._cooperate, progress, stats)
+            if external:
+                LivePhotoRecovery(self.indexer.livephotos).repair_external_library(
+                    self.indexer, self._cooperate, progress, stats)
+            else:
+                self.indexer.livephotos.maintain(repair, self._cooperate, progress, stats)
             unresolved = stats['errors'] or (stats['needs_repair'] if not repair else 0)
             message = (f"{label}完成：检查 {stats['checked']} 组，已配对 {stats['paired']} 组，"
                        f"修复 {stats['repaired']} 组，待修复 {stats['needs_repair']} 组，异常 {stats['errors']} 组")
@@ -837,7 +841,7 @@ class PullManager:
             action = {'livephoto-repair': 'repair', 'livephoto-repair-errors': 'repair-errors', 'livephoto-manual': 'manual'}[kind]
             return self.start_livephoto_followup(int(retry_action['source_task_id']), action, retry_action.get('choices'))
         if kind in {'livephoto-check', 'livephoto-repair'}:
-            return self.start_livephoto_maintenance(kind == 'livephoto-repair')
+            return self.start_livephoto_maintenance(kind == 'livephoto-repair', external=retry_action.get('external') is True)
         if kind == "thumbnail-rebuild":
             return self.start_thumbnail_rebuild(str(retry_action.get("level") or ""))
         if kind == "site-sync":
@@ -2694,6 +2698,11 @@ class PullManager:
         except ResourceDownloadError:
             self._cleanup_failed_candidate_download(folder_name, created_paths, existing is None)
             raise
+
+        if created_paths and candidate.live_assets:
+            for group in self.indexer.livephotos.pairs(folder_name):
+                if len(group['images']) == 2 and any(p in created_paths for p in group['images'] + group['videos']):
+                    self.indexer.livephotos.collapse_source_copy(folder_name, group)
 
         self.indexer.index_folder(
             folder_name=folder_name,

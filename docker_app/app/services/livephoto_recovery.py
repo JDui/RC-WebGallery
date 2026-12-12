@@ -8,6 +8,7 @@ from PIL import Image
 
 from app.services.livephoto import IMAGES, VIDEOS, PREFIX, LivePhotoError
 from app.services.database_safety import durable_replace
+from app.services.utils import loads_json
 
 
 class LivePhotoRecovery:
@@ -15,6 +16,80 @@ class LivePhotoRecovery:
         self.service = service
         self.db, self.storage = service.db, service.storage
         self.restore_source = restore_source
+
+    def repair_external_library(self, indexer, cooperate, progress, stats):
+        """Explicit, bounded repair. Never infer a pair from proximity or visual similarity."""
+        with self.db.connect() as conn:
+            managed = list(conn.execute("""select p.* from livephoto_pairs p
+                join assets i on i.folder_name=p.folder_name and i.pair_index=p.pair_index
+                    and i.media_type='image' and i.rel_path=p.image_path
+                join assets v on v.folder_name=p.folder_name and v.pair_index=p.pair_index
+                    and v.media_type='livephoto' and v.rel_path=p.video_path
+                where p.folder_name glob 'xhs_*' and p.status='ready' and p.transaction_json is null
+                and p.image_checksum is not null and p.video_checksum is not null"""))
+            ambiguous = list(conn.execute("""select i.folder_name,i.pair_index from assets i
+                join assets v on i.folder_name=v.folder_name and v.pair_index=i.pair_index
+                where i.media_type='image' and v.media_type='livephoto'
+                and v.rel_path like 'data/livephoto/bilibili-%'
+                group by i.folder_name,i.pair_index having count(distinct i.id)=2 and count(distinct v.id)=1"""))
+        total = len(managed) + len(ambiguous)
+        stats.update(checked=0, repaired=0, errors=0, issues=[], completed=False,
+                     scan_scope='subset', identifiers_fixed=0, duplicate_covers=0)
+        def failed(name, index, error):
+            stats['errors'] += 1
+            if len(stats['issues']) < 30:
+                stats['issues'].append(dict(folder_name=name, pair_index=index, error=str(error)[:300]))
+
+        for name, index in ambiguous:
+            cooperate()
+            progress(stats['checked'], total, name, stats)
+            stats['checked'] += 1
+            try:
+                folder = self.db.get_folder(name)
+                group = next((g for g in self.service.pairs(name) if g['index'] == index), None)
+                if not folder or not group or not self.service.collapse_source_copy(name, group):
+                    raise LivePhotoError('无法确认是原封面的相同副本，已保留')
+                indexer.index_folder(name, folder['pub_ts'], folder['title'], folder['text_prefix'],
+                    folder['top_dynamic_id'], folder['source_dynamic_id'],
+                    subscription_uid=folder.get('subscription_uid') or '', subscription_name=folder.get('subscription_name'),
+                    review_status=folder.get('review_status', 'approved'), review_reason=folder.get('review_reason'),
+                    generate_derivatives=False, metadata=loads_json(folder.get('metadata_json'), {}))
+                stats['duplicate_covers'] += 1
+                stats['repaired'] += 1
+            except Exception as exc:
+                failed(name, index, exc)
+
+        # Batch the read-only metadata pass. Only managed conflicts go through
+        # the normal journaled writer, which re-reads and verifies the pair.
+        for offset in range(0, len(managed), 32):
+            cooperate()
+            batch = managed[offset:offset+32]
+            paths = [self.storage.resolve_storage_path(r['image_path']) for r in batch]
+            available = [p for p in paths if p and p.is_file()]
+            tags = {Path(t['SourceFile']): t for t in self.service.identifier_tags(available)} if available else {}
+            for row, path in zip(batch, paths):
+                cooperate()
+                name, index, cid = row['folder_name'], row['pair_index'], row['content_id']
+                progress(stats['checked'], total, f'{name} / {index}', stats)
+                stats['checked'] += 1
+                try:
+                    image = self._path(name, row['image_path'], 'image')
+                    video = self._path(name, row['video_path'], 'video')
+                    tag = tags.get(path, {})
+                    if tag.get('ContentIdentifier') != cid:
+                        raise LivePhotoError('原图标识与归档记录不符，未修改')
+                    if not tag.get('MediaGroupUUID') or tag['MediaGroupUUID'] == cid:
+                        continue
+                    if (self.service.checksum(image) != row['image_checksum']
+                            or self.service.checksum(video) != row['video_checksum']):
+                        raise LivePhotoError('实况文件内容与归档记录不符，未修改')
+                    self.service.normalize_pair(name, dict(index=index, images=[image], videos=[video]))
+                    stats['identifiers_fixed'] += 1
+                    stats['repaired'] += 1
+                except Exception as exc:
+                    failed(name, index, exc)
+        stats.update(completed=True, paired=stats['checked'] - stats['errors'], needs_repair=stats['errors'])
+        progress(total, total, '完成', stats)
 
     def _root(self, folder_name, kind):
         root = self.storage.image_folder(folder_name) if kind == 'image' else self.storage.livephoto_folder(folder_name)
