@@ -147,42 +147,6 @@
     }
 }
 
-/* Narrow phones keep four source filters reachable without tiny tap zones or
-   a horizontal page overflow. Wider touch screens retain the single-row bar. */
-@media (any-pointer: coarse) and (max-width: 420px) {
-    .shell.compact-layout .topbar {
-        display: grid;
-        grid-template-columns: 44px minmax(0, 1fr) auto;
-        gap: 4px 6px;
-    }
-
-    .shell.compact-layout .topbar :is(.topbar-left, .topbar-copy, .topbar-title-row) {
-        display: contents;
-    }
-
-    .shell.compact-layout .topbar .mobile-nav-trigger {
-        grid-column: 1;
-        grid-row: 1;
-    }
-
-    .shell.compact-layout .topbar h2 {
-        grid-column: 2;
-        grid-row: 1;
-        max-width: none;
-    }
-
-    .shell.compact-layout .topbar .topbar-actions {
-        grid-column: 3;
-        grid-row: 1;
-    }
-
-    .shell.compact-layout .topbar .source-kind-switch {
-        grid-column: 1 / -1;
-        grid-row: 2;
-        width: 100%;
-    }
-}
-
 /* Touch browsers can retain :hover after a tap. Do not leave content lifted
    or enlarged after scrolling back from its detail view. */
 @media (hover: none) {

@@ -9,6 +9,7 @@ docker_app/**/__pycache__/
 docker_app/dist/
 dist/
 .build-cache/
+docker_app/rust/**/target/
 docker_app/review/
 docker_app/tests/
 test/

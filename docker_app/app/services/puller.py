@@ -33,6 +33,7 @@ from app.services.legacy_bridge import (
     safe_filename,
 )
 from app.services.media_indexer import MediaIndexer
+from app.services.memory_reclaim import main_heap
 from app.services.livephoto import LivePhotoError
 from app.services.livephoto_recovery import LivePhotoRecovery
 from app.services.storage import ReferenceSnapshotChanged, StorageService
@@ -2958,6 +2959,7 @@ class PullManager:
         aged_rank = max(0.0, task.rank - (time.monotonic() - task.queued_monotonic) / 30)
         return aged_rank, task.queue_id
 
+    @main_heap.job()
     def _worker_entry(self, target, args, epoch: int) -> None:
         # Linux niceness applies to this worker thread and its subprocesses,
         # leaving the ASGI event loop and request pool at normal priority.

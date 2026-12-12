@@ -74,6 +74,7 @@ tmp/
 *.sha256
 docker_app/dist/
 docker_app/review/
+docker_app/rust/**/target/
 
 # Local audit/report artifacts
 docs/motion-audit/

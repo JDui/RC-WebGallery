@@ -44,6 +44,7 @@ from app.services.xhs.covers import migrate_video_covers
 from app.services.site_mirrors import migrate_site_mirrors
 from app.services.immich_stacks import start_immich_stacks
 from app.services.immich_cache import ImmichCache
+from app.services.memory_reclaim import main_heap
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -133,6 +134,7 @@ async def lifespan(app: FastAPI):
     with storage_instance_lock(config.config_dir):
         ensure_config(config.config_dir)
         stop_stacks = None
+        stop_reclaim = None
         try:
             db.init()
             immich_cache.load(pull_manager)
@@ -153,8 +155,11 @@ async def lifespan(app: FastAPI):
                 stop_stacks = start_immich_stacks(
                     config, lambda: data_upgrade.blocked or pull_manager.status().get("running")
                     or site_syncer.status().get("running"))
+                stop_reclaim = main_heap.start(task_priority.idle_for)
             yield
         finally:
+            if stop_reclaim:
+                stop_reclaim()
             if stop_stacks:
                 stop_stacks()
             try:
@@ -310,6 +315,7 @@ def health() -> dict[str, Any]:
         "sidebar_counts": db.get_sidebar_count_cache(),
         "gallery_index": status['gallery_index'],
         "task_priority": task_priority.snapshot(),
+        "main_memory": main_heap.snapshot(),
     }
 
 

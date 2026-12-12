@@ -60,7 +60,17 @@
     tooltip.style.top = `${top}px`;
   };
 
-  const targetFor = (event) => event.target?.closest?.("[data-tooltip]");
+  // A tap activates the action. Only an explicit help button opens a touch tooltip.
+  let touch = false;
+  document.addEventListener("pointerdown", event => {
+    touch = event.pointerType === "touch";
+    if (touch && !tooltip.contains(event.target)) hide();
+  }, true);
+  document.addEventListener("keydown", () => { touch = false; }, true);
+  const targetFor = (event) => {
+    const target = event.target?.closest?.("[data-tooltip]");
+    return (event.pointerType === "touch" || touch) && !target?.classList.contains("help-button") ? null : target;
+  };
   const deferHide = (relatedTarget) => {
     if (anchor?.contains(relatedTarget) || tooltip.contains(relatedTarget)) return;
     hideTimer = setTimeout(hide, 100);

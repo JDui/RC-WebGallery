@@ -297,7 +297,7 @@ def test_duplicate_admission_does_not_decode_files_or_start_sync_scan(monkeypatc
     import importlib
     main = importlib.import_module('app.main')
     duplicates = Mock()
-    duplicates.action_summary.return_value = {'cache_generation': 'generation-a', 'cleanup_target_count': 10000}
+    duplicates.action_summary.return_value = {'cache_generation': 'cache-b', 'action_revision': 'generation-a', 'cleanup_target_count': 10000}
     duplicates.group_member.return_value = {'can_keep_only': True}
     duplicates.resolve_plan.side_effect = AssertionError('admission must not decode originals')
     duplicates.cleanup_plan.side_effect = AssertionError('admission must not load all targets')

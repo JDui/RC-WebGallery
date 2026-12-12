@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, nullcontext
 import re
 from io import BytesIO
 import json
@@ -26,7 +26,7 @@ def _identity(stat):
     return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
 
 
-def _thumbnail(client, base, remote, size="thumbnail"):
+def _thumbnail(client, base, remote, size="thumbnail", *, verify_pixels=True):
     # Never forward the key through a redirect, or relay arbitrary upstream content.
     with client.get(f"{base}/assets/{UUID(remote)}/thumbnail", params={"size": size},
                     stream=True, allow_redirects=False, timeout=(3, 10)) as response:
@@ -34,19 +34,32 @@ def _thumbnail(client, base, remote, size="thumbnail"):
             raise ImmichError("Immich 拒绝读取缩略图，请检查密钥和 asset.view 权限")
         if response.status_code != 200:
             return None
-        data = bytearray()
-        for chunk in response.iter_content(65536):
-            data.extend(chunk)
-            if len(data) > (16 if size == "preview" else 8) * 1024 * 1024:
-                return None
-        try:
-            with Image.open(BytesIO(data)) as image:
-                if image.format not in ("JPEG", "WEBP", "PNG", "AVIF") or image.width * image.height > 16000000:
+        limit = (16 if size == "preview" else 8) * 1024 * 1024
+        with BytesIO() as buffer:
+            for chunk in response.iter_content(65536):
+                if buffer.tell() + len(chunk) > limit:
                     return None
-                image.load()
-                return bytes(data), Image.MIME[image.format]
-        except (OSError, ValueError, KeyError, Image.DecompressionBombError):
-            return None
+                buffer.write(chunk)
+            # getvalue shares the backing allocation in CPython. Keep the encoded
+            # bytes for the response, never a second copy of the full pixel plane.
+            data = buffer.getvalue()
+            try:
+                with Image.open(buffer, formats=("JPEG", "PNG", "WEBP", "AVIF")) as image:
+                    if image.width * image.height > 16000000:
+                        return None
+                    mime = Image.MIME[image.format]
+                    if verify_pixels:
+                        # Activation and every destructive cleanup require a real decode.
+                        image.load()
+                    elif image.format == "JPEG" and not data.endswith(b"\xff\xd9"):
+                        return None
+                    elif image.format == "WEBP" and int.from_bytes(data[4:8], "little") + 8 != len(data):
+                        return None
+                    elif image.format == "PNG":
+                        image.verify()
+                    return data, mime
+            except (OSError, SyntaxError, ValueError, KeyError, Image.DecompressionBombError):
+                return None
 
 
 class ImmichCache:
@@ -64,6 +77,7 @@ class ImmichCache:
         self._failed = {}
         self._transfer_lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(6)
+        self._preview_slots = threading.BoundedSemaphore(2)
         from app.services.immich_sync import ImmichSync
         self.sync = ImmichSync(self)
 
@@ -175,8 +189,10 @@ class ImmichCache:
         if not owner:
             return job.result()
         try:
-            with self._slots:
-                data = _thumbnail(client, base, remote, size)
+            # Acquire the stricter limit first so large previews cannot starve tiles.
+            large = self._preview_slots if size == "preview" else nullcontext()
+            with large, self._slots:
+                data = _thumbnail(client, base, remote, size, verify_pixels=False)
             if not data:
                 with self._transfer_lock:
                     if len(self._failed) >= 512:
@@ -201,19 +217,19 @@ class ImmichCache:
         if not self.enabled or self.source != self.state.get("source"):
             return payload
         targets = {}
-        def collect(node):
+        # Avoid a recursive closure retaining the response graph until cyclic GC.
+        pending = [payload]
+        while pending:
+            node = pending.pop()
             if isinstance(node, list):
-                for item in node:
-                    collect(item)
+                pending.extend(node)
             elif isinstance(node, dict):
                 url = node.get("url")
                 if (isinstance(url, str) and url.startswith("/storage/data/") and
                         str(node.get("small_thumb_url", "")).startswith("/api/gallery/immich/")):
                     targets.setdefault(url.removeprefix("/storage/"), []).append(node)
                 else:
-                    for value in node.values():
-                        collect(value)
-        collect(payload)
+                    pending.extend(value for value in node.values() if isinstance(value, (list, dict)))
         if not targets:
             return payload
         try:
@@ -452,6 +468,7 @@ class ImmichCache:
                     if not items or int(assets["nextPage"]) != page + 1:
                         raise ValueError
                     page += 1
+                    del assets, items
                 except (TypeError, ValueError, KeyError, AttributeError):
                     raise ImmichError("Immich 返回了无效的索引或分页信息") from None
 

@@ -83,19 +83,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.27 为 Immich 自动堆叠加入 Rust 流式处理，并优化任务调度与内存回收。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.26-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.27-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.26_amd64.tar zzs-bili-gallery:12.26-amd64
+docker save -o dist/zzs-bili-gallery_v12.27_amd64.tar zzs-bili-gallery:12.27-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.26_amd64.tar
-docker image inspect zzs-bili-gallery:12.26-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.27_amd64.tar
+docker image inspect zzs-bili-gallery:12.27-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -123,7 +123,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.26_amd64.tar
+docker load -i zzs-bili-gallery_v12.27_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -183,7 +183,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.26-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.27-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -193,7 +193,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.26"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.26-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.26_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.27"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.27-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.27_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -231,7 +231,7 @@ Immich 按路径收录文件。保留 `/zzs/sites`、`/zzs/images` 和实况目�
 | 高清优先 | 可见卡片和详情优先高清预览 | 优先预览，按需加载原图 |
 | 原图优先 | 与高清优先相同 | 打开当前图片就加载原文件 |
 
-Immich 提供 [ThumbHash](https://github.com/evanw/thumbhash) 时，可见图片在加载前显示低分辨率占位。旧索引可通过“重新检测”补齐。ZZS 会合并同一图片同一档位的并发请求，每个服务进程最多同时读取 6 个预览资源。某一档缺失时尝试另一档，20 秒内跳过缺失档位。两档都不可用、匹配失效或 Immich 连接失败时，可能直接读取本地原图或已有视频封面，节省流量模式也可能产生原图流量。
+Immich 提供 [ThumbHash](https://github.com/evanw/thumbhash) 时，可见图片在加载前显示低分辨率占位。旧索引可通过“重新检测”补齐。ZZS 会合并同一图片同一档位的并发请求，每个服务进程最多同时读取 6 个预览资源，其中高清预览最多 2 个。普通浏览检查编码格式、尺寸和部分文件结构，避免在服务端展开整幅像素。启用和卸载本地缩略图前仍进行完整解码。某一档缺失时尝试另一档，20 秒内跳过缺失档位。两档都不可用、匹配失效或 Immich 连接失败时，可能直接读取本地原图或已有视频封面，节省流量模式也可能产生原图流量。
 
 启用期间，图库和详情通过 ZZS 后端读取 Immich 缩略图，不在 ZZS 保存图片副本，也不生成本地图库缩略图。私有文件 `config/immich-cache.sqlite3` 保存开关、路径映射、占位图编码、检测结果和清理清单。原图查看、视频播放及配对仍使用项目原文件。点击“关闭并补建”后，ZZS 复用现有缩略图并补齐缺失项，完成后切回本地。请先预留磁盘空间。
 
@@ -250,6 +250,18 @@ Immich 提供 [ThumbHash](https://github.com/evanw/thumbhash) 时，可见图片
 启动后及每 6 小时读取 Immich 查重组和已有堆叠。只在指定库、同一来源类别内逐字节核对普通站点图片、B 站图片、小红书图片及小红书独立短视频。相同文件通过硬链接共享空间，未堆叠的相同条目自动堆叠。保留各自的文件名、来源、标签和相册关系，不删除资产。跳过实况配对、已编辑、已归档和离线条目。不会拆开或改组已有堆叠。如需手动取消自动堆叠并长期分开显示，先关闭自动处理。
 
 最近一次检查结果保存在 `config/immich-stacks.json`。任务依赖 Immich 完成扫描和查重，未被 Immich 分组的跨帖图片不会自动处理。不同编码、裁剪或分辨率的相似图不自动合并。请避免通过任一路径原地修改共享文件。
+
+在 Docker 镜像中，`immich-stream` 使用 Rust 逐组读取两个未分页接口，剔除与匹配无关的 EXIF 等字段。只有两份响应都完整解析后才开始比对。临时文件仅保存必要字段，任务结束后关闭并删除。已堆叠 ID 与站点硬链接清单使用临时 SQLite 数据库。请给容器临时目录预留空间。源码环境未安装该程序时自动使用 Python 逐组读取。
+
+## 服务端内存
+
+Linux 主进程在支持 `malloc_trim` 时启用空闲回收。前台请求和后台任务结束并空闲至少 60 秒、匿名常驻内存达到 96 MiB 时，尝试清理循环引用并将空闲堆页归还系统。每 15 秒检查一次，两次回收至少间隔 120 秒。后续需要比上次回收后的低点增长至少 12 MiB 才会重试。定时回收站检查期间暂停回收。运行中的业务对象会保留。
+
+`/api/health` 的 `main_memory` 字段报告主进程常驻内存、匿名常驻内存、历史峰值和最近一次回收前后的匿名内存，单位为 KiB。容器还包括其他进程与文件缓存，数值可能不同。回收阈值不限制最大占用，实际可归还量取决于当时仍在使用的内存。
+
+## 手机浏览
+
+左上角菜单可打开图库、搜索、收藏、任务和设置。手机竖屏顶部可直接切换内容来源。点“筛选”后，可按月份和来源缩小范围。在设置顶部下拉菜单切换分组，右侧按钮保存当前设置。Immich 的连接配置仍在“界面与媒体”内单独保存。
 
 ## 小红书个人点赞
 

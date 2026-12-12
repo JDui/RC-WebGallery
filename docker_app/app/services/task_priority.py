@@ -90,6 +90,7 @@ class TaskPriorityCoordinator:
     def __init__(self, *, max_yield_seconds: float = 0.05) -> None:
         self._condition = threading.Condition()
         self._active_foreground = 0
+        self._last_foreground = time.monotonic()
         self._waiting_background = 0
         self._background_wait_count = 0
         self._background_wait_seconds = 0.0
@@ -115,7 +116,12 @@ class TaskPriorityCoordinator:
     def _leave_foreground(self) -> None:
         with self._condition:
             self._active_foreground = max(0, self._active_foreground - 1)
+            self._last_foreground = time.monotonic()
             self._condition.notify_all()
+
+    def idle_for(self, seconds: float) -> bool:
+        with self._condition:
+            return not self._active_foreground and time.monotonic() - self._last_foreground >= seconds
 
     def background_checkpoint(self) -> float:
         # Interactive handlers occasionally use helpers shared with background

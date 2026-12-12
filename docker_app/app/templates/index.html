@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-immich-8' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-10' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>{{ app_title }}</title>
@@ -176,14 +176,6 @@
             </div>
         </aside>
 
-        <nav class="rc-dock" x-show="compactViewport && !sidebarDrawerOpen" x-cloak aria-label="快捷导航">
-            <template x-for="link in [{id:'all',label:'图库'},{id:'search',label:'搜索'},{id:'favorites',label:'收藏'},{id:'tasks',label:'任务'},{id:'settings',label:'设置'}]" :key="link.id">
-                <button type="button" :aria-current="(currentView === 'gallery' ? category === link.id || (link.id === 'all' && ['livephoto','video'].includes(category)) : currentView === link.id) ? 'page' : null"
-                    @click="link.id === 'settings' ? openSettings() : link.id === 'tasks' ? openTasks() : openGallery(link.id)">
-                    <svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + link.id"></use></svg><span x-text="link.label"></span>
-                </button>
-            </template>
-        </nav>
         <main class="workspace" x-ref="workspace">
             <header class="topbar" x-ref="topbar" :class="{ compact: headerCompact }">
                 <div class="topbar-left">
@@ -193,7 +185,14 @@
                     </button>
                     <div class="topbar-copy">
                         <div class="topbar-title-row">
-                            <h2 x-text="currentSectionTitle()"></h2>
+                            <h2 x-text="currentSectionTitle()" x-show="!compactViewport || currentView !== 'settings'"></h2>
+                            <template x-if="compactViewport && currentView === 'settings'">
+                                <select class="ui-field compact-settings-section" aria-label="设置分组" :value="settingsGroup" @change="setSettingsGroup($event.target.value)">
+                                    <template x-for="group in settingsSections" :key="group.key">
+                                        <option :value="group.key" :selected="settingsGroup === group.key" x-text="'设置 · ' + group.label"></option>
+                                    </template>
+                                </select>
+                            </template>
                             <select class="rc-source-select ui-field" x-show="showGallerySourceKindSwitch()" :value="sourceKind" @change="setSourceKind($event.target.value)" aria-label="筛选内容来源" x-cloak>
                                 <template x-for="option in sourceKindOptions" :key="option.key">
                                     <option :value="option.key" :selected="option.key === sourceKind" x-text="option.key === 'all' ? '全部来源' : option.label"></option>
@@ -227,7 +226,10 @@
                         <span class="status-dot" :class="{ running: pullStatus.running }"></span>
                         <span x-text="pullStatus.message || '空闲'"></span>
                     </div>
-                    <button type="button" class="secondary-button" data-testid="topbar-subscriptions" x-show="currentView !== 'subscriptions'" @click="openSubscriptions('overview')" aria-label="订阅管理"><svg class="nav-icon" aria-hidden="true"><use href="#icon-subscriptions"></use></svg><span>订阅</span></button>
+                    <button type="button" class="secondary-button" data-testid="topbar-subscriptions" x-show="currentView !== 'subscriptions' && !(compactViewport && currentView === 'settings')" @click="openSubscriptions('overview')" aria-label="订阅管理"><svg class="nav-icon" aria-hidden="true"><use href="#icon-subscriptions"></use></svg><span>订阅</span></button>
+                    <template x-if="compactViewport && currentView === 'settings'">
+                        <button type="button" class="primary-button compact-settings-save" :disabled="!lazyLoaded.settings || settingsSaving || !settingsDirty()" @click="saveSettings()" x-text="settingsSaveLabel()" aria-live="polite"></button>
+                    </template>
                     <button type="button" class="secondary-button" data-testid="topbar-pull-all" x-show="currentView === 'subscriptions'" :disabled="allSubscriptionsPullPending" @click="pullAllSubscriptions()" x-text="allSubscriptionsPullPending ? '提交中…' : '拉取全部'" x-cloak></button>
                 </div>
             </header>
@@ -274,7 +276,7 @@
                                 </select>
                             </label>
                         </div>
-                        <button class="secondary-button time-filter-toggle" :class="{ 'is-on': timeFilterActive() }" @click="toggleTimeFilter()" :data-tooltip="timeFilterActive() ? '已限定时间范围，点击调整或清空' : '按时间范围筛选图库'" :aria-expanded="timeFilterOpen"><svg class="nav-icon" aria-hidden="true"><use href="#icon-filter"></use></svg><span x-text="timeFilterOpen ? '收起筛选' : (timeFilterActive() ? `筛选 · ${timeFilterSummary()}` : '筛选')"></span></button>
+                        <button class="secondary-button time-filter-toggle" :class="{ 'is-on': timeFilterActive() }" @click="toggleTimeFilter()" :aria-label="timeFilterActive() ? '筛选 · ' + timeFilterSummary() : '时间与来源筛选'" :data-tooltip="compactViewport ? null : timeFilterActive() ? '已限定时间范围，点击调整或清空' : '按时间范围筛选图库'" :aria-expanded="timeFilterOpen"><svg class="nav-icon" aria-hidden="true"><use href="#icon-filter"></use></svg><span x-text="compactViewport ? (timeFilterOpen ? '收起' : '筛选') : timeFilterOpen ? '收起筛选' : (timeFilterActive() ? `筛选 · ${timeFilterSummary()}` : '筛选')"></span></button>
                     </div>
                 </div>
                 <div class="gallery-pull-hint" role="status" :aria-hidden="randomPullVisualProgress() === 0" x-show="mobileRandomRefresh() && randomModeActive()" x-cloak>
@@ -287,9 +289,23 @@
                     <div class="time-filter-copy">
                         <p>时间与来源</p>
                         <strong x-text="timeFilterSummary()"></strong>
-                        <button type="button" class="help-button" aria-label="时间范围操作说明" data-tooltip="滚轮平移范围，拖动左右端调节起止月份；Shift 加滚轮调整结束月份。">?</button>
+                        <button type="button" class="help-button" aria-label="时间范围操作说明" :data-tooltip="compactViewport ? '选择起止月份或勾选来源，结果自动更新。' : '滚轮平移范围，拖动左右端调节起止月份。按住 Shift 滚动可调整结束月份。'">?</button>
                     </div>
-                    <div class="time-filter-control" @wheel.prevent="timeFilterWheel($event)">
+                    <template x-if="compactViewport && timeFilterOpen && availableMonths().length">
+                        <div class="compact-months">
+                            <template x-for="field in ['startIndex','endIndex']" :key="field">
+                                <label>
+                                    <span x-text="field === 'startIndex' ? '起始月份' : '结束月份'"></span>
+                                    <select class="ui-field" :value="timeFilterDraft[field]" @change="selectFilterMonth(field, $event.target.value)">
+                                        <template x-for="(month,index) in availableMonths()" :key="month">
+                                            <option :value="index" :selected="timeFilterDraft[field] === index" x-text="month"></option>
+                                        </template>
+                                    </select>
+                                </label>
+                            </template>
+                        </div>
+                    </template>
+                    <div class="time-filter-control" x-show="!compactViewport" @wheel.prevent="timeFilterWheel($event)">
                         <div class="time-filter-years">
                             <template x-for="mark in timeFilterYearMarks()" :key="mark.year">
                                 <span class="time-filter-year" :style="mark.style" x-text="mark.year"></span>
@@ -952,13 +968,13 @@
                     <span role="alert" x-show="panelErrors.settings" x-text="panelErrors.settings"></span>
                     <button type="button" class="secondary-button" x-show="panelErrors.settings && !panelLoading.settings" @click="loadSettings().catch(() => {})">重试</button>
                 </div>
-                <div class="settings-save-bar">
+                <div class="settings-save-bar" x-show="!compactViewport">
                     <nav class="settings-groups" aria-label="设置分组">
-                        <template x-for="group in [{key:'sync',name:'同步',label:'同步与来源'},{key:'network',name:'网络',label:'网络与内网访问'},{key:'filter',name:'过滤',label:'过滤与重复'},{key:'media',name:'界面',label:'界面与媒体'},{key:'account',name:'账号',label:'账号'},{key:'maintenance',name:'维护',label:'维护与清理'}]" :key="group.key">
+                        <template x-for="group in settingsSections" :key="group.key">
                             <button class="chip-button" :aria-label="group.label" :data-tooltip="group.label" :aria-pressed="settingsGroup === group.key" :class="{active:settingsGroup === group.key}" @click="setSettingsGroup(group.key)" x-text="group.name"></button>
                         </template>
                     </nav>
-                    <span class="settings-save-state" role="status" x-text="!lazyLoaded.settings ? (panelErrors.settings ? '加载失败' : '加载中…') : settingsSaving ? '保存中…' : settingsDirty() ? '未保存' : '已保存'"></span>
+                    <span class="settings-save-state" role="status" x-text="settingsSaveLabel(true)"></span>
                     <button class="primary-button" :disabled="!lazyLoaded.settings || settingsSaving || !settingsDirty()" @click="saveSettings()">保存</button>
                 </div>
                 <p class="settings-error" role="alert" x-show="settingsError" x-text="settingsError"></p>

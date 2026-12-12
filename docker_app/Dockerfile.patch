@@ -1,5 +1,13 @@
 # Patch package: reuse the installed browser/media runtime from v12.10.
 # The resulting docker-save archive includes its base layers and loads alone.
 ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.10-amd64
+# Project only the fields used by automatic Immich stacking. Keep cargo and
+# build dependencies out of the Python/browser runtime.
+FROM rust:1.91-slim-bookworm AS immich-stream
+WORKDIR /build
+COPY docker_app/rust/immich-stream/ ./
+RUN cargo build --release --locked
+
 FROM ${PATCH_BASE_IMAGE}
+COPY --from=immich-stream /build/target/release/immich-stream /opt/zzs/bin/immich-stream
 COPY docker_app /opt/zzs/docker_app

@@ -46,6 +46,13 @@ COPY --from=novnc-assets /novnc/usr/share/novnc /novnc
 RUN npx --yes esbuild@0.25.0 /novnc/core/rfb.js --bundle --format=iife \
     --global-name=NoVNC --target=es2020 --minify --outfile=/novnc/rfb.bundle.js
 
+# Project only the fields used by automatic Immich stacking. Keep cargo and
+# build dependencies out of the Python/browser runtime.
+FROM rust:1.91-slim-bookworm AS immich-stream
+WORKDIR /build
+COPY docker_app/rust/immich-stream/ ./
+RUN cargo build --release --locked
+
 # Compile for the target architecture and the same libc as the runtime. The
 # compiler is not shipped in the final image; Python remains a safe fallback.
 FROM python:3.12-slim-bookworm AS duplicate-native
@@ -107,6 +114,7 @@ RUN mkdir -p /storage/config /storage/data /workspace /workspace/LivePhoto
 
 COPY docker_app /opt/zzs/docker_app
 COPY --from=duplicate-native /duplicate-index-worker /opt/zzs/bin/duplicate-index-worker
+COPY --from=immich-stream /build/target/release/immich-stream /opt/zzs/bin/immich-stream
 RUN mkdir -p /opt/zzs/bin \
     && printf '#!/bin/sh\nexec python -m app.sidecars.media_worker "$@"\n' > /opt/zzs/bin/media-worker \
     && printf '#!/bin/sh\nexec python -m app.sidecars.indexer "$@"\n' > /opt/zzs/bin/indexer \

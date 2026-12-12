@@ -10,6 +10,7 @@ import time
 from uuid import UUID, uuid4
 
 from app.services.immich_cache import ImmichError, _identity
+from app.services.memory_reclaim import main_heap
 from app.services.utils import now_iso
 
 
@@ -91,6 +92,8 @@ class ImmichSync:
         if not self.cache.enabled or self.cache.source != self.cache.state.get("source"):
             raise ImmichError("图库配置已改变，请核对原外部库后重新检测")
 
+    # A short one-minute trash poll must not postpone idle reclamation forever.
+    @main_heap.job(settle=False)
     def refresh(self, action):
         cache = self.cache
         with cache.lock, closing(sqlite3.connect(cache.path)) as conn:

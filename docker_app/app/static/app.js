@@ -301,6 +301,7 @@ function galleryApp(initialSettings = {}) {
     searchResultCount: null,
     searchResultSignature: "",
     settingsGroup: "sync",
+    settingsSections: [{key:'sync',name:'同步',label:'同步与来源'},{key:'network',name:'网络',label:'网络与内网访问'},{key:'filter',name:'过滤',label:'过滤与重复'},{key:'media',name:'界面',label:'界面与媒体'},{key:'account',name:'账号',label:'账号'},{key:'maintenance',name:'维护',label:'维护与清理'}],
     settingsBaseline: "",
     settingsSaving: false,
     settingsError: "",
@@ -2549,6 +2550,13 @@ function galleryApp(initialSettings = {}) {
     settingsFingerprint() {
       const {auth, intranet_config_error, ...values} = this.settings || {};
       return JSON.stringify([values, this.keywordText]);
+    },
+
+    settingsSaveLabel(status = false) {
+      if (!this.lazyLoaded.settings) return this.panelErrors.settings ? "加载失败" : "加载中…";
+      if (this.settingsSaving) return "保存中…";
+      if (!this.settingsDirty()) return "已保存";
+      return status ? "未保存" : "保存";
     },
 
     settingsDirty() {
@@ -6295,11 +6303,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     availableMonths() {
-      const months = [];
-      Object.values(this.meta.years || {}).forEach((group) => {
-        group.forEach((month) => months.push(month));
-      });
-      return months;
+      // The metadata endpoint returns descending months, while year keys may
+      // enumerate in ascending order. Both controls need one chronological scale.
+      return Object.values(this.meta.years || {}).flat()
+        .filter(month => /^\d{4}-(0[1-9]|1[0-2])$/.test(month)).sort();
     },
 
     currentMonthLabel(month) {
@@ -6360,6 +6367,16 @@ function galleryApp(initialSettings = {}) {
       this.timeFilterDraft = { startIndex, endIndex };
     },
 
+    selectFilterMonth(field, value) {
+      const index = Number(value);
+      if (!Number.isInteger(index) || index < 0 || index >= this.availableMonths().length) return;
+      const { startIndex, endIndex } = this.timeFilterDraft;
+      this.timeFilterDraft = field === "startIndex"
+        ? { startIndex: index, endIndex: Math.max(endIndex, index) }
+        : { startIndex: Math.min(startIndex, index), endIndex: index };
+      this.commitTimeFilter();
+    },
+
     timeFilterHandleStyle(handle) {
       const months = this.availableMonths();
       const total = Math.max(months.length - 1, 1);
@@ -6395,13 +6412,10 @@ function galleryApp(initialSettings = {}) {
     timeFilterYearMarks() {
       const months = this.availableMonths();
       const total = Math.max(months.length - 1, 1);
-      const entries = Object.keys(this.meta.years || {}).map((year) => {
-        const firstMonth = (this.meta.years[year] || [])[0];
-        const index = Math.max(months.indexOf(firstMonth), 0);
-        return {
-          year,
-          progress: index / total,
-        };
+      const entries = [];
+      months.forEach((month, index) => {
+        const year = month.slice(0, 4);
+        if (entries.at(-1)?.year !== year) entries.push({ year, progress: index / total });
       });
       const filtered = [];
       let lastProgress = -1;

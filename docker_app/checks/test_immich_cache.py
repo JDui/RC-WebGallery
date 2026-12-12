@@ -437,3 +437,76 @@ def test_discover_connection_by_original_path(gallery, locations):
         assert {(m["library"], m["root"]) for m in result["matches"]} == set(candidates)
         assert cache.connection.public() == reopened.connection.public() == previous
         assert reopened.connection.read_key() == "prior-key"
+
+
+def test_browse_avoids_jpeg_decode_but_cleanup_requires_pixels(monkeypatch):
+    from PIL import JpegImagePlugin
+    from app.services.immich_cache import _thumbnail
+
+    encoded = BytesIO()
+    Image.new("RGB", (2048, 1536), "red").save(encoded, "JPEG")
+    data = encoded.getvalue()
+    client = Mock()
+    client.get.side_effect = lambda *a, **kw: nullcontext(
+        Mock(status_code=200, iter_content=lambda size: (data,)))
+    load = Mock(side_effect=OSError("pixel decode failed"))
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", load)
+    args = client, "https://immich.invalid", str(uuid4())
+    assert _thumbnail(*args, verify_pixels=False) == (data, "image/jpeg")
+    load.assert_not_called()
+    assert _thumbnail(*args) is None
+    load.assert_called_once()
+    data = data[:-8]
+    assert _thumbnail(*args, verify_pixels=False) is None
+
+
+def test_streaming_groups_validate_final_page_before_use(monkeypatch, tmp_path):
+    import json
+    import threading
+    from app.services import immich_stream
+
+    monkeypatch.setattr(immich_stream, "_WORKER", tmp_path / "no-worker")
+    asset = {"id": "a", "originalPath": "/zzs/图库/a.jpg", "isOffline": True,
+             "livePhotoVideoId": "motion"}
+    data = json.dumps([{"assets": [{**asset, "exifInfo": {"ignored": 1}}]},
+                       {"assets": []}], ensure_ascii=False).encode()
+    client = Mock()
+    client.get.side_effect = lambda *a, **kw: nullcontext(Mock(
+        status_code=200, iter_content=lambda size: (body[i:i+1] for i in range(len(body)))))
+    body = data
+    with immich_stream.group_stream(client, "https://immich.invalid/stacks", threading.Event()) as rows:
+        assert list(rows) == [{"assets": [asset]}, {"assets": []}]
+    for body in (data[:-1], data + b"{}", b"[{},]", b'[{"assets":[]},]', b'[{"assets":[{}]}]'):
+        with pytest.raises(ValueError):
+            with immich_stream.group_stream(client, "https://immich.invalid/stacks", threading.Event()):
+                pytest.fail("invalid stream was exposed to reconciliation")
+
+
+def test_idle_release_only_after_growth_and_quiet_window(monkeypatch):
+    from app.services import memory_reclaim as mem
+
+    now = [0]
+    heap_kib = [150 * 1024]
+    monkeypatch.setattr(mem.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(mem, "_usage", lambda: {"anonymous_kib": heap_kib[0]})
+    collect = Mock()
+    monkeypatch.setattr(mem.gc, "collect", collect)
+    heap = mem.IdleReclaimer()
+    heap._trim = Mock(side_effect=lambda _: heap_kib.__setitem__(0, 110 * 1024))
+    with heap.job():
+        now[0] = 90
+        heap.check(lambda seconds: True)
+    now[0] = 149
+    heap.check(lambda seconds: True)
+    now[0] = 150
+    heap.check(lambda seconds: False)
+    collect.assert_not_called()
+    heap.check(lambda seconds: True)
+    heap._trim.assert_called_once_with(0)
+    assert heap.snapshot()["after_kib"] == 110 * 1024
+    now[0] = 360
+    heap.check(lambda seconds: True)
+    heap._trim.assert_called_once()
+    heap_kib[0] += 14 * 1024
+    heap.check(lambda seconds: True)
+    assert heap._trim.call_count == 2
