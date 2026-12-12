@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from app.services.immich_stacks import reconcile
 from app.services.site_mirrors import migrate_site_mirrors, publish_site_image
 from app.services.storage import StorageService
 
@@ -99,3 +100,41 @@ def test_publish_links_or_copies_across_devices(tmp_path):
         publish_site_image(source, copied)
     assert not copied.samefile(source)
     assert copied.read_bytes() == source.read_bytes()
+
+
+def _immich_image(data, name, content=b'original', **fields):
+    rel = f'sites/news/2026-12-12/{name}/photo.jpg'
+    path = data / rel
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    asset = dict(id=name, libraryId='gallery', visibility='timeline', type='IMAGE',
+                 originalPath=f'/zzs/{rel}')
+    return path, {**asset, **fields}
+
+
+def test_immich_stack_rebinds_gallery_mirror_only_once(tmp_path):
+    first, a = _immich_image(tmp_path, 'a', isFavorite=True)
+    second, b = _immich_image(tmp_path, 'b')
+    mirror = tmp_path / 'images/site_7_42_news/001__photo.jpg'
+    mirror.parent.mkdir(parents=True)
+    mirror.hardlink_to(second)
+    groups = [{'assets': [b, a]}]
+    created = []
+    result = reconcile(tmp_path, 'gallery', groups, [], created.append)
+    assert created == [['a', 'b']]
+    assert result['saved_bytes'] == len(b'original')
+    assert first.samefile(second) and first.samefile(mirror)
+    reconcile(tmp_path, 'gallery', groups, groups, created.append)
+    assert created == [['a', 'b']]
+
+
+def test_immich_excludes_live_photos_other_libraries_and_different_bytes(tmp_path):
+    first, a = _immich_image(tmp_path, 'a')
+    live, b = _immich_image(tmp_path, 'b', livePhotoVideoId='motion')
+    external, c = _immich_image(tmp_path, 'c', libraryId='other')
+    different, d = _immich_image(tmp_path, 'd', content=b'Original')
+    created = []
+    reconcile(tmp_path, 'gallery', [{'assets': [a, b, c, d]}], [], created.append)
+    assert not created
+    assert all(path.stat().st_nlink == 1 for path in (first, live, external, different))
+    assert different.read_bytes() == b'Original'

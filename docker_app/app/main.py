@@ -42,6 +42,7 @@ from app.services.xhs.manager import XhsManager
 from app.services.xhs.archive import migrate_archive
 from app.services.xhs.covers import migrate_video_covers
 from app.services.site_mirrors import migrate_site_mirrors
+from app.services.immich_stacks import start_immich_stacks
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -128,6 +129,7 @@ async def lifespan(app: FastAPI):
     storage.ensure()
     with storage_instance_lock(config.config_dir):
         ensure_config(config.config_dir)
+        stop_stacks = None
         try:
             db.init()
             db.keep_hot()
@@ -144,8 +146,13 @@ async def lifespan(app: FastAPI):
             if not data_upgrade.blocked:
                 scheduler.start()
                 pull_manager.start_startup_sync()
+                stop_stacks = start_immich_stacks(
+                    config, lambda: data_upgrade.blocked or pull_manager.status().get("running")
+                    or site_syncer.status().get("running"))
             yield
         finally:
+            if stop_stacks:
+                stop_stacks()
             try:
                 scheduler.shutdown()
             finally:
