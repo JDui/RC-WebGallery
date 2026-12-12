@@ -84,7 +84,7 @@
       sizing?.unobserve?.(img);
       cards.delete(img);
       inView.delete(item);
-      img.removeEventListener("load", loaded);
+      img.removeEventListener("progressive-ready", loaded);
       img.style.removeProperty("background-image");
       base = current = "";
       thumbWidth = thumbHeight = 0;
@@ -97,7 +97,7 @@
         if (!managed(url)) return controller.setSource(url);
         base = small(url);
         cards.set(img, item);
-        img.addEventListener("load", loaded);
+        img.addEventListener("progressive-ready", loaded);
         if (exposure) exposure.observe(img); else inView.add(item);
         if (sizing) sizing.observe(img);
         start();

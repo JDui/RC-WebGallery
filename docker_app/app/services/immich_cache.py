@@ -19,6 +19,7 @@ from fastapi.responses import RedirectResponse, Response
 from PIL import Image
 
 from app.services.immich_settings import ImmichError, ImmichSettings, session
+from app.services.memory_reclaim import main_heap
 from app.services.utils import now_iso
 
 
@@ -27,6 +28,12 @@ def _identity(stat):
 
 
 def _thumbnail(client, base, remote, size="thumbnail", *, verify_pixels=True):
+    limit = (16 if size == "preview" else 8) * 1024 * 1024
+    with main_heap.download_buffer(limit):
+        return _read_thumbnail(client, base, remote, size, verify_pixels, limit)
+
+
+def _read_thumbnail(client, base, remote, size, verify_pixels, limit):
     # Never forward the key through a redirect, or relay arbitrary upstream content.
     with client.get(f"{base}/assets/{UUID(remote)}/thumbnail", params={"size": size},
                     stream=True, allow_redirects=False, timeout=(3, 10)) as response:
@@ -34,7 +41,6 @@ def _thumbnail(client, base, remote, size="thumbnail", *, verify_pixels=True):
             raise ImmichError("Immich 拒绝读取缩略图，请检查密钥和 asset.view 权限")
         if response.status_code != 200:
             return None
-        limit = (16 if size == "preview" else 8) * 1024 * 1024
         with BytesIO() as buffer:
             for chunk in response.iter_content(65536):
                 if buffer.tell() + len(chunk) > limit:

@@ -4064,13 +4064,13 @@ html.is-interacting .detail-card {
 }
 
 @keyframes viewer-fade-up {
-    from { transform: translate3d(0, 12px, 0); opacity: 0.8; }
-    to { transform: translate3d(0, 0, 0); opacity: 1; }
+    from { transform: translate3d(0, 12px, 0); }
+    to { transform: translate3d(0, 0, 0); }
 }
 
 @keyframes viewer-fade-down {
-    from { transform: translate3d(0, -12px, 0); opacity: 0.8; }
-    to { transform: translate3d(0, 0, 0); opacity: 1; }
+    from { transform: translate3d(0, -12px, 0); }
+    to { transform: translate3d(0, 0, 0); }
 }
 
 @keyframes deleted-card-flash {

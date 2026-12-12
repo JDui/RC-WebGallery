@@ -1,4 +1,4 @@
-"""Release free main-process heap pages after a burst, outside media requests."""
+"""Native allocator policy for the gallery process and its download buffers."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -40,8 +40,40 @@ def _libc_trim():
         return None
 
 
+class _Sample(ctypes.Structure):
+    _fields_ = [(key + "_kib", ctypes.c_uint64) for key in (
+        "rss", "anonymous", "peak_rss", "container", "container_anon",
+        "container_file", "container_inactive_file", "transfer_reserved", "transfer_budget",
+    )]
+
+    def as_dict(self):
+        return {key: getattr(self, key) for key, _ in self._fields_
+                if self.container_kib or not key.startswith("container")}
+
+
+def _load_native():
+    if sys.platform != "linux":
+        return None
+    try:
+        lib = ctypes.CDLL("/opt/zzs/bin/libzzs_heap.so")
+        u64, flag, byte = ctypes.c_uint64, ctypes.c_bool, ctypes.c_uint8
+        for name, args, result in (
+            ("zzs_init", (), None), ("zzs_sample", (), _Sample),
+            ("zzs_plan", (u64, flag), byte), ("zzs_trim", (byte,), u64),
+            ("zzs_reserve", (u64,), flag), ("zzs_release", (u64,), None),
+        ):
+            fn = getattr(lib, name)
+            fn.argtypes, fn.restype = args, result
+        return lib
+    except (OSError, AttributeError):
+        log.info("Native heap manager unavailable, using idle-only reclaim")
+        return None
+
+
 class IdleReclaimer:
-    def __init__(self):
+    def __init__(self, native=None):
+        self._native = native
+        self._buffers = threading.Condition()
         self._lock = threading.Lock()
         self._jobs = 0
         self._quiet_since = time.monotonic()
@@ -62,11 +94,50 @@ class IdleReclaimer:
                 if settle:
                     self._quiet_since = time.monotonic()
 
+    @contextmanager
+    def download_buffer(self, limit_bytes):
+        # Only the owner of a coalesced request takes a permit. Release on
+        # invalid upstream bytes, transport errors and cancellation as well.
+        native = self._native
+        if native is None:
+            yield
+            return
+        kib = (limit_bytes + 1023) // 1024
+        if not 0 < kib <= 16 * 1024:
+            raise ValueError("Unexpected thumbnail buffer limit")
+        with self._buffers:
+            self._buffers.wait_for(lambda: native.zzs_reserve(kib))
+        try:
+            yield
+        finally:
+            with self._buffers:
+                native.zzs_release(kib)
+                self._buffers.notify_all()
+
     def snapshot(self):
-        return {**_usage(), "trim_supported": self._trim is not None, **self._last}
+        if self._native is not None:
+            return {**self._native.zzs_sample().as_dict(), "backend": "rust",
+                    "trim_supported": True, **self._last}
+        return {**_usage(), "backend": "python", "trim_supported": self._trim is not None, **self._last}
+
+    def _check_native(self, foreground_idle, now):
+        with self._lock:
+            quiet = not self._jobs and now - self._quiet_since >= 20
+        before = self._native.zzs_sample().anonymous_kib
+        mode = self._native.zzs_plan(before, quiet and foreground_idle(20))
+        if not mode:
+            return
+        if mode == 2:
+            gc.collect()
+        after = self._native.zzs_trim(mode)
+        self._last = {"last_trim_epoch": int(time.time()), "before_kib": before,
+                      "after_kib": after, "last_mode": "idle" if mode == 2 else "active"}
+
 
     def check(self, foreground_idle):
         now = time.monotonic()
+        if self._native is not None:
+            return self._check_native(foreground_idle, now)
         if self._trim is None or (self._last_attempt is not None and now - self._last_attempt < 120):
             return
         with self._lock:
@@ -92,12 +163,14 @@ class IdleReclaimer:
         self._last = {"last_trim_epoch": int(time.time()), "before_kib": before, "after_kib": after}
 
     def start(self, foreground_idle):
-        if self._trim is None:
+        if self._native is not None:
+            self._native.zzs_init()
+        elif self._trim is None:
             return lambda: None
         stop = threading.Event()
 
         def run():
-            while not stop.wait(15):
+            while not stop.wait(10 if self._native is not None else 15):
                 try:
                     self.check(foreground_idle)
                 except Exception:
@@ -113,4 +186,4 @@ class IdleReclaimer:
         return shutdown
 
 
-main_heap = IdleReclaimer()
+main_heap = IdleReclaimer(_load_native())

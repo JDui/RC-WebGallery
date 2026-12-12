@@ -399,10 +399,13 @@ test('closing or changing the touch context clears a queued video direction', as
   }
 });
 
-test('gallery navigation opens only from its edge and controls never arm back', () => {
+test('gallery navigation works from the center and edge while controls never arm back', () => {
   const { app } = setup();
   app.startTouchBack(move(190, 400));
-  assert.equal(app.touchBackGesture, null);
+  assert.equal(app.touchBackGesture.layer, 'open-sidebar');
+  app.moveTouchBack(move(290, 402));
+  assert.equal(app.touchBackGesture.dragX, 100);
+  app.cancelTouchBack();
   app.startTouchBack(move(28, 400));
   assert.ok(app.touchBackGesture);
   app.cancelTouchBack();

@@ -48,7 +48,8 @@ test('old pixels survive fetching, overlap the decoded replacement, then retire'
   assert.equal(old.src,'tiny');
   const fade = h.animations.at(-1);
   assert.equal(fade.options.duration,260);
-  assert.deepEqual(fade.frames,[{opacity:0},{opacity:1}]);
+  assert.equal(h.image.style.opacity,undefined);
+  assert.deepEqual(fade.frames,[{opacity:1},{opacity:0}]);
   fade.onfinish();
   assert.equal(h.image.siblings.length,0);
   assert.equal(old.attrs['data-image-dirty'],'1');
@@ -271,7 +272,7 @@ test('a previously seen replacement still overlaps the old pixels smoothly', asy
 
 test('a failed animation API completes the replacement and never blocks later sources', async () => {
   const h=harness();await h.show('first');
-  h.image.animate=()=>{throw Error('animation unavailable');};
+  Object.getPrototypeOf(h.image).animate=()=>{throw Error('animation unavailable');};
   h.controller.setSource('second');await h.loaded('second');h.manager.flush();
   assert.equal(h.image.src,'second');assert.equal(h.image.siblings.length,0);
   assert.equal(h.image.style.opacity,undefined);assert.equal(h.image.style.willChange,undefined);

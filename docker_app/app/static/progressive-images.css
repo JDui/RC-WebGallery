@@ -8,9 +8,9 @@
     animation: none;
     transition: none;
 }
-.photo-collage-tile img.progressive-image-old,
-.asset-visual img.progressive-image-old,
-.detail-thumb img.progressive-image-old {
+.photo-collage-tile .progressive-image-old,
+.asset-visual .progressive-image-old,
+.detail-thumb .progressive-image-old {
     position: absolute;
     inset: 0;
     z-index: 1;
@@ -21,6 +21,7 @@
     transition: none;
     animation: none;
 }
+img[data-progressive-image]:not([src]) { color: transparent; font-size: 0; }
 .viewer-stage-image { transition: transform var(--duration-base) var(--ease-fluid), opacity 280ms ease-out; }
 .hover-preview-video { transition: opacity 180ms ease-out; }
 

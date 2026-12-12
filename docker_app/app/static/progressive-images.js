@@ -102,7 +102,7 @@
     const controllers = new Map();
     const exposure = env.IntersectionObserver ? new env.IntersectionObserver(entries => {
       for (const entry of entries) controllers.get(entry.target)?.setVisible(entry.isIntersecting);
-    }, {rootMargin: "100% 0px", threshold: 0}) : null;
+    }, {rootMargin: env.matchMedia?.("(max-width: 760px)").matches ? "60% 0px" : "100% 0px", threshold: 0}) : null;
     function attach(image, {transition = true} = {}) {
       let latest = "", committed = "", failed = "", epoch = 0, disposed = false, suspended = false, committing = false;
       let loading = false, pending = null, old = null, animation = null, finishTimer = null;
@@ -160,6 +160,13 @@
         }
         const previous = committed;
         let snapshot = null;
+        if (!previous && transition && image.style.backgroundImage && image.ownerDocument) {
+          // Preserve the ThumbHash as a separate surface, including the decode frame.
+          snapshot = image.ownerDocument.createElement("span");
+          snapshot.className = "progressive-image-old";
+          snapshot.setAttribute("aria-hidden", "true");
+          snapshot.style.background = image.style.backgroundImage + " center / cover no-repeat";
+        }
         if (previous && transition) {
           snapshot = new env.Image();
           snapshot.className = "progressive-image-old";
@@ -181,7 +188,7 @@
         committing = true;
         old = snapshot;
         if (old) image.before(old);
-        if (transition) image.style.opacity = "0";
+        else if (transition && !image.style.backgroundImage) image.style.opacity = "0";
         // Visibility and concurrency are managed above; native lazy loading can defer decode.
         image.loading = "eager";
         image.src = url;
@@ -200,15 +207,20 @@
         committed = url;
         loading = false;
         image.dataset.progressiveReady = "1";
+        if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-ready"));
         image.style.removeProperty("opacity");
         const duration = !transition || env.matchMedia?.("(prefers-reduced-motion: reduce)").matches
           || (!previous && seenUrls.has(url)) ? 0 : 260;
         remember(url);
-        if (!duration || !image.animate) { finishFade(); return; }
+        const surface = old || image;
+        if (!duration || !surface.animate) { finishFade(); return; }
         image.dataset.imageTransition = "1";
-        image.style.willChange = "opacity";
+        surface.style.willChange = "opacity";
         try {
-          animation = image.animate([{opacity: 0}, {opacity: 1}], {duration, easing: "ease-out"});
+          // The replacement stays opaque under the fading snapshot. Never fade
+          // both layers together, which exposes the tile background mid-swap.
+          const frames = old ? [{opacity: 1}, {opacity: 0}] : [{opacity: 0}, {opacity: 1}];
+          animation = surface.animate(frames, {duration, easing: "ease-out", fill: "forwards"});
           animation.onfinish = animation.oncancel = finishFade;
           // 页面隐藏或动画事件丢失时也必须完成淡入收尾。
           finishTimer = env.setTimeout(finishFade, duration + 80);

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-10' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-11' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>{{ app_title }}</title>
@@ -58,7 +58,8 @@
     </svg>
     <div class="shell" x-ref="shell" :class="{ 'sidebar-collapsed': sidebarCollapsed && !compactViewport, 'compact-layout': compactViewport, 'sidebar-drawer-open': sidebarDrawerOpen }">
         <div class="sidebar-backdrop" x-show="compactViewport && sidebarDrawerOpen" x-transition.opacity @click="closeSidebarDrawer()" @wheel.prevent @touchmove.prevent x-cloak></div>
-        <aside id="gallery-sidebar" class="sidebar" x-ref="sidebar" aria-label="相簿导航" tabindex="-1" :role="compactViewport ? 'dialog' : 'navigation'" :aria-modal="compactViewport && sidebarDrawerOpen" :inert="compactViewport && !sidebarDrawerOpen" :class="{ collapsed: sidebarCollapsed && !compactViewport, open: sidebarDrawerOpen, compact: compactViewport }">
+        <aside id="gallery-sidebar" class="sidebar" x-ref="sidebar" aria-label="相簿导航" tabindex="-1" :role="compactViewport ? 'dialog' : 'navigation'" :aria-modal="compactViewport && sidebarDrawerOpen" :inert="compactViewport && !sidebarDrawerOpen" :class="{ collapsed: sidebarCollapsed && !compactViewport, open: sidebarDrawerOpen, compact: compactViewport, dragging: touchBackGesture?.layer === 'open-sidebar' && touchBackGesture.locked }"
+            :style="touchBackGesture?.layer === 'open-sidebar' && touchBackGesture.locked ? { '--drawer-drag': 'min(100%, ' + (touchBackGesture.dragX || 0) + 'px)' } : {}">
             <div class="sidebar-head">
                 <button class="icon-button mobile-only" @click="toggleSidebar()" aria-label="切换边栏">
                     <span></span>

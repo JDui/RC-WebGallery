@@ -52,6 +52,8 @@ FROM rust:1.91-slim-bookworm AS immich-stream
 WORKDIR /build
 COPY docker_app/rust/immich-stream/ ./
 RUN cargo build --release --locked
+COPY docker_app/rust/heap-manager/src/lib.rs /build/heap.rs
+RUN rustc --edition=2021 --crate-type cdylib -C opt-level=3 -C panic=abort -C strip=symbols /build/heap.rs -o /build/libzzs_heap.so
 
 # Compile for the target architecture and the same libc as the runtime. The
 # compiler is not shipped in the final image; Python remains a safe fallback.
@@ -115,6 +117,7 @@ RUN mkdir -p /storage/config /storage/data /workspace /workspace/LivePhoto
 COPY docker_app /opt/zzs/docker_app
 COPY --from=duplicate-native /duplicate-index-worker /opt/zzs/bin/duplicate-index-worker
 COPY --from=immich-stream /build/target/release/immich-stream /opt/zzs/bin/immich-stream
+COPY --from=immich-stream /build/libzzs_heap.so /opt/zzs/bin/libzzs_heap.so
 RUN mkdir -p /opt/zzs/bin \
     && printf '#!/bin/sh\nexec python -m app.sidecars.media_worker "$@"\n' > /opt/zzs/bin/media-worker \
     && printf '#!/bin/sh\nexec python -m app.sidecars.indexer "$@"\n' > /opt/zzs/bin/indexer \

@@ -199,7 +199,22 @@ img[data-thumbhash] { background-size:cover; background-position:center; }
 .shell .workspace .mini-trash-button { width:29px; height:29px; min-height:29px; border:none; border-radius:8px; background:none; box-shadow:none; color:var(--rc-dim); }
 .shell .workspace .mini-trash-button:hover { background:color-mix(in srgb,var(--danger) 12%,transparent); color:var(--danger); }
 .shell .workspace .mini-trash-button .trash-icon { color:inherit; stroke:currentColor; }
-.shell .workspace .photo-card:focus-within { outline:2px solid var(--rc-brand); outline-offset:2px; }
+/* The image is a positioned layer. Draw the ring above it and inside the
+   padding box, so both edge columns and the media-type border stay visible. */
+:is(.shell .workspace .photo-card,.detail-shell .detail-card):focus-within,
+:is(.shell .workspace .photo-card,.detail-shell .detail-card) .card-open-button:focus-visible {
+    outline:none;
+}
+:is(.shell .workspace .photo-card,.detail-shell .detail-card):focus-within::after {
+    content:""; position:absolute; inset:0; z-index:5; pointer-events:none;
+    border:2px solid var(--rc-brand); border-radius:inherit;
+    box-shadow:inset 0 0 0 1px var(--rc-surface);
+}
+@media (forced-colors:active) {
+    :is(.shell .workspace .photo-card,.detail-shell .detail-card):focus-within::after {
+        border-color:Highlight; forced-color-adjust:none;
+    }
+}
 @media (hover:hover) and (pointer:fine) {
     .shell .workspace .photo-card:hover { transform:translateY(-2px); box-shadow:0 8px 26px #172e551a; }
     .shell .workspace .photo-card:not(.live,.video):hover { border-color:color-mix(in srgb,var(--rc-brand) 28%,transparent); }
@@ -274,31 +289,42 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 .shell.compact-layout .workspace .topbar .topbar-actions > [data-testid=topbar-subscriptions] {
     display:inline-flex; flex-wrap:nowrap; min-width:44px; align-items:center; justify-content:center;
 }
-@property --rc-focus {
-    syntax:"<percentage>";
-    inherits:false;
-    initial-value:0%;
-}
-@media (prefers-reduced-motion:no-preference) and (forced-colors:none) {
-    html:not([data-performance-mode=low]) .detail-backdrop[data-layer-motion]::before {
-        content:""; position:absolute; inset:0; z-index:-1; pointer-events:none;
+/* Keep one filter surface throughout entry, display and exit. Only the layer
+   opacity changes. An animated backdrop mask creates a new surface per frame. */
+@media (forced-colors:none) {
+    html:not([data-performance-mode=low]) .detail-backdrop[data-layer-motion="detail"] {
         backdrop-filter:blur(5px); -webkit-backdrop-filter:blur(5px);
-        mask-image:radial-gradient(ellipse farthest-corner at var(--rc-focus-x,50%) var(--rc-focus-y,50%),
-            #000 calc(var(--rc-focus) - 28%),transparent var(--rc-focus));
-        transition:--rc-focus 250ms cubic-bezier(.2,.78,.2,1);
+        will-change:opacity;
     }
-    .detail-backdrop.open:not(.closing,[data-layer-motion-pending])::before { --rc-focus:128%; }
-}
-@media (prefers-reduced-transparency:reduce) {
-    html:not([data-performance-mode=low]) .detail-backdrop[data-layer-motion]::before { content:none; }
 }
 
+@media (prefers-reduced-transparency:reduce) {
+    html:not([data-performance-mode=low]) .detail-backdrop[data-layer-motion="detail"] {
+        backdrop-filter:none; -webkit-backdrop-filter:none;
+    }
+}
 
 @media (max-width:1100px), (max-aspect-ratio:11/10) {
     html { scroll-padding-top:var(--page-toolbar-top,68px); }
+    .shell.compact-layout { padding-top:0; }
+    .shell.compact-layout .workspace .gallery-stage { touch-action:pan-y pinch-zoom; }
+    .shell.compact-layout .sidebar[role=dialog]:focus { outline:none; }
+    .shell.compact-layout .sidebar:not(.collapsed) {
+        top:0; left:0; height:100dvh; max-height:100dvh; border-radius:0 18px 18px 0;
+        padding:calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom))
+            calc(10px + env(safe-area-inset-left));
+    }
+    @media (prefers-reduced-motion:no-preference) {
+        html:not([data-performance-mode=low]) .shell.compact-layout .sidebar {
+            transition:transform 240ms cubic-bezier(.2,.78,.2,1);
+        }
+        html:not([data-performance-mode=low]) .shell.compact-layout .sidebar.dragging {
+            transition:none; transform:translate3d(calc(-100% + var(--drawer-drag)),0,0);
+        }
+    }
     .shell.compact-layout .workspace .topbar {
-        display:flex; top:max(4px,env(safe-area-inset-top)); min-height:54px; padding:4px 6px;
-        gap:6px; border-radius:16px; background:var(--rc-surface);
+        display:flex; top:0; min-height:50px; padding:calc(3px + env(safe-area-inset-top)) 6px 3px;
+        gap:6px; border-radius:0 0 14px 14px; background:var(--rc-surface);
     }
     .shell.compact-layout .workspace .topbar .topbar-left {
         display:flex; flex:1 1 auto; min-width:0; gap:6px;
@@ -362,7 +388,7 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 }
 @media (max-width:760px), (max-width:1100px) and (orientation:portrait) {
     .shell.compact-layout {
-        padding:max(6px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right))
+        padding:0 max(8px,env(safe-area-inset-right))
             max(12px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));
     }
     .shell.compact-layout .topbar .topbar-left { flex:1 1 auto; gap:9px; }
@@ -410,7 +436,7 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 }
 @media (max-height:500px) {
     .shell.compact-layout .topbar [data-testid=topbar-subscriptions] span { display:none; }
-    .shell.compact-layout .workspace .topbar { padding-block:2px; min-height:50px; }
+    .shell.compact-layout .workspace .topbar { padding-block:calc(2px + env(safe-area-inset-top)) 2px; min-height:50px; }
     .shell.compact-layout .workspace .time-filter-panel { gap:6px; }
     .shell.compact-layout .workspace .topbar .topbar-actions > [data-testid=topbar-subscriptions] { padding-inline:0; }
     .shell .topbar { min-height:44px; padding-block:3px; }

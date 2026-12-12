@@ -510,3 +510,33 @@ def test_idle_release_only_after_growth_and_quiet_window(monkeypatch):
     heap_kib[0] += 14 * 1024
     heap.check(lambda seconds: True)
     assert heap._trim.call_count == 2
+
+
+def test_native_buffer_released_on_transport_failure(monkeypatch):
+    from app.services import immich_cache, memory_reclaim
+
+    native = Mock()
+    native.zzs_reserve.return_value = True
+    monkeypatch.setattr(immich_cache, "main_heap", memory_reclaim.IdleReclaimer(native))
+    client = Mock()
+    client.get.side_effect = requests.Timeout()
+    with pytest.raises(requests.Timeout):
+        immich_cache._thumbnail(client, "https://immich.invalid/api", str(uuid4()), "preview")
+    native.zzs_reserve.assert_called_once_with(16 * 1024)
+    native.zzs_release.assert_called_once_with(16 * 1024)
+
+
+def test_active_trim_does_not_collect_python_objects(monkeypatch):
+    from app.services import memory_reclaim
+
+    collect = Mock()
+    monkeypatch.setattr(memory_reclaim.gc, "collect", collect)
+    native = Mock()
+    native.zzs_sample.return_value.anonymous_kib = 180 * 1024
+    native.zzs_plan.return_value = 1
+    heap = memory_reclaim.IdleReclaimer(native)
+    with heap.job():
+        heap.check(lambda seconds: False)
+    native.zzs_plan.assert_called_once_with(180 * 1024, False)
+    native.zzs_trim.assert_called_once_with(1)
+    collect.assert_not_called()

@@ -1,13 +1,10 @@
-# Patch package: reuse the installed browser/media runtime from v12.10.
-# The resulting docker-save archive includes its base layers and loads alone.
-ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.10-amd64
-# Project only the fields used by automatic Immich stacking. Keep cargo and
-# build dependencies out of the Python/browser runtime.
-FROM rust:1.91-slim-bookworm AS immich-stream
-WORKDIR /build
-COPY docker_app/rust/immich-stream/ ./
-RUN cargo build --release --locked
+# v12.27 already includes the same locked immich-stream and browser runtimes.
+# The docker-save archive contains all base layers and can be loaded on its own.
+ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.27-amd64
+FROM rust:1.96-bookworm AS heap-manager
+COPY docker_app/rust/heap-manager/src/lib.rs /build/heap.rs
+RUN rustc --edition=2021 --crate-type cdylib -C opt-level=3 -C panic=abort -C strip=symbols /build/heap.rs -o /build/libzzs_heap.so
 
 FROM ${PATCH_BASE_IMAGE}
-COPY --from=immich-stream /build/target/release/immich-stream /opt/zzs/bin/immich-stream
+COPY --from=heap-manager /build/libzzs_heap.so /opt/zzs/bin/libzzs_heap.so
 COPY docker_app /opt/zzs/docker_app

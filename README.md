@@ -83,19 +83,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.27 为 Immich 自动堆叠加入 Rust 流式处理，并优化任务调度与内存回收。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.27-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.28-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.27_amd64.tar zzs-bili-gallery:12.27-amd64
+docker save -o dist/zzs-bili-gallery_v12.28_amd64.tar zzs-bili-gallery:12.28-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.27_amd64.tar
-docker image inspect zzs-bili-gallery:12.27-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.28_amd64.tar
+docker image inspect zzs-bili-gallery:12.28-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -123,7 +123,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.27_amd64.tar
+docker load -i zzs-bili-gallery_v12.28_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -183,7 +183,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.27-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.28-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -193,7 +193,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.27"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.27-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.27_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.28"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.28-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.28_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -255,13 +255,15 @@ Immich 提供 [ThumbHash](https://github.com/evanw/thumbhash) 时，可见图片
 
 ## 服务端内存
 
-Linux 主进程在支持 `malloc_trim` 时启用空闲回收。前台请求和后台任务结束并空闲至少 60 秒、匿名常驻内存达到 96 MiB 时，尝试清理循环引用并将空闲堆页归还系统。每 15 秒检查一次，两次回收至少间隔 120 秒。后续需要比上次回收后的低点增长至少 12 MiB 才会重试。定时回收站检查期间暂停回收。运行中的业务对象会保留。
+Linux 镜像使用 Rust 管理主进程的空闲堆页和 Immich 下载缓冲区。每 10 秒采样一次。连续浏览时，匿名内存达到 160 MiB 可尝试归还空闲堆页，至少间隔 20 秒，后续需从低点增加 16 MiB。空闲 20 秒且匿名内存达到 80 MiB 时，可清理 Python 循环引用并归还空闲页，至少间隔 30 秒，重复回收需从低点增加 8 MiB。浏览器和小红书工作进程各自管理内存。
 
-`/api/health` 的 `main_memory` 字段报告主进程常驻内存、匿名常驻内存、历史峰值和最近一次回收前后的匿名内存，单位为 KiB。容器还包括其他进程与文件缓存，数值可能不同。回收阈值不限制最大占用，实际可归还量取决于当时仍在使用的内存。
+Immich 下载按单个缩略图最多 8 MiB、预览图最多 16 MiB 预留缓冲区。合计预算通常为 48 MiB，主进程匿名内存达到 160 MiB 时收紧至 24 MiB，低于 128 MiB 后恢复。正在下载的图片可以继续完成。预算仅覆盖下载中的压缩图片，进程和容器的总占用还包括其他数据。
+
+`/api/health` 的 `main_memory` 报告后端、主进程常驻内存、匿名内存、历史峰值、下载预算、最近回收方式和回收前后读数，容量单位为 KiB。可读取容器 cgroup 时还会分别报告容器总量、匿名内存和文件缓存。缺少原生库的本地开发环境沿用 Python 空闲回收。
 
 ## 手机浏览
 
-左上角菜单可打开图库、搜索、收藏、任务和设置。手机竖屏顶部可直接切换内容来源。点“筛选”后，可按月份和来源缩小范围。在设置顶部下拉菜单切换分组，右侧按钮保存当前设置。Immich 的连接配置仍在“界面与媒体”内单独保存。
+在图库空白处或图片上向右滑动，或点左上角菜单，即可打开侧栏。按钮、输入框和横向滚动区域保留各自的操作。手机竖屏顶部可直接切换内容来源。点“筛选”后，可按月份和来源缩小范围。在设置顶部下拉菜单切换分组，右侧按钮保存当前设置。Immich 的连接配置仍在“界面与媒体”内单独保存。
 
 ## 小红书个人点赞
 

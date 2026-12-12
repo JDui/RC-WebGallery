@@ -335,6 +335,7 @@ test('a decoded handoff stays visible until the mounted preview has decoded and 
   managed.viewerPreviewLoaded({target});assert.equal(managed.viewerHandoff.url,'thumb-2');
   decoded();await Promise.resolve();assert.equal(target.dataset.previewReady,'1');
   assert.equal(managed.viewerHandoff.url,'thumb-2');
+  frames.shift()();assert.equal(managed.viewerHandoff.url,'thumb-2','hold through the first painted frame');
   frames.shift()();assert.equal(managed.viewerHandoff,null);
 });
 
@@ -604,6 +605,7 @@ test('a prepared viewer swipe continues from the rendered spring offset without 
   const media={};
   const layer=()=>({animate(frames){const animation={frames,cancel(){this.cancelled=true;}};animations.push(animation);return animation;}});
   const current=layer(),next=layer();
+  current.clientHeight=844;
   const state=app({window:{getComputedStyle:()=>({transform:'matrix(1, 0, 0, 1, 0, -86)'}),
     matchMedia:()=>({matches:false}),setTimeout:fn=>{timers.set(++id,fn);return id;},clearTimeout:key=>timers.delete(key)},
     document:{querySelector:selector=>selector==='.viewer-current-frame'?current:selector.includes('viewer-stage-neighbor')?next:media}});
@@ -611,8 +613,10 @@ test('a prepared viewer swipe continues from the rendered spring offset without 
   state.viewerOffsetY=0;state.viewerEdgeCancel=()=>{bounceCancelled=true;};
   const pending=state.animatePreparedViewerSwipe(1,'ready-thumb');
   assert.equal(bounceCancelled,true);
-  assert.equal(animations[1].frames[0].transform,'matrix(1, 0, 0, 1, 0, -86)');
-  assert.equal(animations[1].frames[1].transform,'translate3d(0, -126px, 0)', 'accepted upward motion must continue upward');
+  assert.equal(state.viewerOffsetY,-86,'preserve the inner transform until commit');
+  assert.equal(animations[0].frames[0].transform,'translate3d(0, 758px, 0)');
+  assert.equal(animations[1].frames[0].transform,'translate3d(0, 0, 0)');
+  assert.equal(animations[1].frames[1].transform,'translate3d(0, -758px, 0)', 'both frames must travel the remaining distance');
   assert.equal(state.viewerTransitionEnabled,false,'inner CSS transitions must not compete with the sampled parent motion');
   animations[1].onfinish();await pending;
   assert.equal(state.viewerSwipeFinish,null);assert.equal(timers.size,0);

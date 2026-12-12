@@ -1020,13 +1020,12 @@ function galleryApp(initialSettings = {}) {
     },
 
     shouldUseLowPerformanceMode(frameTimes = []) {
-      const viewportPixels = (window.innerWidth || 1280)
-        * (window.innerHeight || 720)
-        * Math.max(1, Number(window.devicePixelRatio) || 1) ** 2;
-      const deviceMemory = Number(window.navigator?.deviceMemory || 0);
-      const sorted = [...frameTimes].sort((left, right) => left - right);
-      const p95 = sorted.length ? sorted[Math.floor(sorted.length * 0.95)] : 0;
-      return viewportPixels >= 4_000_000 || (deviceMemory > 0 && deviceMemory <= 8) || p95 > 22;
+      // deviceMemory is coarsened and often capped at 8. A single long
+      // decode at startup should not disable gestures and motion for the session.
+      const samples = frameTimes.filter(ms => ms > 0 && ms < 250);
+      const memory = Number(window.navigator?.deviceMemory || 0);
+      return (memory > 0 && memory <= 2)
+        || (samples.length >= 20 && samples.filter(ms => ms > 25).length >= samples.length / 3);
     },
 
     resolvePerformanceMode(frameTimes = this.performanceSamples) {
@@ -1621,9 +1620,6 @@ function galleryApp(initialSettings = {}) {
       if (!layer || target.closest?.('button:not(.card-open-button):not(.detail-content-toggle), a, input, textarea, select, audio, iframe, [contenteditable]:not([contenteditable="false"]), [role="slider"], [data-gesture-ignore]')
           || window.getSelection()?.toString()) return;
       const touch = event.touches[0];
-      // Opening navigation is an edge action; horizontal movement over the
-      // gallery itself must not unexpectedly cover the user's content.
-      if (layer === "open-sidebar" && touch.clientX > Math.max(32, Math.min(56, window.innerWidth * 0.12))) return;
       const video = target.closest?.("video");
       if (video && touch.clientY > video.getBoundingClientRect().bottom - 72) return;
       for (let element = target; element && element !== document.body; element = element.parentElement) {
@@ -1655,6 +1651,7 @@ function galleryApp(initialSettings = {}) {
         this.cancelMediaLongPress();
       }
       if (event.cancelable) event.preventDefault();
+      if (gesture.layer === "open-sidebar") gesture.dragX = Math.max(0, dx);
       this.touchBackProgress = Math.max(0, Math.min(1, dx / this.touchBackThreshold()));
     },
 
@@ -1708,7 +1705,7 @@ function galleryApp(initialSettings = {}) {
         const dy = touch.clientY - gesture.y;
         // A short native-video contact can deliver only touchstart/touchend.
         // Recover its direction at release without taking ambiguous diagonals.
-        if (gesture.layer !== "video-note" || event.cancelable === false || dx <= 0
+        if (!["video-note", "open-sidebar"].includes(gesture.layer) || event.cancelable === false || dx <= 0
             || this.touchGestureAxis(dx, dy) !== "x" || dx < Math.abs(dy) * 1.2) return;
         this.cancelRandomPull();
         this.cancelVideoFeedGesture();
@@ -2598,8 +2595,8 @@ function galleryApp(initialSettings = {}) {
       if (restore?.isConnected && !restore.closest("[inert]")) restore.focus({preventScroll: true});
       else if (restore && !active) document.querySelector('.sidebar-link.active')?.focus({preventScroll: true});
       if (active && !active.contains(document.activeElement)) {
-        (name === 'sidebar' ? active.querySelector('button') || active
-          : name === 'viewer' ? active : active.querySelector('[data-modal-close]') || active).focus({preventScroll: true});
+        (name === 'sidebar' || name === 'viewer' ? active
+          : active.querySelector('[data-modal-close]') || active).focus({preventScroll: true});
       }
     },
 
@@ -5598,7 +5595,7 @@ function galleryApp(initialSettings = {}) {
       if (index >= 0) this.viewerIndex = index;
       this.viewerPreparedPreview = readyUrl;
       this.viewerHandoff = readyUrl ? {key: this.viewerEntryKey(entry), url: readyUrl} : null;
-      this.commitViewerEntry(entry, preservePlayback, startImmediately, switchDirection);
+      this.commitViewerEntry(entry, preservePlayback, startImmediately, swipeDirection && readyUrl ? "" : switchDirection);
     },
 
     viewerImageCandidates(pair) {
@@ -5681,6 +5678,7 @@ function galleryApp(initialSettings = {}) {
         task.promise.then(ok => {
           if (!ok || token !== this.viewerToken || !this.viewer.open || this.viewerClosing
               || this.viewerImageLoading || this.viewerImageReady) return;
+          this.viewerHandoff = {key: this.viewerEntryKey(entry), url: this.viewerPreviewUrl()};
           this.viewerPreparedPreview = sizes.large(preview);
           this.viewerPreviewCancel = null;
         });
@@ -7313,13 +7311,15 @@ function galleryApp(initialSettings = {}) {
     viewerPreviewLoaded(event) {
       const target = event?.target;
       const token = this.viewerToken;
+      const handoffUrl = this.viewerPreparedPreview;
       const reveal = () => {
         if (!this.viewer.open || token !== this.viewerToken || target?.dataset.viewerToken !== String(token)) return;
         target.dataset.previewReady = "1";
         const release = () => {
-          if (this.viewer.open && token === this.viewerToken) this.viewerHandoff = null;
+          if (this.viewer.open && token === this.viewerToken && handoffUrl === this.viewerPreparedPreview
+              && target.isConnected !== false) this.viewerHandoff = null;
         };
-        if (window.requestAnimationFrame) window.requestAnimationFrame(release); else release();
+        if (window.requestAnimationFrame) window.requestAnimationFrame(() => window.requestAnimationFrame(release)); else release();
       };
       if (typeof target?.decode === "function") target.decode().then(reveal).catch(() => {});
       else reveal();
@@ -7388,16 +7388,14 @@ function galleryApp(initialSettings = {}) {
     },
 
     animatePreparedViewerSwipe(direction, url) {
-      const media = this.viewerVisibleMedia();
-      const visual = media && window.getComputedStyle?.(media);
-      const startTransform = visual?.transform && visual.transform !== "none"
-        ? visual.transform : `translate3d(0, ${this.viewerOffsetY}px, 0)`;
       const startOffset = this.viewerRenderedOffsetY();
       this.cancelViewerSwipe();
       this.cancelViewerEdgeBounce();
       this.viewerTransitionEnabled = false;
       this.viewerOffsetX = 0;
-      this.viewerOffsetY = 0;
+      // Leave both bindings at the release position until the new entry commits.
+      // Resetting them before Alpine's next tick produces a one-frame rewind.
+      this.viewerOffsetY = startOffset;
       const promise = new Promise(resolve => { this.viewerSwipeResolve = resolve; });
       this.viewerSwipePreview = {direction, url};
       this.viewerVerticalDragging = true;
@@ -7419,15 +7417,15 @@ function galleryApp(initialSettings = {}) {
             const current = document.querySelector(".viewer-current-frame");
             const next = document.querySelector(`.viewer-stage-neighbor[data-neighbor="${direction}"]`);
             if (current?.animate && next?.animate) {
-              // Overlap whole frames: sliding two contain images by a viewport joins their
-              // letterboxes into a black band, even when both images have decoded.
-              const options = {duration: 180, easing: "cubic-bezier(0.2, 0.7, 0.3, 1)", fill: "forwards"};
+              const options = {duration: 200, easing: "cubic-bezier(.22,.72,.28,1)", fill: "both"};
+              const remaining = direction * (current.clientHeight || window.innerHeight) + startOffset;
+              // The child already carries startOffset. Both frames travel the same
+              // remaining distance so there is no gap or second launch animation.
               animations.push(next.animate([
-                {transform: "translate3d(0, 0, 0)"}, {transform: "translate3d(0, 0, 0)"},
+                {transform: `translate3d(0, ${remaining}px, 0)`}, {transform: "translate3d(0, 0, 0)"},
               ], options));
               animations.push(current.animate([
-                {transform: startTransform, opacity: 1},
-                {transform: `translate3d(0, ${startOffset - direction * 40}px, 0)`, opacity: 0},
+                {transform: "translate3d(0, 0, 0)"}, {transform: `translate3d(0, ${-remaining}px, 0)`},
               ], options));
             }
           }
@@ -7437,7 +7435,7 @@ function galleryApp(initialSettings = {}) {
         }
         if (!animations.length) { finish(); return; }
         animations.at(-1).onfinish = finish;
-        this.viewerSwipeTimer = window.setTimeout(finish, 230);
+        this.viewerSwipeTimer = window.setTimeout(finish, 290);
       });
       return promise;
     },
