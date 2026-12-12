@@ -83,19 +83,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.23 将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.24 将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.23-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.24-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.23_amd64.tar zzs-bili-gallery:12.23-amd64
+docker save -o dist/zzs-bili-gallery_v12.24_amd64.tar zzs-bili-gallery:12.24-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.23_amd64.tar
-docker image inspect zzs-bili-gallery:12.23-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.24_amd64.tar
+docker image inspect zzs-bili-gallery:12.24-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -123,7 +123,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.23_amd64.tar
+docker load -i zzs-bili-gallery_v12.24_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -183,7 +183,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.23-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.24-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -193,11 +193,23 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.23"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.23-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.23_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.24"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.24-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.24_amd64.tar</code>。
+
+## 普通站点与 Immich
+
+v12.24 起，普通站点的原图保存在 `data/sites`。ZZS 用硬链接在 `data/images` 保留原来的图库路径，两个文件名共享同一份数据。请勿通过任一路径原地修改图片。文件系统不支持硬链接或跨挂载时，新同步回退到复制，已有文件保留。
+
+首次启动按来源、帖子和文件名查找旧副本，早期无索引的 `bilibili-unknown` 目录可按同来源查找。只有逐字节相同的副本才会原子替换为硬链接。检查 `config/site-mirrors-v1.json` 的合并和跳过数量，发生文件错误时另写 `.retry.json` 并在下次启动重试。
+
+Immich 按路径收录文件。保留 `/zzs/sites`、`/zzs/images` 和实况目录，核实站点原图可用后，给对应外部库增加以下图库副本排除规则并重新扫描。若有跳过项，先核对原图和相册引用。不要清空整个站点目录。
+
+- `**/images/site_*_*/**`
+- `**/images/bilibili-site-*/*/site_*_*/**`
+- `**/images/bilibili-unknown/*/site_*_*/**`
 
 ## 小红书个人点赞
 
-### v12.23 单份归档与 Immich
+### v12.24 单份归档与 Immich
 
 短视频的同序号封面（含本地截取的封面）存放在视频目录下的 `.covers/`。ZZS 仍能显示封面，Immich 排除 `**/.covers/**` 后只收录视频和其他独立图片。首次启动自动备份数据库并迁移已确认的封面。迁移使用同一文件系统的硬链接切换路径，提交数据库引用后移除旧路径，不保留第二份。目标文件冲突、无硬链接支持或归属不明确时保留原件，迁移结果见 `config/xhs-video-covers.json`。请勿按文件名排除所有首图。
 

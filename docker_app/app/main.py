@@ -41,6 +41,7 @@ from app.services.xhs.sync import XhsSyncService
 from app.services.xhs.manager import XhsManager
 from app.services.xhs.archive import migrate_archive
 from app.services.xhs.covers import migrate_video_covers
+from app.services.site_mirrors import migrate_site_mirrors
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -135,6 +136,7 @@ async def lifespan(app: FastAPI):
             if not data_upgrade.blocked:
                 await run_in_threadpool(migrate_archive, db, storage)
                 await run_in_threadpool(migrate_video_covers, db, storage)
+                await run_in_threadpool(migrate_site_mirrors, db, storage)
             if embedded_xhs.enabled:
                 xhs_manager.worker = await run_in_threadpool(embedded_xhs.start)
             xhs_manager.recover()

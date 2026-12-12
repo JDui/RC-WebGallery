@@ -19,6 +19,7 @@ import requests
 from app.db import Database
 from app.services.media_indexer import MediaIndexer
 from app.services.site_downloader import MediaDownloader
+from app.services.site_mirrors import publish_site_image
 from app.services.site_filtering import RuleEngine
 from app.services.site_parser import PageFetcher, ParsedPost, PostSpool, SourceParser, browser_like_site_headers, parse_html
 from app.services.storage import StorageService
@@ -1133,16 +1134,19 @@ class SiteSyncManager:
         folder_name = self._gallery_folder_name(source, post)
         image_folder = self.storage.image_folder(folder_name)
         image_folder.mkdir(parents=True, exist_ok=True)
-        for existing in image_folder.iterdir():
-            if existing.is_file() and not existing.name.startswith("."):
-                existing.unlink(missing_ok=True)
+        expected = set()
         for pair_index, asset in enumerate(ready_images, start=1):
+            if Path(asset["filename"]).name != asset["filename"]:
+                raise ValueError("非法站点图片文件名")
+            target = image_folder / f"{pair_index:03d}__{asset['filename']}"
+            expected.add(target)
             source_path = self.storage.resolve_storage_path(asset.get("rel_path"))
             if not source_path or not source_path.exists():
                 continue
-            target = image_folder / f"{pair_index:03d}__{asset['filename']}"
-            if not target.exists() or target.stat().st_mtime < source_path.stat().st_mtime:
-                shutil.copy2(source_path, target)
+            publish_site_image(source_path, target)
+        for existing in image_folder.iterdir():
+            if existing not in expected and existing.is_file() and re.match(r"^\d{3,}__", existing.name):
+                existing.unlink(missing_ok=True)
 
         pub_ts = self._pub_ts(parsed.pub_date)
         top_dynamic_id = f"site:{source['id']}:{post['id']}"
