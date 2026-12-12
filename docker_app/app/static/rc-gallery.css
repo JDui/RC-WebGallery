@@ -289,6 +289,25 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 .shell.compact-layout .workspace .topbar .topbar-actions > [data-testid=topbar-subscriptions] {
     display:inline-flex; flex-wrap:nowrap; min-width:44px; align-items:center; justify-content:center;
 }
+/* Reverse in place when a post closes before its entrance completes. */
+.shell .workspace .topbar {
+    transition:opacity 180ms ease-out, translate 220ms cubic-bezier(.2,.78,.2,1);
+}
+.shell .workspace .topbar.post-open { opacity:0; translate:0 -8px; pointer-events:none; }
+.detail-backdrop[data-modal-layer=detail] .detail-head {
+    transition:opacity 160ms ease-out, translate 190ms cubic-bezier(.2,.78,.2,1);
+}
+.detail-backdrop[data-modal-layer=detail]:is([data-layer-motion-pending],.closing) .detail-head {
+    opacity:0; translate:0 6px;
+}
+@media (prefers-reduced-motion:reduce) {
+    .shell .workspace .topbar, .detail-backdrop[data-modal-layer=detail] .detail-head {
+        transition:none; translate:none;
+    }
+    .shell .workspace .topbar.post-open,
+    .detail-backdrop[data-modal-layer=detail]:is([data-layer-motion-pending],.closing) .detail-head { translate:none; }
+}
+
 /* Keep one filter surface throughout entry, display and exit. Only the layer
    opacity changes. An animated backdrop mask creates a new surface per frame. */
 @media (forced-colors:none) {
@@ -306,12 +325,27 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 
 @media (max-width:1100px), (max-aspect-ratio:11/10) {
     html { scroll-padding-top:var(--page-toolbar-top,68px); }
-    .shell.compact-layout { padding-top:0; }
+    /* The browser / embedded host fits its own top chrome. Only edge-to-edge
+       standalone windows need a second inset inside the application. */
+    .shell.compact-layout { padding-top:0; --gallery-safe-top:0px; }
+    @media (display-mode:standalone), (display-mode:fullscreen) {
+        .shell.compact-layout { --gallery-safe-top:env(safe-area-inset-top,0px); }
+    }
+    .shell.compact-layout .workspace { row-gap:6px; }
+    .shell.compact-layout .workspace .gallery-heading { margin-top:0; }
+    .shell.compact-layout .detail-backdrop[data-modal-layer=detail] {
+        padding-top:calc(4px + var(--gallery-safe-top));
+    }
+    /* A fixed body moves the sticky scrollport above the viewport. Keep the
+       header in flow and compensate for that movement during the whole lock. */
+    body.overlay-locked .shell.compact-layout .workspace .topbar {
+        position:relative; transform:translateY(var(--locked-scroll,0px));
+    }
     .shell.compact-layout .workspace .gallery-stage { touch-action:pan-y pinch-zoom; }
     .shell.compact-layout .sidebar[role=dialog]:focus { outline:none; }
     .shell.compact-layout .sidebar:not(.collapsed) {
         top:0; left:0; height:100dvh; max-height:100dvh; border-radius:0 18px 18px 0;
-        padding:calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom))
+        padding:calc(5px + var(--gallery-safe-top)) 10px calc(10px + env(safe-area-inset-bottom))
             calc(10px + env(safe-area-inset-left));
     }
     @media (prefers-reduced-motion:no-preference) {
@@ -323,7 +357,7 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
         }
     }
     .shell.compact-layout .workspace .topbar {
-        display:flex; top:0; min-height:50px; padding:calc(3px + env(safe-area-inset-top)) 6px 3px;
+        display:flex; top:0; min-height:48px; padding:calc(1px + var(--gallery-safe-top)) 5px 1px;
         gap:6px; border-radius:0 0 14px 14px; background:var(--rc-surface);
     }
     .shell.compact-layout .workspace .topbar .topbar-left {
@@ -436,7 +470,6 @@ body .shell .workspace .page-toolbar { border-radius:15px; padding:7px 10px; }
 }
 @media (max-height:500px) {
     .shell.compact-layout .topbar [data-testid=topbar-subscriptions] span { display:none; }
-    .shell.compact-layout .workspace .topbar { padding-block:calc(2px + env(safe-area-inset-top)) 2px; min-height:50px; }
     .shell.compact-layout .workspace .time-filter-panel { gap:6px; }
     .shell.compact-layout .workspace .topbar .topbar-actions > [data-testid=topbar-subscriptions] { padding-inline:0; }
     .shell .topbar { min-height:44px; padding-block:3px; }

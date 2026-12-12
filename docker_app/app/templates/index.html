@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-11' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-12' %}
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
     <script defer src="/static/intranet.js?v={{ app_version }}-network-vrb-3"></script>
     <meta name="theme-color" content="{{ theme_color }}">
@@ -27,8 +27,8 @@
     <script defer src="/static/vendor/alpinejs.min.js?v={{ app_version }}"></script>
 </head>
 <body x-data="galleryApp({{ initial_ui_settings | default({}) | tojson | forceescape }})" data-intranet-access="{{ intranet_access }}" data-network-config="{{ network_config | tojson | forceescape }}">
-    <div class="touch-back-hint" data-testid="touch-back-hint" :class="{ visible: backGestureProgress() > 0 }" :style="{ '--back-progress': backGestureProgress() }" aria-hidden="true" x-cloak>
-        <svg class="nav-icon"><use :href="backGestureLayer() === 'open-sidebar' ? '#icon-all' : '#icon-back'"></use></svg><span x-text="backGestureLayer() === 'open-sidebar' ? '菜单' : '返回'"></span>
+    <div class="touch-back-hint" data-testid="touch-back-hint" :class="{ visible: backGestureLayer() !== 'open-sidebar' && backGestureProgress() > 0 }" :style="{ '--back-progress': backGestureLayer() === 'open-sidebar' ? 0 : backGestureProgress() }" aria-hidden="true" x-cloak>
+        <svg class="nav-icon"><use href="#icon-back"></use></svg><span>返回</span>
         <span class="touch-back-hint-progress"></span>
     </div>
     <div class="intranet-edge" aria-hidden="true"></div>
@@ -178,7 +178,8 @@
         </aside>
 
         <main class="workspace" x-ref="workspace">
-            <header class="topbar" x-ref="topbar" :class="{ compact: headerCompact }">
+            <header class="topbar" x-ref="topbar" :class="{ compact: headerCompact, 'post-open': detail.open && !detailClosing }"
+                :style="compactViewport && bodyLockTop !== null ? { '--locked-scroll': Math.max(0, bodyLockTop) + 'px' } : {}">
                 <div class="topbar-left">
                     <button class="icon-button mobile-nav-trigger mobile-only" x-show="compactViewport" @click="toggleSidebar()" aria-label="切换侧边导航" aria-controls="gallery-sidebar" :aria-expanded="sidebarDrawerOpen" x-cloak>
                         <span></span>
