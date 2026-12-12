@@ -182,6 +182,10 @@
     const destination = rectOf(element);
     if (!destination || typeof element.animate !== "function") return Promise.resolve(true);
     const settings = preference(phase);
+    if (settings.spatial && backdrop?.classList?.contains?.("detail-backdrop")) {
+      backdrop.style.setProperty("--rc-focus-x", (destination.left + destination.width / 2) + "px");
+      backdrop.style.setProperty("--rc-focus-y", (destination.top + destination.height / 2) + "px");
+    }
     const source = settings.spatial ? (phase === "enter" ? origin?.rect : returnRect(origin)) : null;
     const pivot = stablePivot(key, destination, interrupted, previous);
     const transformOrigin = pivot ? `${pivot.x}px ${pivot.y}px` : "50% 50%";

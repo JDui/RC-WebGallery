@@ -1,6 +1,6 @@
 services:
   bili-gallery:
-    image: zzs-bili-gallery:12.25-amd64
+    image: zzs-bili-gallery:12.26-amd64
     container_name: bili-gallery
     restart: unless-stopped
     user: "0:0"
@@ -18,9 +18,12 @@ services:
     environment:
       - APP_REPO_ROOT=/workspace
       - APP_STORAGE_ROOT=/storage
-      # Optional. Also mount config/immich-stacks.key and read the Immich setup in README.
+      # Optional. Use config/immich-cache.key for thumbnails and a separate
+      # config/immich-stacks.key only for automatic stacks. See README.
+      # ZZS Settings overrides these values for thumbnails and trash only.
       # - ZZS_IMMICH_API=http://immich-server:2283/api
       # - ZZS_IMMICH_LIBRARY=<external-library-uuid>
+      # - ZZS_IMMICH_ROOT=/zzs
       - APP_THUMBNAIL_WORKERS=1
       - TZ=Asia/Shanghai
 

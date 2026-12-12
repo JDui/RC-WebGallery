@@ -327,8 +327,9 @@
       // Small icons/QR codes keep their existing layout and swap decoded pixels atomically.
       const controller = manager.attach(element, {transition: !modifiers.includes("swap")});
       const evaluate = evaluateLater(expression);
-      effect(() => evaluate((url) => controller.setSource(url)));
-      cleanup(() => controller.dispose());
+      const adaptive = root.immichImages?.attach(element, controller);
+      effect(() => evaluate((url) => (adaptive || controller).setSource(url)));
+      cleanup(() => { adaptive?.dispose(); controller.dispose(); });
     });
     root.Alpine.directive("retire-video", (element, _, {cleanup}) => {
       cleanup(() => {

@@ -126,7 +126,7 @@ class DuplicateService:
         for row in self.db.iter_duplicate_assets():
             self._background_checkpoint()
             digest.update(str(row["id"]).encode())
-            for relative in dict.fromkeys((row.get("small_thumb_rel_path"), row.get("thumb_rel_path"), row.get("rel_path"))):
+            for relative in self._fingerprint_sources(row):
                 path = self.storage.resolve_storage_path(relative) if relative else None
                 digest.update(json.dumps(file_identity(path), ensure_ascii=False, separators=(",", ":")).encode())
         return digest.hexdigest()
@@ -221,7 +221,10 @@ class DuplicateService:
         return self.index.member(self._resolve_signature(signature), folder_name)
 
     def group_page(self, signature: str, *, limit: int = GROUP_PREVIEW_SIZE, offset: int = 0) -> dict[str, Any] | None:
-        return self.index.item_page(self._resolve_signature(signature), max(1, min(MAX_GROUP_ITEMS, int(limit))), max(0, int(offset)))
+        page = self.index.item_page(self._resolve_signature(signature), max(1, min(MAX_GROUP_ITEMS, int(limit))), max(0, int(offset)))
+        if page:
+            self._project_previews(page)
+        return page
 
     def ignore_group(self, signature: str) -> dict[str, Any]:
         # The scan's fingerprint transaction can hold the derived SQLite writer
@@ -547,6 +550,11 @@ class DuplicateService:
     def _cache_key(self, threshold: int, *, snapshot: dict[str, list[dict[str, Any]]] | None = None) -> str:
         return f"v{DUPLICATE_CACHE_VERSION}:{threshold}:{self.db.duplicate_content_signature(snapshot=snapshot)}"
 
+    def _fingerprint_sources(self, row):
+        if getattr(self.storage, "uses_immich", False):
+            return [row.get("rel_path")]
+        return dict.fromkeys((row.get("small_thumb_rel_path"), row.get("thumb_rel_path"), row.get("rel_path")))
+
     def _duplicate_assets(self, folders: dict[str, dict[str, Any]]) -> list[DuplicateAsset]:
         output = []
         fingerprint_updates: dict[int, str] = {}
@@ -558,7 +566,7 @@ class DuplicateService:
             # 主动检测核对当前文件身份；尺寸、纳秒时间戳或 inode 变化都会重新解码。
             # 从最小派生图开始尝试，路径失效或解码失败时回退。
             fingerprint = None
-            candidates = dict.fromkeys((row.get("small_thumb_rel_path"), row.get("thumb_rel_path"), row.get("rel_path")))
+            candidates = self._fingerprint_sources(row)
             for relative in candidates:
                 path = self.storage.resolve_storage_path(relative) if relative else None
                 fingerprint = self._fingerprints.get(path) if self._fingerprints else (image_fingerprint(path) if path else None)
@@ -907,6 +915,22 @@ class DuplicateService:
                 tags.append("更早发布")
             item["feature_tags"] = tags
 
+    def _project_previews(self, group):
+        if not getattr(self.storage, "uses_immich", False):
+            return
+        # Existing duplicate snapshots predate the switch and contain local URLs.
+        for item in group.get("items", []):
+            item["preview_tiles"] = [self.storage.preview_asset(tile) for tile in item.get("preview_tiles", [])]
+        matches = group.get("matches", [])
+        if matches:
+            with self.db.read_connect() as conn:
+                for match in matches:
+                    for side in ("left", "right"):
+                        row = conn.execute("""select id from assets where folder_name=? and pair_index=?
+                            and media_type='image' limit 1""",
+                            (match[side + "_folder_name"], match[side + "_pair_index"])).fetchone()
+                        match[side + "_url"] = f"/api/gallery/immich/{row[0]}" if row else ""
+
     def _public_group(self, group: dict[str, Any], ignored: bool, *, full: bool = False) -> dict[str, Any]:
         payload = {key: (value[:12] if key == "matches" else value)
                    for key, value in group.items() if not key.startswith("_")}
@@ -918,6 +942,7 @@ class DuplicateService:
             payload["group_items_limit"] = GROUP_PREVIEW_SIZE
             payload["group_items_offset"] = 0
         payload["ignored"] = ignored
+        self._project_previews(payload)
         return payload
 
     def _asset_tile(self, asset: dict[str, Any]) -> dict[str, Any]:

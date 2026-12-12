@@ -43,6 +43,7 @@ from app.services.xhs.archive import migrate_archive
 from app.services.xhs.covers import migrate_video_covers
 from app.services.site_mirrors import migrate_site_mirrors
 from app.services.immich_stacks import start_immich_stacks
+from app.services.immich_cache import ImmichCache
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -68,6 +69,8 @@ task_priority = TaskPriorityCoordinator()
 storage = StorageService(config, priority=task_priority)
 db = Database(config.database_path)
 storage.db = db
+immich_cache = ImmichCache(storage)
+storage.immich_cache = immich_cache
 thumbnailer = ThumbnailService()
 indexer = MediaIndexer(db, storage, thumbnailer, priority=task_priority)
 cleanup = CleanupService(db, storage, priority=task_priority)
@@ -132,6 +135,7 @@ async def lifespan(app: FastAPI):
         stop_stacks = None
         try:
             db.init()
+            immich_cache.load(pull_manager)
             db.keep_hot()
             with db.connect() as conn:
                 data_upgrade.version = conn.execute('select version from data_layout where id=1').fetchone()[0]
@@ -261,6 +265,8 @@ def index(request: Request) -> HTMLResponse:
             "network_config": network,
             "intranet_access": "local" if is_local_host(request.url.hostname or "") else "external",
             "initial_ui_settings": {
+                "immich_enabled": immich_cache.enabled,
+                "immich_linked": immich_cache.sync.enabled,
                 "wide_single_cover": bool(settings.get("wide_single_cover", False)),
                 "gallery_default_random": settings.get("gallery_default_random", False),
                 "random_cover_enabled": bool(settings.get("random_cover_enabled", True)),
@@ -298,6 +304,7 @@ def health() -> dict[str, Any]:
         "ok": True,
         "app": app.title,
         "status": status,
+        "immich_cache": immich_cache.status(),
         "site_status": site_syncer.status(),
         "site_stats": db.site_stats(),
         "sidebar_counts": db.get_sidebar_count_cache(),
@@ -325,6 +332,11 @@ def refresh_sidebar_counts(payload: dict[str, Any] = Body(default={})) -> dict[s
     return db.get_sidebar_count_cache()
 
 
+@app.get("/api/gallery/immich/{asset_id}")
+def immich_thumbnail(asset_id: int, size: str = "thumbnail") -> Response:
+    return immich_cache.thumbnail(asset_id, size)
+
+
 @app.get("/api/gallery/items")
 def get_gallery_items(
     category: str = "all",
@@ -342,7 +354,7 @@ def get_gallery_items(
     random_seed: str | None = None,
 ) -> dict[str, Any]:
     try:
-        return gallery.get_gallery_items(
+        return immich_cache.with_placeholders(gallery.get_gallery_items(
             category=category,
             year=year,
             month=month,
@@ -356,7 +368,7 @@ def get_gallery_items(
             view_mode=view_mode,
             sort_order=sort_order,
             random_seed=random_seed,
-        )
+        ))
     except RandomBrowseError as exc:
         return JSONResponse({"detail": str(exc), "random_feed_expired": isinstance(exc, RandomFeedExpired)}, status_code=409)
 
@@ -368,7 +380,7 @@ def get_gallery_meta() -> dict[str, Any]:
 
 @app.get("/api/gallery/recent-updates")
 def get_recent_updates(limit: int = 50, source_kind: str = "all") -> dict[str, Any]:
-    return gallery.get_recent_updates(limit=max(1, min(50, int(limit))), source_kind=source_kind)
+    return immich_cache.with_placeholders(gallery.get_recent_updates(limit=max(1, min(50, int(limit))), source_kind=source_kind))
 
 
 @app.get("/api/gallery/folders/{folder_name}")
@@ -376,7 +388,7 @@ def get_folder_detail(folder_name: str) -> dict[str, Any]:
     detail = gallery.get_folder_detail(folder_name)
     if detail is None:
         raise HTTPException(status_code=404, detail="动态不存在")
-    return detail
+    return immich_cache.with_placeholders(detail)
 
 
 @app.get("/api/duplicates/items")
@@ -532,6 +544,8 @@ def delete_site_source(source_id: int) -> dict[str, Any]:
 
 @app.post("/api/site-sources/{source_id}/clear-delete")
 def clear_delete_site_source(source_id: int) -> dict[str, Any]:
+    if immich_cache.sync.enabled:
+        raise HTTPException(status_code=409, detail="清空站点会直接删除原文件，请先关闭 Immich 回收站联动")
     source = db.get_site_source(source_id)
     if not source:
         raise HTTPException(status_code=404, detail="站点来源不存在")
@@ -631,6 +645,8 @@ def toggle_site_post_block(post_id: int, payload: dict[str, Any] = Body(default=
     if not current:
         raise HTTPException(status_code=404, detail="站点贴文不存在")
     value = bool(payload.get("blocked", not current.get("is_blocked")))
+    if value and immich_cache.sync.enabled:
+        raise HTTPException(status_code=409, detail="屏蔽会直接清理图库文件，请在图库中将贴文移入 Immich 回收站")
     db.set_site_post_flag(post_id, "is_blocked", value)
     db.set_site_post_status(post_id, "blocked" if value else "ready", "手动屏蔽" if value else None)
     if value:
@@ -1279,25 +1295,43 @@ def trash_items() -> dict[str, Any]:
     return {"items": items}
 
 
+@app.get("/api/immich-trash")
+def immich_trash_items() -> dict[str, Any]:
+    return {"items": immich_cache.sync.items(), "status": immich_cache.status()}
+
+
+@app.post("/api/immich-trash/restore")
+def immich_trash_restore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return immich_cache.sync.restore(str(payload.get("folder_name") or ""), int(payload.get("pair_index")))
+    except (ValueError, TypeError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/gallery/folders/{folder_name}/trash")
 def trash_folder(folder_name: str, background_tasks: BackgroundTasks, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     reason = str(payload.get("reason") or "不喜欢")
+    if isinstance(payload, dict) and "linked" in payload and payload["linked"] is not immich_cache.sync.enabled:
+        raise HTTPException(status_code=409, detail="回收站联动状态已变化，请刷新后再确认")
     try:
         target = xhs_manager.unlike_target(folder_name)
         # 单人自部署场景不做跨站拦截：反代后容器收到的 Host 与浏览器 Origin 常不一致，会误判成跨站。
         result = pull_manager.move_to_trash(folder_name, reason=reason)
         if target:
-            task_id = db.create_task_run('xhs-unlike', 'running', '本地已删除，正在取消原帖点赞',
+            message = '已移入回收站，正在取消原帖点赞' if result.get('linked') else '本地已删除，正在取消原帖点赞'
+            task_id = db.create_task_run('xhs-unlike', 'running', message,
                                          {'source_id': target[0], 'note_id': target[1], 'local_deleted': True})
             background_tasks.add_task(xhs_manager.unlike_note, *target, task_id)
-            result.update({'unlike_pending': True, 'task_id': task_id, 'message': '本地已删除，正在取消原帖点赞'})
+            result.update({'unlike_pending': True, 'task_id': task_id, 'message': message})
         return result
     except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=409 if immich_cache.sync.enabled else 404, detail=str(exc)) from exc
 
 
 @app.post("/api/gallery/folders/{folder_name}/pairs/{pair_index}/delete")
-def delete_folder_pair(folder_name: str, pair_index: int) -> dict[str, Any]:
+def delete_folder_pair(folder_name: str, pair_index: int, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    if isinstance(payload, dict) and "linked" in payload and payload["linked"] is not immich_cache.sync.enabled:
+        raise HTTPException(status_code=409, detail="回收站联动状态已变化，请刷新后再确认")
     try:
         return pull_manager.delete_pair(folder_name, pair_index)
     except RuntimeError as exc:
@@ -1474,6 +1508,37 @@ def livephoto_followup(source_task_id: int, action: str) -> dict[str, Any]:
     try:
         return pull_manager.start_livephoto_followup(source_task_id, action)
     except LivePhotoError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/settings/immich-cache/config")
+def immich_connection() -> Response:
+    return JSONResponse(immich_cache.connection.public(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/immich-cache/config")
+async def configure_immich(request: Request) -> Response:
+    # No form posts or cross-origin simple requests. Avoid returning validation inputs containing keys.
+    if request.headers.get("x-zzs-settings") != "immich" or request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(status_code=403, detail="请从 ZZS 设置页面提交配置")
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Immich 配置格式无效") from None
+    try:
+        result = await run_in_threadpool(immich_cache.configure, payload.get("action"), payload)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/settings/immich-cache/{action}")
+def update_immich_cache(action: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return immich_cache.submit(action, payload)
+    except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

@@ -1,4 +1,4 @@
-// thumb 单档沿用 small_thumb_url 兼容字段；与 app/services/thumb_chain.py 保持一致。
+// 本地 thumb 沿用兼容字段。Immich 的显示档位由 immich-images.js 根据真实绘制尺寸选择。
 const THUMB_LEVELS = ["small_thumb_url", "cover_url"];
 const THUMB_PROMOTED_LEVELS = ["small_thumb_url", "cover_url"];
 function pickThumbUrl(sources, levels = THUMB_LEVELS, originalLast = false) {
@@ -312,7 +312,7 @@ function galleryApp(initialSettings = {}) {
       ? localStorage.getItem("gallery_source_kind")
       : "all",
     sourceKindOptions: [
-      { key: "all", label: "所有项目" },
+      { key: "all", label: "全部来源" },
       { key: "up", label: "UP订阅" },
       { key: "site", label: "站点订阅" },
       { key: "xhs", label: "小红书" },
@@ -544,6 +544,8 @@ function galleryApp(initialSettings = {}) {
     viewerIndex: 0,
     viewerToken: 0,
     viewerImageReady: false,
+    viewerPreviewCancel: null,
+    immichQuality: typeof window !== "undefined" ? window.immichImages?.mode || "auto" : "auto",
     viewerImageLoading: false,
     viewerImageProgress: null,
     viewerImageSource: "",
@@ -650,6 +652,25 @@ function galleryApp(initialSettings = {}) {
     validateActionsRevealed: false,
     rebuildIndexConfirmStep: 0,
     thumbnailRebuildConfirmLevel: null,
+    immichCache: { enabled: initialSettings.immich_enabled === true, linked: initialSettings.immich_linked === true, trash_revision: "" },
+    immichLinkConfirmed: false,
+    immichProfile: { api: "", library: "", root: "/zzs", separate: false },
+    immichProfileSaved: null,
+    immichLibraries: [],
+    immichMatches: [],
+    immichAdvanced: false,
+    immichManual: false,
+    immichProfileBusy: "",
+    immichProfileError: "",
+    immichProfileChanged: false,
+    immichProfileOpen: false,
+    immichProfileReset: false,
+    immichTrash: [],
+    immichRestoring: "",
+    immichTrashSearch: "",
+    immichConfirmed: false,
+    immichCleanupPlan: null,
+    immichSubmitting: false,
     resetSubscriptionIconsConfirmStep: 0,
     resetSubscriptionIconsRunning: false,
     resetSiteIconsConfirmStep: 0,
@@ -911,6 +932,10 @@ function galleryApp(initialSettings = {}) {
       this.startPerformanceSampling();
       this.installMotionLifecycle();
       this.$watch("currentView", () => {
+        if (this.currentView !== "settings") this.discardImmichProfile();
+        this.immichLinkConfirmed = false;
+        this.immichCleanupPlan = null;
+        this.immichConfirmed = false;
         this.cancelInactiveViewReads();
         this.scheduleQrStatusRefresh();
         this.scheduleDuplicateRefresh();
@@ -2159,7 +2184,7 @@ function galleryApp(initialSettings = {}) {
         settingsAuxController = null;
       }
       const visible = {
-        review: ["review"], tasks: ["tasks", "settings"], trash: ["trash"],
+        review: ["review"], tasks: ["tasks", "settings"], trash: ["trash"], immichTrash: ["immichTrash"],
         logs: ["logs"], settings: ["settings"], siteLogs: ["subscriptions"],
       };
       for (const [key, controller] of panelFetchControllers) {
@@ -2355,6 +2380,7 @@ function galleryApp(initialSettings = {}) {
       if (this.currentView === "logs") return "Filter Log";
       if (this.currentView === "tasks") return "Task Queue";
       if (this.currentView === "trash") return "Trash";
+      if (this.currentView === "immichTrash") return "Immich";
       if (this.currentView === "settings") return "Settings";
       if (this.currentView === "subscriptions") return "Subscriptions";
       const subscription = this.activeSelectedSubscription();
@@ -2369,6 +2395,7 @@ function galleryApp(initialSettings = {}) {
       if (this.currentView === "logs") return "过滤日志";
       if (this.currentView === "tasks") return "任务队列";
       if (this.currentView === "trash") return "内容垃圾桶";
+      if (this.currentView === "immichTrash") return "Immich 回收站";
       if (this.currentView === "settings") return "设置";
       if (this.currentView === "subscriptions") return "订阅管理";
       const subscription = this.activeSelectedSubscription();
@@ -2381,6 +2408,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     currentSectionHeadline() {
+      if (this.currentView === "immichTrash") return `跟随 Immich 保留 ${this.immichCache.days || '—'} 天`;
       if (this.currentView === "recent-updates") return "按 B 站拉取、站点同步与小红书同步回看刚刚加入图库的动态";
       if (this.currentView === "duplicates") return "把相似图片贴文放在一起集中处理";
       if (this.currentView === "review") return "把推广动态拦在相簿之前";
@@ -2462,7 +2490,7 @@ function galleryApp(initialSettings = {}) {
       }
       if (!count && limits.length) {
         const tips = [];
-        if (sourceLimited) tips.push("切换到「所有项目」");
+        if (sourceLimited) tips.push("切换到「全部来源」");
         if (this.timeFilterActive()) tips.push("清空时间范围");
         return `找到 0 ${unit} · ${limits.join(" · ")}，试试${tips.join("或")}`;
       }
@@ -2480,7 +2508,7 @@ function galleryApp(initialSettings = {}) {
       const day = String(date.getDate()).padStart(2, "0");
       const hour = String(date.getHours()).padStart(2, "0");
       const minute = String(date.getMinutes()).padStart(2, "0");
-      return [`${year}-${month}-${day}-${hour}-${minute}`, `${year}-${month}-${day}`,
+      return [`${year}-${month}-${day} ${hour}:${minute}`, `${year}-${month}-${day}`,
         `${year.slice(-2)}-${month}-${day}`, `${year.slice(-2)}-${month}`];
     },
 
@@ -2741,6 +2769,7 @@ function galleryApp(initialSettings = {}) {
         if (extras.trash || this.currentView === "trash") {
           tasks.push(this.refreshTrash().catch(() => {}));
         }
+        if (this.immichCache.linked) tasks.push(this.refreshStatus().catch(() => {}));
         if (extras.tasks || this.currentView === "tasks") {
           tasks.push(this.refreshTasks().catch(() => {}));
         }
@@ -2959,7 +2988,7 @@ function galleryApp(initialSettings = {}) {
       if (this.galleryColumnCache && Math.abs(width - this.galleryColumnCacheWidth) < 24) {
         return Math.min(target, this.galleryColumnCache);
       }
-      const minItemWidth = this.galleryViewMode === "pair" ? 150 : 220;
+      const minItemWidth = this.galleryViewMode === "pair" ? 150 : 210;
       const gap = 18;
       const fit = Math.max(1, Math.floor((width + gap) / (minItemWidth + gap)));
       this.galleryColumnCache = fit;
@@ -3418,6 +3447,13 @@ function galleryApp(initialSettings = {}) {
     },
 
     async setSettingsGroup(group) {
+      if (group === "media") this.readImmichProfile();
+      if (group !== "media") {
+        this.discardImmichProfile();
+        this.immichLinkConfirmed = false;
+        this.immichCleanupPlan = null;
+        this.immichConfirmed = false;
+      }
       const token = ++settingsGroupToken;
       const grid = document.querySelector('.settings-grid');
       const sampled = Number.parseFloat(grid && window.getComputedStyle?.(grid).opacity);
@@ -4014,7 +4050,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     galleryLocalCacheKey(params) {
-      if (this.randomModeActive()) {
+      if (this.immichCache?.enabled || this.randomModeActive()) {
         return "";
       }
       return `gallery-page:creators-v1:${params.toString()}`;
@@ -4325,6 +4361,7 @@ function galleryApp(initialSettings = {}) {
     openSettings() {
       this.closeGalleryLayers();
       this.currentView = "settings";
+      if (this.settingsGroup === "media") this.readImmichProfile();
       this.closeSidebarDrawer();
       this.scrollViewTop();
       this.loadSettings().catch(() => {});
@@ -5472,6 +5509,11 @@ function galleryApp(initialSettings = {}) {
       return "1 / 1";
     },
 
+    videoPoster(url) {
+      if (!url || this.immichQuality === "save" || window.immichImages?.economical()) return url || "";
+      return window.immichImages?.large(url) || url;
+    },
+
     detailPairPreviewUrl(pair) {
       if (pair?.placeholder) {
         return "";
@@ -5553,7 +5595,10 @@ function galleryApp(initialSettings = {}) {
 
     viewerImageCandidates(pair) {
       const videoUrl = pair?.livephoto?.url;
-      return [...new Set([this.detailPairPreviewUrl(pair), pair?.preview_url, pair?.image?.url]
+      const url = this.detailPairPreviewUrl(pair);
+      const sizes = typeof window !== "undefined" && window.immichImages;
+      const ready = sizes?.managed?.(url) && !sizes.economical() && (this.viewer.open || this.detail?.open);
+      return [...new Set([ready ? sizes.large(url) : url, url, pair?.preview_url, pair?.image?.url]
         .filter(url => url && url !== videoUrl && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url)))];
     },
 
@@ -5616,7 +5661,22 @@ function galleryApp(initialSettings = {}) {
       this.cancelViewerPreviewRetirement();
       this.viewerPreviewRetired = false;
       this.viewerImageReady = !pair.image;
-      this.loadViewerOriginal(pair.image?.url || "");
+      const sizes = window.immichImages;
+      const preview = this.detailPairPreviewUrl(pair);
+      const adaptive = sizes?.managed(preview) && pair.image && sizes.mode !== "original";
+      this.loadViewerOriginal(adaptive ? "" : pair.image?.url || "");
+      if (adaptive && !sizes.economical() && this.viewerPreparedPreview !== sizes.large(preview)
+          && this.viewerPreparedPreview !== pair.image.url && window.galleryImageResources?.prepare) {
+        const token = this.viewerToken;
+        const task = window.galleryImageResources.prepare(sizes.large(preview));
+        this.viewerPreviewCancel = task.cancel;
+        task.promise.then(ok => {
+          if (!ok || token !== this.viewerToken || !this.viewer.open || this.viewerClosing
+              || this.viewerImageLoading || this.viewerImageReady) return;
+          this.viewerPreparedPreview = sizes.large(preview);
+          this.viewerPreviewCancel = null;
+        });
+      }
       this.viewerImageRevealAfter = Date.now();
       if (this.viewerImageRevealTimer) {
         window.clearTimeout(this.viewerImageRevealTimer);
@@ -5650,7 +5710,7 @@ function galleryApp(initialSettings = {}) {
         } else if (pair.livephoto && pair.image && !this.viewerSwapPending && startImmediately) {
           this.scheduleViewerPlaybackStart(260);
         }
-        // Neighbor thumbs are small and help gesture navigation reach a ready frame.
+        // Warm one neighbor on each side. Never speculate on original files.
         for (const direction of [-1, 1]) {
           const url = this.viewerNeighborUrl(direction);
           if (url) window.galleryImageResources?.warm(url);
@@ -6973,7 +7033,21 @@ function galleryApp(initialSettings = {}) {
       };
     },
 
+    canRequestOriginal() {
+      const pair = this.viewer.pair;
+      return !!(pair?.image?.url && window.immichImages?.managed(this.detailPairPreviewUrl(pair))
+        && !window.immichImages.managed(pair.image.url) && this.viewerPreparedPreview !== pair.image.url);
+    },
+
+    requestViewerOriginal() {
+      if (!this.viewer.open || this.viewerClosing || this.viewerImageReady || this.viewerImageLoading
+          || !this.canRequestOriginal()) return;
+      this.loadViewerOriginal(this.viewer.pair.image.url);
+    },
+
     cancelViewerOriginal() {
+      this.viewerPreviewCancel?.();
+      this.viewerPreviewCancel = null;
       if (this.viewerImageCancel) this.viewerImageCancel();
       this.viewerImageCancel = null;
       if (this.viewerImageObjectUrl) URL.revokeObjectURL(this.viewerImageObjectUrl);
@@ -7130,7 +7204,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     viewerPreviewUrl() {
-      // 查看器优先使用单档 thumb，最后显式回退静态原图。
+      // 保持已解码画面，直到更高清的候选准备完成。
       return this.viewerPreparedPreview || this.viewerImageCandidates(this.viewer.pair)[0] || "";
     },
 
@@ -7244,7 +7318,9 @@ function galleryApp(initialSettings = {}) {
 
     viewerNeighborUrl(direction) {
       if (this.viewerSwipePreview?.direction === direction) return this.viewerSwipePreview.url;
-      return this.detailPairPreviewUrl(this.viewerNeighbor(direction));
+      const url = this.detailPairPreviewUrl(this.viewerNeighbor(direction));
+      const sizes = window.immichImages;
+      return sizes && !sizes.economical() ? sizes.large(url) : url;
     },
 
     viewerNeighborStyle(direction) {
@@ -7507,6 +7583,7 @@ function galleryApp(initialSettings = {}) {
       const anchorY = rect && Number.isFinite(event?.clientY) ? event.clientY - (rect.top + rect.height / 2) : 0;
       const ratio = zoom / previousZoom;
       this.viewerZoom = zoom;
+      if (zoom > 1.02) this.requestViewerOriginal();
       this.viewerOffsetX = (this.viewerOffsetX * ratio) - (anchorX * (ratio - 1));
       this.viewerOffsetY = (this.viewerOffsetY * ratio) - (anchorY * (ratio - 1));
       this.clampViewerTransform(stage);
@@ -7621,6 +7698,7 @@ function galleryApp(initialSettings = {}) {
         const centerY = (values[0].y + values[1].y) / 2 - (geometry ? geometry.top + geometry.height / 2 : 0);
         const ratio = zoom / this.viewerGesture.startZoom;
         this.viewerZoom = zoom;
+        if (zoom > 1.02) this.requestViewerOriginal();
         this.viewerOffsetX = centerX - (this.viewerGesture.pinchX - this.viewerGesture.startOffsetX) * ratio;
         this.viewerOffsetY = centerY - (this.viewerGesture.pinchY - this.viewerGesture.startOffsetY) * ratio;
         this.clampViewerTransform(event.currentTarget);
@@ -8305,7 +8383,7 @@ function galleryApp(initialSettings = {}) {
         return "";
       }
       const option = this.sourceKindOptions.find((item) => item.key === this.sourceKind);
-      return `仅显示「${option?.label || this.sourceKind}」来源的更新，试试切换回「所有项目」`;
+      return `仅显示「${option?.label || this.sourceKind}」来源的更新，试试切换回「全部来源」`;
     },
 
     recentUpdateGroupTime(group) {
@@ -8566,6 +8644,10 @@ function galleryApp(initialSettings = {}) {
         validate: "校验图库完整性并修复缺失内容",
         index: "重建页面索引",
         "thumbnail-rebuild": "重建缩略图",
+        "immich-enable": "检测并启用 Immich 缓存",
+        "immich-refresh": "检测 Immich 索引",
+        "immich-cleanup": "核对并卸载 ZZS 缩略图",
+        "immich-disable": "恢复 ZZS 缩略图",
         "site-sync": "同步站点订阅",
         "xhs-import": "导入小红书点赞清单",
         "xhs-sync": "同步小红书本人点赞与媒体",
@@ -8787,6 +8869,14 @@ function galleryApp(initialSettings = {}) {
         index: "索引",
         "data-upgrade": "数据维护",
         "thumbnail-rebuild": "缩略图",
+        "immich-enable": "启用 Immich 缓存",
+        "immich-refresh": "检测 Immich 索引",
+        "immich-cleanup": "卸载 ZZS 缩略图",
+        "immich-disable": "恢复 ZZS 缩略图",
+        "immich-link": "启用 Immich 回收站",
+        "immich-unlink": "关闭回收站联动",
+        "immich-sync": "同步 Immich 变更",
+        "immich-cache": "Immich 缓存",
         thumbnails: "缩略图",
         "site-sync": "站点同步",
         "xhs-import": "小红书导入",
@@ -8922,6 +9012,44 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
+    openImmichTrash() {
+      this.closeGalleryLayers();
+      this.currentView = "immichTrash";
+      this.closeSidebarDrawer();
+      this.scrollViewTop();
+      this.loadImmichTrash().catch(() => {});
+    },
+
+    async loadImmichTrash() {
+      return this.loadPanel("immichTrash", "/api/immich-trash", payload => {
+        this.immichTrash = payload.items || [];
+        this.applyImmichStatus(payload.status, false);
+      });
+    },
+
+    visibleImmichTrash() {
+      const query = this.immichTrashSearch.trim().toLowerCase();
+      return this.immichTrash.filter(item => !query || [item.title, item.folder_name, item.subscription_name]
+        .join(" ").toLowerCase().includes(query));
+    },
+
+    async restoreImmich(item) {
+      if (this.immichRestoring) return;
+      this.immichRestoring = this.pairDeleteKey(item.folder_name, item.pair_index);
+      try {
+        await this.api("/api/immich-trash/restore", {
+          method: "POST", body: JSON.stringify({ folder_name: item.folder_name, pair_index: item.pair_index }),
+        });
+        delete this.deletedFolders[item.folder_name];
+        delete this.deletedPairs[this.immichRestoring];
+        this.invalidateDetailCache(item.folder_name);
+        await Promise.allSettled([this.loadImmichTrash(), this.refreshMeta(), this.refreshSidebarCounts()]);
+        this.notify("success", "已恢复到图库", item.title || item.folder_name);
+      } finally {
+        this.immichRestoring = "";
+      }
+    },
+
     async refreshTrash() {
       return this.loadPanel("trash", "/api/trash/items", (payload) => {
         this.trashItems = payload.items;
@@ -9017,7 +9145,7 @@ function galleryApp(initialSettings = {}) {
       if (this.deletePairConfirmStep === 0) {
         return "删除";
       }
-      return "确认永久删除";
+      return this.immichCache.linked ? "确认移入回收站" : "确认永久删除";
     },
 
     askDeleteViewerPair() {
@@ -9122,6 +9250,7 @@ function galleryApp(initialSettings = {}) {
       try {
         const result = await this.runFolderMutation(folderName, () => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/pairs/${pairIndex}/delete`, {
           method: "POST",
+          body: JSON.stringify({ linked: !!this.immichCache.linked }),
         }));
         this.clearLocalGalleryCaches();
         if (result.remove_empty_folder) {
@@ -9730,7 +9859,10 @@ function galleryApp(initialSettings = {}) {
       });
       try {
         await Promise.allSettled([
-          read("/api/health", health => { this.galleryIndexStatus = health.gallery_index || {}; }),
+          read("/api/health", health => {
+            this.galleryIndexStatus = health.gallery_index || {};
+            this.applyImmichStatus(health.immich_cache);
+          }),
           read("/api/settings/storage-stats", result => { this.storageStats = result.stats || {}; }),
           read("/api/settings/theme", spec => { if (!this.settingsDirty()) this.applyThemeSpec(spec); }),
           read("/api/settings/data-upgrade", result => { this.dataUpgrade = result; }),
@@ -10121,6 +10253,163 @@ function galleryApp(initialSettings = {}) {
       this.rebuildIndexConfirmStep = 0;
       await Promise.all([this.refreshStatus(), this.refreshTasks(), this.loadSettings()]);
       this.notify("info", "索引任务已提交", result.message);
+    },
+
+    immichTaskMessage() {
+      const status = this.pullStatus || {};
+      if (status.running && status.mode?.startsWith("immich-")) return status.message || "正在处理";
+      if (status.queue?.some(item => item.kind?.startsWith("immich-"))) return "已加入任务队列";
+      return this.immichSubmitting ? "正在提交" : "";
+    },
+
+    discardImmichProfile() {
+      for (const name of ["immichKey", "immichTrashKey"]) {
+        const input = this.$refs?.[name];
+        if (input) input.value = "";
+      }
+      this.immichProfile = { api: "", library: "", root: "/zzs", separate: false };
+      this.immichProfileSaved = null;
+      this.immichProfileChanged = false;
+      this.immichProfileReset = false;
+      this.immichProfileError = "";
+      this.immichLibraries = [];
+      this.immichMatches = [];
+      this.immichAdvanced = false;
+      this.immichManual = false;
+      this.immichProfileOpen = false;
+    },
+
+    acceptImmichProfile(data) {
+      this.discardImmichProfile();
+      this.immichProfileSaved = data;
+      this.immichProfile = { api: data.api, library: data.library, root: data.root, separate: data.has_trash_key };
+      this.immichProfileError = data.error || "";
+      this.immichProfileOpen = !data.has_key || !data.api || !data.library || !!data.error;
+    },
+
+    async readImmichProfile() {
+      if (this.immichProfileBusy || this.immichProfileSaved) return;
+      this.immichProfileBusy = "read";
+      try {
+        const data = await this.api("/api/settings/immich-cache/config", { cache: "no-store" });
+        if (this.currentView === "settings") this.acceptImmichProfile(data);
+      } catch (error) {
+        this.immichProfileError = error.message || "读取连接配置失败";
+      } finally {
+        this.immichProfileBusy = "";
+      }
+    },
+
+    editImmichProfile() {
+      this.immichProfileChanged = true;
+      this.immichMatches = [];
+      this.immichProfileError = "";
+      this.immichProfileReset = false;
+      this.immichCleanupPlan = null;
+      this.immichConfirmed = false;
+      this.immichLinkConfirmed = false;
+    },
+
+    immichKeyHint(trash = false) {
+      const saved = this.immichProfileSaved;
+      const exists = trash ? saved?.has_trash_key : saved?.has_key;
+      return exists && saved.api === this.immichProfile.api.trim() ? "已配置 · 留空保留" : "粘贴 API 密钥";
+    },
+
+    async submitImmichProfile(action, match = null) {
+      if (this.immichProfileBusy || !this.immichProfileSaved) return;
+      this.immichProfileBusy = action;
+      this.immichProfileError = "";
+      try {
+        const profile = this.immichProfile;
+        const payload = action === "reset" ? { action, confirmed: this.immichProfileReset } :
+          { action, api: profile.api.trim(), key: this.$refs.immichKey.value.trim() };
+        if (action === "save") {
+          if (match) Object.assign(payload, { library: match.library, root: match.root });
+          else if (this.immichManual && !this.immichCache.enabled) {
+            Object.assign(payload, { library: profile.library.trim(), root: profile.root.trim() });
+          }
+          if (profile.separate) Object.assign(payload, {
+            separate: true, trash_key: this.$refs.immichTrashKey.value.trim(),
+          });
+        }
+        const result = await this.api("/api/settings/immich-cache/config", {
+          method: "POST", headers: { "X-ZZS-Settings": "immich" }, body: JSON.stringify(payload),
+          cache: "no-store", redirect: "error", timeoutMs: 60000,
+        });
+        if (result.matches) {
+          if (!this.immichProfileSaved) return;
+          this.immichMatches = result.matches;
+          this.immichProfileError = result.error;
+          if (!result.matches.length) this.immichAdvanced = true;
+          return;
+        }
+        if (action === "libraries") {
+          if (!this.immichProfileSaved) return;
+          this.immichLibraries = result.libraries || [];
+          if (!this.immichLibraries.length) this.immichProfileError = "未找到外部库，请先在 Immich 中接入图库";
+          if (this.immichLibraries.length === 1 && !profile.library) {
+            profile.library = this.immichLibraries[0].id;
+            this.editImmichProfile();
+          }
+          return;
+        }
+        if (this.currentView === "settings" && this.settingsGroup === "media") this.acceptImmichProfile(result.connection);
+        this.applyImmichStatus(result.status);
+        this.notify("success", action === "reset" ? "已移除页面保存的配置" : "已保存 Immich 配置",
+          action === "save" ? "图库挂载位置 " + result.connection.root : "");
+      } catch (error) {
+        this.immichProfileError = error.message || "配置操作失败";
+      } finally {
+        this.immichProfileBusy = "";
+      }
+    },
+
+    applyImmichStatus(next, reloadTrash = true) {
+      if (!next) return;
+      const changed = this.immichCache.enabled !== next.enabled;
+      const recycled = this.immichCache.trash_revision !== next.trash_revision || this.immichCache.linked !== next.linked;
+      if (this.immichCleanupPlan !== next.plan || !next.can_clean) this.immichCleanupPlan = null;
+      this.immichCache = next;
+      if (recycled) {
+        this.immichLinkConfirmed = false;
+        if (this.currentView === "immichTrash" && reloadTrash) this.loadImmichTrash().catch(() => {});
+        if (!folderMutationQueues.size && !Object.keys(this.pairDeletingKeys).length) {
+          this.deletedFolders = {};
+          this.deletedPairs = {};
+        }
+        if (this.currentView === "gallery") this.refreshGallery(true).catch(() => {});
+        if (this.currentView === "recent-updates") this.refreshRecentUpdates().catch(() => {});
+      }
+      if (!changed && !recycled) return;
+      this.immichConfirmed = false;
+      this.cancelThumbnailRebuild();
+      this.clearLocalGalleryCaches();
+      this.detailCache = {};
+      this.detailCacheOrder = [];
+      if (changed && this.currentView !== "gallery") this.refreshGallery(true).catch(() => {});
+    },
+
+    async runImmichAction(action) {
+      if (this.immichTaskMessage()) return;
+      const cleanup = action === "cleanup";
+      if (cleanup && (!this.immichCleanupPlan || this.immichCleanupPlan !== this.immichCache.plan)) return;
+      this.immichSubmitting = true;
+      try {
+        const result = await this.api(`/api/settings/immich-cache/${action}`, {
+          method: "POST",
+          body: JSON.stringify({ confirmed: action === "link" ? this.immichLinkConfirmed : cleanup || this.immichConfirmed,
+            plan: this.immichCleanupPlan }),
+        });
+        this.immichCleanupPlan = null;
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "Immich 缓存", result.message);
+      } catch (error) {
+        this.immichCleanupPlan = null;
+        this.refreshStatus().catch(() => {});
+      } finally {
+        this.immichSubmitting = false;
+      }
     },
 
     askThumbnailRebuild(level) {
@@ -10598,6 +10887,7 @@ function galleryApp(initialSettings = {}) {
       const submittedTask = submittedTaskStatusPending;
       submittedTaskStatusPending = false;
       this.pullStatus = health.status || {};
+      this.applyImmichStatus(health.immich_cache);
       this.siteStatus = health.site_status || {};
       this.siteStats = health.site_stats || {};
       this.galleryIndexStatus = health.gallery_index || this.galleryIndexStatus || {};
@@ -10862,7 +11152,7 @@ function galleryApp(initialSettings = {}) {
       try {
         const result = await this.runFolderMutation(folderName, () => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/trash`, {
           method: "POST",
-          body: JSON.stringify({ reason: "不喜欢" }),
+          body: JSON.stringify({ reason: "不喜欢", linked: !!this.immichCache.linked }),
         }));
         this.clearLocalGalleryCaches();
         this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"], { trash: true, tasks: true });
@@ -10885,7 +11175,7 @@ function galleryApp(initialSettings = {}) {
             total_groups: groups.length, total_items: groups.reduce((count, group) => count + group.items.length, 0) };
         }
         if (previousCache) this.cacheDetailPayload(folderName, previousCache);
-        this.notify("error", "移入垃圾桶失败", error.message || "后端删除没有成功，内容已恢复。");
+        this.notify("error", this.immichCache.linked ? "移入回收站失败" : "移入垃圾桶失败", error.message || "后端删除没有成功，内容已恢复。");
       }
     },
 

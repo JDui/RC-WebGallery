@@ -1,0 +1,439 @@
+"""Exercise Immich reads and cleanup with an isolated gallery and no network."""
+from contextlib import closing, nullcontext
+from io import BytesIO
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+from fastapi import HTTPException
+from PIL import Image
+import pytest
+import requests
+
+from app.services.immich_cache import ImmichCache, ImmichError
+
+
+@pytest.fixture
+def gallery(tmp_path, monkeypatch):
+    library = str(uuid4())
+    monkeypatch.setenv("ZZS_IMMICH_API", "https://immich.invalid/api")
+    monkeypatch.setenv("ZZS_IMMICH_LIBRARY", library)
+    monkeypatch.setenv("ZZS_IMMICH_ROOT", "/zzs")
+    album = tmp_path / "data/images/demo"
+    thumbs = album / ".thumbs"
+    thumbs.mkdir(parents=True)
+    buf = BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, "PNG")
+    image = buf.getvalue()
+    items, bodies = [], {}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("""create table assets(id integer primary key, folder_name, pair_index,
+                   media_type, rel_path, thumb_rel_path, small_thumb_rel_path, tiny_thumb_rel_path,
+                   cover_rel_path)""")
+        for i, name in enumerate(("ok", "broken", "changed", "unmatched"), 1):
+            rel = f"images/demo/{name}.png"
+            (album / f"{name}.png").write_bytes(image)
+            thumb = thumbs / f"{name}.webp"
+            thumb.write_bytes(b"local")
+            db.execute("insert into assets values(?, 'demo', ?, 'image', ?, ?, null, null, null)",
+                       (i, i, "data/" + rel, thumb.relative_to(tmp_path).as_posix()))
+            remote = str(uuid4())
+            items.append(dict(id=remote, originalPath="/zzs/" + rel, type="IMAGE",
+                              libraryId=library if name != "unmatched" else str(uuid4())))
+            bodies[remote] = image if name != "broken" else b"invalid"
+
+        def get(url, **kwargs):
+            body = bodies[url.split("/")[-2]]
+            return nullcontext(Mock(status_code=200, iter_content=lambda size: [body]))
+
+        client = Mock()
+        client.headers = {}
+        client.get.side_effect = get
+        client.post.return_value = nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": items}}))
+        monkeypatch.setattr(requests, "Session", lambda: nullcontext(client))
+        storage = SimpleNamespace(
+            config=SimpleNamespace(storage_root=tmp_path, config_dir=tmp_path),
+            db=SimpleNamespace(read_connect=lambda: db, _write_lock=nullcontext()),
+            reference_protection=lambda **kw: nullcontext((set(), Mock())),
+            _safe_cleanup_path=lambda path: path.parent == thumbs,
+        )
+        cache = ImmichCache(storage)
+        cache.key.write_text("test-key")
+        cache.load(Mock(start_background_action=lambda name, label, run: run()))
+        yield cache, thumbs, client, image
+
+
+def test_thumbnail_sizes_and_invalid_request(gallery):
+    cache, _, client, image = gallery
+    cache.submit("enable", {"confirmed": True})
+    client.get.reset_mock()
+    assert cache.thumbnail(1).body == image
+    assert cache.thumbnail(1, size="preview").body == image
+    with pytest.raises(HTTPException) as error:
+        cache.thumbnail(1, size="original")
+    assert error.value.status_code == 400
+    assert [call.kwargs["params"]["size"] for call in client.get.call_args_list] == [
+        "thumbnail", "preview"]
+
+
+def test_preview_fallback_and_per_asset_cooldown(gallery):
+    cache, _, client, image = gallery
+    cache.submit("enable", {"confirmed": True})
+    client.get.reset_mock()
+    get = client.get.side_effect
+    client.get.side_effect = lambda url, **kw: (
+        nullcontext(Mock(status_code=404)) if kw["params"]["size"] == "preview" else get(url, **kw))
+    for _ in range(2):
+        response = cache.thumbnail(1, size="preview")
+        assert response.body == image
+        assert response.headers["cache-control"] == "private, max-age=20"
+    for _ in range(2):
+        assert cache.thumbnail(2, size="preview").headers["location"] == "/storage/data/images/demo/broken.png"
+    assert [call.kwargs["params"]["size"] for call in client.get.call_args_list] == [
+        "preview", "thumbnail", "thumbnail", "preview", "thumbnail"]
+
+
+def test_placeholders_for_matching_immich_assets(gallery):
+    cache, _, client, _ = gallery
+    with client.post.return_value as response:
+        items = response.json()["assets"]["items"]
+    items[0]["thumbhash"] = "AQIDBAUGBwgJCgsMDQ4PEA=="
+    items[1]["thumbhash"] = "invalid!"
+    cache.submit("enable", {"confirmed": True})
+    client.get.reset_mock()
+    ok = dict(url="/storage/data/images/demo/ok.png", small_thumb_url="/api/gallery/immich/1")
+    local = dict(ok, small_thumb_url="/storage/data/images/demo/.thumbs/ok.webp")
+    broken = dict(url="/storage/data/images/demo/broken.png", small_thumb_url="/api/gallery/immich/2")
+    result = cache.with_placeholders({"cover": ok.copy(), "items": [ok, local, broken]})
+    assert result["cover"]["thumbhash"] == result["items"][0]["thumbhash"] == items[0]["thumbhash"]
+    assert "thumbhash" not in local and "thumbhash" not in broken
+    client.get.assert_not_called()
+
+
+def test_confirmation_and_cleanup_revalidation(gallery):
+    cache, thumbs, client, image = gallery
+    with pytest.raises(ImmichError):
+        cache.submit("enable", {})
+    client.post.assert_not_called()
+    cache.submit("enable", {"confirmed": True})
+    status = cache.status()
+    assert (status["matched"], status["total"], status["files"]) == (3, 4, 3)
+    assert cache.thumbnail(1).body == image
+    assert cache.thumbnail(2).headers["location"] == "/storage/data/images/demo/broken.png"
+    plan = status["plan"]
+    for payload in ({"plan": plan}, {"confirmed": True, "plan": "expired"}):
+        with pytest.raises(ImmichError):
+            cache.submit("cleanup", payload)
+    (thumbs / "changed.webp").write_bytes(b"regenerated")
+    cache.submit("cleanup", {"confirmed": True, "plan": plan})
+    assert {p.stem for p in thumbs.iterdir()} == {"broken", "changed", "unmatched"}
+    assert (thumbs.parent / "ok.png").read_bytes() == image
+    assert not cache.status()["can_clean"]
+
+
+def test_network_failure_preserves_local_cache(gallery):
+    cache, thumbs, client, _ = gallery
+    cache.submit("enable", {"confirmed": True})
+    client.get.side_effect = requests.Timeout()
+    assert cache.thumbnail(1).headers["location"] == "/storage/data/images/demo/ok.png"
+    with pytest.raises(ImmichError):
+        cache.submit("cleanup", {"confirmed": True, "plan": cache.status()["plan"]})
+    assert len(list(thumbs.iterdir())) == 4
+    assert not cache.status()["can_clean"]
+
+
+@pytest.fixture
+def library_gallery(gallery, monkeypatch, tmp_path):
+    from app.config import load_config
+    from app.db import Database
+    from app.services.gallery import GalleryService
+    from app.services.media_indexer import MediaIndexer
+    from app.services.storage import StorageService
+    from app.services.thumbnailer import ThumbnailService
+
+    _, _, _, image = gallery
+    monkeypatch.setenv("APP_STORAGE_ROOT", str(tmp_path / "library"))
+    config = load_config()
+    config.config_dir.mkdir(parents=True)
+    db = Database(config.database_path)
+    db.init()
+    storage = StorageService(config)
+    storage.db = db
+    cache = storage.immich_cache = ImmichCache(storage)
+    cache.key.write_text("test-key")
+    indexer = MediaIndexer(db, storage, ThumbnailService())
+    cache.load(Mock(indexer=indexer, start_background_action=lambda name, label, run: run()))
+    service = GalleryService(db, storage)
+
+    def add_image(folder, name):
+        album = config.images_dir / folder
+        album.mkdir(parents=True)
+        (album / f"{name}.png").write_bytes(image)
+        indexer.index_folder(folder, 1, folder, "", folder, folder)
+        return album / ".thumbs"
+
+    return cache, service, add_image
+
+
+def test_gallery_switch_and_restore(library_gallery, gallery):
+    cache, service, add_image = library_gallery
+    db = service.db
+    image = gallery[3]
+    existing = add_image("demo", "ok")
+    db.mark_gallery_index_rebuilt()
+    assert list(existing.rglob("ok.webp"))
+    assert "/storage/" in service.get_gallery_items(view_mode="pair")["items"][0]["image"]["thumb_url"]
+    cache.submit("enable", {"confirmed": True})
+    asset = service.get_gallery_items(view_mode="pair")["items"][0]["image"]
+    assert asset["thumb_url"] == f"/api/gallery/immich/{asset['id']}"
+    assert cache.thumbnail(asset["id"]).body == image
+    new = add_image("new", "later")
+    assert not list(new.rglob("later.webp"))
+    cache.submit("cleanup", {"confirmed": True, "plan": cache.status()["plan"]})
+    assert not list(existing.rglob("ok.webp"))
+    cache.submit("disable", {})
+    assert not cache.enabled
+    assert list(existing.rglob("ok.webp")) and list(new.rglob("later.webp"))
+    for item in service.get_gallery_items(view_mode="pair")["items"]:
+        assert item["image"]["thumb_url"].startswith("/storage/")
+
+
+@pytest.fixture
+def sync_gallery(library_gallery, gallery):
+    cache, service, add_image = library_gallery
+    _, _, client, image = gallery
+    album = add_image("demo", "ok").parent
+    (album / "later.png").write_bytes(image)
+    cache.manager.indexer.index_folder("demo", 1, "demo", "", "demo", "demo")
+    service.db.mark_gallery_index_rebuilt()
+    assets = {a["filename"]: a for a in service.db.list_assets_for_folder("demo")}
+    remote = dict(id=str(uuid4()), originalPath="/zzs/images/demo/ok.png", type="IMAGE",
+                  libraryId=cache.library, isTrashed=False)
+    api = SimpleNamespace(days=17, permissions=["asset.read", "asset.delete"], changes=[], purged=False,
+                          writes=[], searches=[], asset=remote, assets=assets, album=album)
+
+    def search(url, *, json, **kwargs):
+        assert json["libraryId"] == cache.library
+        api.searches.append(json)
+        if api.purged:
+            rows = []
+        elif "trashedAfter" in json:
+            rows = [remote] if remote["isTrashed"] else []
+        elif "updatedAfter" in json:
+            rows = api.changes
+        else:
+            rows = [remote]
+        return nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": rows}}))
+
+    def request(method, url, *, json, **kwargs):
+        endpoint = url.removeprefix(cache.base)
+        if method == "GET":
+            if api.purged and endpoint == "/assets/" + remote["id"]:
+                return nullcontext(Mock(status_code=404))
+            result = {"/server/features": {"trash": True}, "/server/config": {"trashDays": api.days},
+                      "/api-keys/me": {"permissions": api.permissions},
+                      "/assets/" + remote["id"]: remote}[endpoint]
+            return nullcontext(Mock(status_code=200, json=lambda: result))
+        api.writes.append((method, endpoint, json))
+        remote["isTrashed"] = method == "DELETE"
+        return nullcontext(Mock(status_code=204))
+
+    client.post.side_effect = search
+    client.request.side_effect = request
+    client.get.side_effect = lambda *a, **kw: nullcontext(Mock(status_code=200, iter_content=lambda size: [image]))
+    cache.submit("enable", {"confirmed": True})
+    return cache, service, api
+
+
+def test_link_requires_confirmation_permissions_and_trash_policy(sync_gallery):
+    cache, service, api = sync_gallery
+    assert not cache.status()["linked"]
+    with pytest.raises(ImmichError):
+        cache.submit("link", {})
+    api.permissions = ["asset.read"]
+    with pytest.raises(ImmichError, match="asset.delete"):
+        cache.submit("link", {"confirmed": True})
+    assert not cache.sync.enabled
+    api.permissions.append("asset.delete")
+    cache.submit("link", {"confirmed": True})
+    assert cache.status()["days"] == 17
+    with pytest.raises(ImmichError, match="未匹配"):
+        cache.sync.move("demo")
+    api.days = 0
+    with pytest.raises(ImmichError, match="保留期"):
+        cache.sync.move("demo", {api.assets["ok.png"]["pair_index"]})
+    assert api.writes == []
+    assert service.get_gallery_items(view_mode="pair")["total"] == 2
+
+
+def test_linked_pair_round_trip(sync_gallery):
+    cache, service, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    pair = api.assets["ok.png"]["pair_index"]
+    ids = [api.asset["id"]]
+    cache.sync.move("demo", {pair})
+    assert api.writes == [("DELETE", "/assets", {"ids": ids, "force": False})]
+    assert cache.sync.items()[0]["origin"] == "ZZS"
+    assert (api.album / "ok.png").is_file()
+    assert service.get_gallery_items(view_mode="pair")["total"] == 1
+    cache.sync.restore("demo", pair)
+    assert api.writes[-1] == ("POST", "/trash/restore/assets", {"ids": ids})
+    assert not cache.sync.items()
+    assert service.get_gallery_items(view_mode="pair")["total"] == 2
+
+
+def test_failed_first_link_stays_off_after_restart(sync_gallery, gallery):
+    cache, service, api = sync_gallery
+    api.asset["isTrashed"] = True
+    client = gallery[2]
+    search = client.post.side_effect
+
+    def fail_delta(*args, **kwargs):
+        if "updatedAfter" in kwargs["json"]:
+            raise requests.Timeout()
+        return search(*args, **kwargs)
+
+    client.post.side_effect = fail_delta
+    with pytest.raises(ImmichError):
+        cache.submit("link", {"confirmed": True})
+    assert not cache.sync.enabled
+    reopened = ImmichCache(service.storage)
+    reopened.load(cache.manager)
+    assert not reopened.sync.enabled and not reopened.sync.items()
+    assert service.get_gallery_items(view_mode="pair")["total"] == 2
+
+
+def test_remote_purge_keeps_local_original(sync_gallery):
+    cache, service, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    original = api.album / "ok.png"
+    content = original.read_bytes()
+    api.asset["isTrashed"] = True
+    cache.submit("sync", {})
+    assert cache.sync.items()
+    api.purged = True
+    cache.submit("sync", {})
+    assert not cache.sync.items()
+    assert original.read_bytes() == content
+    assert service.get_gallery_items(view_mode="pair")["total"] == 1
+    assert not api.writes
+
+
+def test_incremental_discovery_and_immich_trash_round_trip(sync_gallery):
+    cache, service, api = sync_gallery
+    later = api.assets["later.png"]["id"]
+    assert cache.thumbnail(later).status_code == 307
+    api.changes = [dict(api.asset, id=str(uuid4()), originalPath="/zzs/images/demo/later.png")]
+    cache.submit("sync", {})
+    assert api.searches[-1]["updatedAfter"] < api.searches[-1]["updatedBefore"]
+    assert cache.thumbnail(later).status_code == 200
+    cache.submit("link", {"confirmed": True})
+    api.changes = [api.asset]
+    api.asset["isTrashed"] = True
+    cache.submit("sync", {})
+    assert cache.sync.items()[0]["origin"] == "Immich"
+    assert service.get_gallery_items(view_mode="pair")["total"] == 1
+    api.asset["isTrashed"] = False
+    cache.submit("sync", {})
+    assert not cache.sync.items()
+    assert service.get_gallery_items(view_mode="pair")["total"] == 2
+    assert not api.writes
+
+
+def test_saved_connection_keeps_blank_keys_private_and_resets_to_defaults(gallery):
+    cache, _, _, _ = gallery
+    defaults = cache.connection.public()
+    payload = dict(api="https://photos.invalid/", library=str(uuid4()), root="/photos/",
+                   key="preview-secret", separate=True, trash_key="trash-secret")
+    response = cache.configure("save", payload)
+    public = response["connection"]
+    assert public["api"] == "https://photos.invalid/api" and public["root"] == "/photos"
+    assert public["saved"] and public["has_key"] and public["has_trash_key"]
+    assert "preview-secret" not in str(response) and "trash-secret" not in str(response)
+    reopened = ImmichCache(cache.storage)
+    assert reopened.connection.public() == public
+    reopened.configure("save", dict(payload, key="", trash_key=""))
+    assert reopened.connection.read_key() == "preview-secret"
+    assert reopened.connection.read_key(True) == "trash-secret"
+    with pytest.raises(ImmichError):
+        reopened.configure("reset", {})
+    assert reopened.configure("reset", {"confirmed": True})["connection"] == defaults
+    assert ImmichCache(cache.storage).connection.public() == defaults
+
+
+def test_library_lookup_and_destination_change_require_fresh_keys(gallery):
+    cache, _, client, _ = gallery
+    payload = dict(api="https://immich.invalid", library=cache.library, root="/zzs",
+                   key="preview-secret", separate=True, trash_key="trash-secret")
+    cache.configure("save", payload)
+    changed = dict(payload, api="https://other.invalid", key="", trash_key="")
+    with pytest.raises(ImmichError):
+        cache.configure("libraries", changed)
+    client.get.assert_not_called()
+    with pytest.raises(ImmichError):
+        cache.configure("save", dict(changed, key="new-preview"))
+    assert cache.base == "https://immich.invalid/api"
+    rows = [{"id": cache.library, "name": "图库", "importPaths": ["/zzs"], "ownerId": "ignored"}]
+    client.get.side_effect = None
+    client.get.return_value = nullcontext(Mock(status_code=200, json=lambda: rows))
+    result = cache.configure("libraries", {"api": cache.base, "key": ""})
+    assert client.get.call_args.args[0] == cache.base + "/libraries"
+    assert client.get.call_args.kwargs["allow_redirects"] is False
+    assert client.headers["x-api-key"] == "preview-secret"
+    assert result == {"libraries": [{"id": cache.library, "name": "图库", "paths": ["/zzs"]}]}
+
+
+def test_active_connection_rejects_library_change_and_reset(gallery):
+    cache, _, _, _ = gallery
+    payload = dict(api=cache.base, library=cache.library, root="/zzs", key="preview-secret")
+    cache.configure("save", payload)
+    cache.submit("enable", {"confirmed": True})
+    with pytest.raises(ImmichError):
+        cache.configure("save", dict(payload, library=str(uuid4())))
+    with pytest.raises(ImmichError):
+        cache.configure("reset", {"confirmed": True})
+    assert cache.connection.public()["library"] == payload["library"]
+    assert cache.enabled
+
+
+@pytest.mark.parametrize("locations", [0, 1, 2], ids=["no-match", "unique", "ambiguous"])
+def test_discover_connection_by_original_path(gallery, locations):
+    cache, _, client, image = gallery
+    cache.configure("save", dict(api=cache.base, library=cache.library, root="/zzs", key="prior-key"))
+    previous = cache.connection.public()
+    candidates = [(str(uuid4()), "/mnt/external/photos"), (str(uuid4()), "/other/photos")][:locations]
+
+    def asset(library, path, size=len(image)):
+        return dict(id=str(uuid4()), libraryId=library, originalPath=path, type="IMAGE",
+                    exifInfo={"fileSizeInByte": size})
+
+    suffix = "/images/demo/ok.png"
+    rows = [asset(str(uuid4()), "/wrong/images/another/ok.png"),
+            asset(str(uuid4()), "/backup" + suffix + ".bak"),
+            asset(str(uuid4()), "/resized" + suffix, size=len(image) + 1)]
+    rows.extend(asset(library, root + suffix) for library, root in candidates)
+
+    def search(url, *, json, **kwargs):
+        assert url == "https://discovery.invalid/api/search/metadata"
+        assert "libraryId" not in json and json["withExif"]
+        assert json["originalPath"].startswith("/images/demo/")
+        matches = [row for row in rows if json["originalPath"] in row["originalPath"]]
+        return nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": matches}}))
+
+    client.post.side_effect = search
+    result = cache.configure("save", {"api": "https://discovery.invalid", "key": "new-key"})
+    client.post.assert_called()
+    assert "new-key" not in str(result)
+    reopened = ImmichCache(cache.storage)
+    if locations == 1:
+        library, root = candidates[0]
+        assert result["connection"]["library"] == library
+        assert reopened.source == ["https://discovery.invalid/api", library, root + "/"]
+        assert reopened.connection.read_key() == "new-key"
+    else:
+        assert result["error"]
+        assert {(m["library"], m["root"]) for m in result["matches"]} == set(candidates)
+        assert cache.connection.public() == reopened.connection.public() == previous
+        assert reopened.connection.read_key() == "prior-key"

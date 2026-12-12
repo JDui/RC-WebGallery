@@ -111,6 +111,8 @@ class Database:
         self.layout_version = 0
         self._dataset_id = None
         self._shard_columns = {}
+        self.recycled_pairs = frozenset()
+        self._recycle_version = 0
         self._write_lock = PriorityRLock()
         self.backups = DatabaseBackups(self)
         self.exclusive_maintenance = False
@@ -250,7 +252,32 @@ class Database:
             quoted = schema.replace('"', '""')
             conn.execute(f'pragma "{quoted}".cache_size = -{per_database}')
 
+    def reload_recycled_pairs(self):
+        with self.read_connect() as conn:
+            pairs = frozenset(tuple(row) for row in conn.execute(
+                "select distinct folder_name,pair_index from main.immich_recycle"))
+        if pairs != self.recycled_pairs:
+            self.recycled_pairs = pairs
+            self._recycle_version += 1
+
+    def visible_assets(self, assets):
+        if not self.recycled_pairs:
+            return assets
+        return [a for a in assets if (a["folder_name"], a["pair_index"]) not in self.recycled_pairs]
+
     def init(self) -> None:
+        self._init_schema()
+        with self.connect() as conn:
+            conn.execute("""create table if not exists main.immich_recycle(
+                remote text not null, folder_name text not null, pair_index integer not null,
+                remote_path text not null, noted text not null, origin text not null,
+                retired integer not null default 0, primary key(folder_name,pair_index,remote))""")
+            conn.execute("create index if not exists main.immich_recycle_remote on immich_recycle(remote)")
+            conn.execute("""create table if not exists main.immich_recycle_dirty(
+                folder_name text primary key)""")
+        self.reload_recycled_pairs()
+
+    def _init_schema(self) -> None:
         if self.shards_enabled:
             with self.connect() as conn:
                 check_database(conn, ('main', 'control', 'browse', *SHARDS))
@@ -1945,7 +1972,8 @@ class Database:
                     break
                 after = int(rows[-1]["id"])
                 for row in rows:
-                    yield dict(row)
+                    if (row["folder_name"], row["pair_index"]) not in self.recycled_pairs:
+                        yield dict(row)
 
     def list_all_assets(self, *, images_only: bool = False) -> list[dict[str, Any]]:
         with self.read_connect() as conn:
@@ -2092,7 +2120,8 @@ class Database:
             for row in rows:
                 if str(row["folder_name"]) in excluded_folders:
                     continue
-                if table == "assets" and int(row["id"]) in excluded_assets:
+                if table == "assets" and (int(row["id"]) in excluded_assets or
+                        (row["folder_name"], row["pair_index"]) in self.recycled_pairs):
                     continue
                 values = self._duplicate_content_values(table, row)
                 if not include_fingerprints and table == "assets":
@@ -2132,7 +2161,7 @@ class Database:
     def _duplicate_revision(self, conn: sqlite3.Connection) -> str:
         schemas = SHARDS if self.shards_enabled else ("main",)
         counters = [str(conn.execute(f"select revision from {schema}.content_revision where id=1").fetchone()[0]) for schema in schemas]
-        return ":".join((str(self.layout_version), str(self._dataset_id), *counters))
+        return ":".join((str(self.layout_version), str(self._dataset_id), str(self._recycle_version), *counters))
 
     def duplicate_content_revision(self) -> str:
         with self.read_connect() as conn:
@@ -2488,7 +2517,7 @@ class Database:
                         count(*) as all_count,
                         sum(case when has_livephoto = 1 then 1 else 0 end) as livephoto_count,
                         sum(case when is_favorite = 1 then 1 else 0 end) as favorites_count
-                    from {source_table}
+                    from {source_table} {"where asset_count > 0" if source_table == "folder_index" else ""}
                     """
                 ).fetchone()
                 output["all"] = {"count": int(row["all_count"] or 0), "label": labels["all"]}
@@ -2498,6 +2527,7 @@ class Database:
                 count = conn.execute("""
                     select count(*) from folders f where exists (
                         select 1 from assets a where a.folder_name = f.folder_name and a.media_type = 'video'
+                        and not exists(select 1 from main.immich_recycle r where r.folder_name=a.folder_name and r.pair_index=a.pair_index)
                     )
                 """).fetchone()[0]
                 output["video"] = {"count": int(count or 0), "label": labels["video"]}
@@ -2997,8 +3027,9 @@ class Database:
                         select count(*)
                         from (
                             select folder_name, pair_index
-                            from assets
+                            from assets a
                             where media_type in ('image', 'livephoto')
+                              and not exists(select 1 from main.immich_recycle r where r.folder_name=a.folder_name and r.pair_index=a.pair_index)
                             group by folder_name, pair_index
                         )
                     ) as asset_pair_rows
@@ -3185,14 +3216,14 @@ class Database:
                     sum(case when has_images = 1 and has_livephoto = 1 then 1 else 0 end) as paired_count,
                     sum(case when not (has_images = 1 and has_livephoto = 1) then 1 else 0 end) as unpaired_count,
                     sum(case when is_favorite = 1 then 1 else 0 end) as favorites_count
-                from folder_index
+                from folder_index where asset_count > 0
                 """
             ).fetchone()
             months = conn.execute(
                 """
                 select distinct year_key, month_key
                 from folder_index
-                where coalesce(month_key, '') != ''
+                where asset_count > 0 and coalesce(month_key, '') != ''
                 order by year_key desc, month_key desc
                 """
             ).fetchall()
@@ -3202,7 +3233,7 @@ class Database:
                        max(subscription_name) as name,
                        count(*) as count
                 from folder_index
-                where coalesce(subscription_uid, '') != ''
+                where asset_count > 0 and coalesce(subscription_uid, '') != ''
                 group by subscription_uid
                 order by lower(coalesce(max(subscription_name), subscription_uid)) asc
                 """
@@ -3250,12 +3281,12 @@ class Database:
                     (
                         select latest.pub_time
                         from folder_index as latest
-                        where latest.subscription_uid = folder_index.subscription_uid
+                        where latest.subscription_uid = folder_index.subscription_uid and latest.asset_count > 0
                         order by latest.pub_ts desc, latest.folder_name desc
                         limit 1
                     ) as latest_content_at
                 from folder_index
-                where coalesce(folder_index.subscription_uid, '') != ''
+                where folder_index.asset_count > 0 and coalesce(folder_index.subscription_uid, '') != ''
                 group by folder_index.subscription_uid
                 """
             ).fetchall()
@@ -3299,6 +3330,8 @@ class Database:
         clauses = ["1 = 1"]
         params: list[Any] = []
         column = lambda name: f"{table_alias}.{name}"
+        if table_alias == "folder_index":
+            clauses.append("folder_index.asset_count > 0")
         if subscription_uids:
             normalized = [str(uid) for uid in subscription_uids if str(uid).strip()]
             if normalized:
@@ -3358,6 +3391,8 @@ class Database:
 
     def clear_content_data(self) -> None:
         with self.connect() as conn:
+            conn.execute("delete from main.immich_recycle")
+            conn.execute("delete from main.immich_recycle_dirty")
             conn.execute("delete from pair_index")
             conn.execute("delete from folder_index")
             conn.execute("delete from assets")
@@ -3371,3 +3406,4 @@ class Database:
             conn.execute("delete from duplicate_group_cache")
             # The queued clear operation still needs to publish its completion.
             conn.execute("delete from task_runs where status != 'running'")
+        self.reload_recycled_pairs()

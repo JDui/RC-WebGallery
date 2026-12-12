@@ -1401,6 +1401,35 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .thumbnail-level-row .confirm-anchor { min-width: 0; }
 .settings-icon-reset-row > strong { font-size: 13px; }
 .settings-grid .thumbnail-settings-card { grid-column: auto; }
+.immich-cache-card h4 .inline-tag { margin-left: auto; }
+.immich-cache-card .toggle-row input[type="checkbox"] {
+    flex: 0 0 16px; width: 16px; height: 16px; padding: 0; margin: 0;
+    appearance: auto; accent-color: var(--accent); cursor: pointer;
+}
+.immich-results { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.immich-results p { margin: 4px 0; overflow-wrap: anywhere; line-height: 1.5; }
+.immich-results .immich-error { color: var(--danger); }
+.immich-cache-card .button-row { flex-wrap: wrap; gap: 6px; }
+.immich-connection { padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+.immich-connection fieldset {
+    border: 0; margin: 12px 0 0; padding: 0; min-width: 0; display: grid; gap: 12px;
+    grid-template-columns: minmax(0, 1fr);
+}
+.immich-connection .immich-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.immich-connection .immich-options > button { white-space: normal; overflow-wrap: anywhere; height: auto; }
+.immich-connection fieldset label { min-width: 0; margin: 0; }
+.immich-connection fieldset .ui-field { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.immich-connection fieldset input[readonly] { color: var(--muted); }
+.immich-connection .settings-error { margin: 8px 0 0; overflow-wrap: anywhere; }
+.immich-link-settings { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.immich-link-settings .button-row { margin-top: 10px; }
+.immich-recycle-row { display: flex; align-items: center; gap: 12px; }
+.immich-recycle-row .panel-card-main { min-width: 0; overflow-wrap: anywhere; }
+.immich-recycle-row .secondary-button { flex-shrink: 0; }
+@media (pointer: coarse) {
+    .immich-cache-card .toggle-row, .immich-cache-card .button-row > button,
+    .immich-cache-card .heading-with-help .secondary-button { min-height: 44px; }
+}
 .thumbnail-level-row { grid-template-columns: 40px minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; padding: 8px; }
 .thumbnail-level-row strong { grid-column: auto; font-size: 13px; }
 .thumbnail-level-row label:has(> .ui-field) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px; font-size: 11px; }

@@ -26,6 +26,11 @@ class SchedulerService:
     def reload(self) -> None:
         settings = self.db.get_settings()
         self.scheduler.remove_all_jobs()
+        cache = getattr(getattr(self.pull_manager, "storage", None), "immich_cache", None)
+        if cache:
+            self.scheduler.add_job(cache.sync.tick, IntervalTrigger(seconds=60),
+                                   next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
+                                   id="immich-delta", replace_existing=True, max_instances=1, coalesce=True)
         self.scheduler.add_job(self.database_backup, IntervalTrigger(hours=24),
                                next_run_time=datetime.now(timezone.utc) + timedelta(minutes=5),
                                id='database-backup', replace_existing=True, max_instances=1)

@@ -100,7 +100,9 @@ test('viewer loading indicator fades after reveal, stops on failure, and ignores
   const html=fs.readFileSync(path.join(root,'../templates/index.html'),'utf8');
   assert.match(html,/viewer-stage-preview" fetchpriority="high"/);
   assert.match(html,/data-testid="viewer-original-loading"[^>]+x-transition.opacity.duration.280ms/);
-  assert.match(html,/@click="confirmDeleteViewerPair\(\)">确认删除<\/button>/);
+  const confirmButton = html.match(/<button\b[^>]*@click="confirmDeleteViewerPair\(\)"[^>]*>/)?.[0];
+  assert.ok(confirmButton);
+  assert.match(confirmButton, /x-text="immichCache\.linked \? '确认移入回收站' : '确认删除'"/);
   assert.doesNotMatch(html,/确认永久删除，不可恢复/);
 });
 

@@ -154,6 +154,7 @@ class MediaIndexer:
         progress: ProgressCallback | None = None,
         cooperate: CooperateCallback | None = None,
         thumbnail_workers: int | None = None,
+        restore_local: bool = False,
     ) -> None:
         # Page-index repair reuses valid files. Only an explicit thumbnail
         # rebuild should discard derivatives and force every image to re-encode.
@@ -191,13 +192,14 @@ class MediaIndexer:
                         "current": folder_name,
                     }
                 )
-            if clear_derivatives:
+            if clear_derivatives and not self.storage.uses_immich:
                 self.storage.clear_folder_thumbnail_derivatives(folder_name)
             assets = self._backfill_thumbnails(
                 self.db.list_assets_for_folder(folder_name),
                 progress=thumbnail_progress,
                 cooperate=cooperate,
                 thumbnail_workers=thumbnail_workers,
+                restore_local=restore_local,
             )
             self._replace_gallery_index(folder, assets)
             if progress:
@@ -234,7 +236,24 @@ class MediaIndexer:
         progress: ProgressCallback | None = None,
         cooperate: CooperateCallback | None = None,
         thumbnail_workers: int | None = None,
+        restore_local: bool = False,
     ) -> list[dict]:
+        if self.storage.uses_immich and not restore_local:
+            return assets
+        if restore_local:
+            for asset in assets:
+                if asset.get("media_type") not in ("livephoto", "video") or asset.get("cover_rel_path"):
+                    continue
+                if cooperate:
+                    cooperate()
+                source = self.storage.resolve_storage_path(asset["rel_path"])
+                if source and source.is_file():
+                    cover = source.parent / ".covers" / (source.stem + ".jpg")
+                    if self.thumbnailer.ensure_video_cover(source, cover) or cover.is_file():
+                        asset["cover_rel_path"] = self.storage.relative_to_storage(cover)
+                        with self.db.connect() as conn:
+                            conn.execute("update assets set cover_rel_path=? where id=?",
+                                         (asset["cover_rel_path"], asset["id"]))
         output: list[dict] = []
         if not assets:
             return output
@@ -322,6 +341,10 @@ class MediaIndexer:
         )
 
     def _replace_gallery_index(self, folder: dict, assets: list[dict]) -> None:
+        if self.db.recycled_pairs:
+            assets = self.db.visible_assets(assets)
+            folder = {**folder, "has_images": any(a["media_type"] == "image" for a in assets),
+                      "has_livephoto": any(a["media_type"] == "livephoto" for a in assets)}
         image_assets = [asset for asset in assets if asset["media_type"] == "image"]
         livephoto_assets = [asset for asset in assets if asset["media_type"] == "livephoto"]
         preview_assets = image_assets or assets
@@ -409,7 +432,7 @@ class MediaIndexer:
             small_thumb_path = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             width = height = None
             sidecar_result = None
-            if generate_derivatives:
+            if generate_derivatives and not self.storage.uses_immich:
                 sidecar_result = self.sidecar.derive_image(file_path, thumb_path, small_thumb_path, self.thumbnailer.sidecar_options())
                 if sidecar_result:
                     width = sidecar_result.get("width")
@@ -436,7 +459,8 @@ class MediaIndexer:
                     "small_thumb_rel_path": self.storage.relative_to_storage(small_thumb_path) if small_thumb_path.exists() else None,
                     "width": width,
                     "height": height,
-                    "duplicate_fingerprint": image_fingerprint(small_thumb_path if small_thumb_path.exists() else file_path),
+                    "duplicate_fingerprint": image_fingerprint(
+                        small_thumb_path if not self.storage.uses_immich and small_thumb_path.exists() else file_path),
                     "metadata": {
                         "kind": "image",
                         "pair_hash": self._image_hash(file_path),
@@ -485,7 +509,7 @@ class MediaIndexer:
                     provided_cover = None
             cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             small_cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
-            if generate_derivatives:
+            if generate_derivatives and not self.storage.uses_immich:
                 if not provided_cover:
                     self.thumbnailer.ensure_video_cover(file_path, cover_path)
                 if cover_path.exists():

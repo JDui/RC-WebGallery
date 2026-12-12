@@ -401,7 +401,13 @@ class PullManager:
             "message": "订阅已暂停" if next_status == "paused" else "订阅已继续",
         }
 
+    def _guard_local_delete(self) -> None:
+        cache = getattr(self.storage, "immich_cache", None)
+        if cache and cache.sync.enabled is True:
+            raise RuntimeError("此操作会直接清理原文件。请使用图库回收站，或先关闭 Immich 回收站联动")
+
     def unsubscribe_and_delete(self, uid: str) -> dict[str, Any]:
+        self._guard_local_delete()
         if not self.db.get_subscription(uid):
             raise RuntimeError("订阅不存在")
         queued = self._queue_or_start("unsubscribe", "退订并删除相关内容", self._run_unsubscribe, str(uid), queue_rank=10)
@@ -411,6 +417,7 @@ class PullManager:
         task_id = self.db.create_task_run("unsubscribe", "running", "退订并删除相关内容")
         removed_folders = 0
         try:
+            self._guard_local_delete()
             for folder in self.db.iter_folders(subscription_uids=[uid]):
                 self._cooperate()
                 self.db.clear_deleted_pair_marks(folder["top_dynamic_id"], folder["source_dynamic_id"])
@@ -614,6 +621,8 @@ class PullManager:
             self._run_next_queued_task()
 
     def start_thumbnail_rebuild(self, level: str) -> dict[str, Any]:
+        if self.storage.uses_immich:
+            raise RuntimeError("请先关闭 Immich 缓存再重建本地缩略图")
         if level not in {"small", "thumb"}:
             raise RuntimeError("缩略图等级无效")
         level = "thumb"
@@ -728,6 +737,8 @@ class PullManager:
     def status(self) -> dict[str, Any]:
         task_types = [
             "pull", "review", "validate", "startup", "index", "thumbnail-rebuild", "site-sync",
+            "immich-enable", "immich-refresh", "immich-cleanup", "immich-disable",
+            "immich-link", "immich-unlink", "immich-sync",
             "storage-cleanup", "icons", "subscription-icons", "site-icons", "xhs-icons", "duplicate-trash",
             "duplicate-resolve", "duplicate-cleanup",
             'xhs-sync', 'xhs-import', 'xhs-verify', 'xhs-authors', 'duplicate-scan', 'database-backup',
@@ -872,6 +883,9 @@ class PullManager:
         raise RuntimeError("当前任务不支持重试")
 
     def move_to_trash(self, folder_name: str, reason: str = "不喜欢") -> dict[str, Any]:
+        cache = getattr(self.storage, "immich_cache", None)
+        if cache and cache.sync.enabled is True:
+            return cache.sync.move(folder_name)
         self._background_checkpoint()
         folder = self.db.get_folder(folder_name)
         if not folder:
@@ -960,8 +974,10 @@ class PullManager:
         return {"ok": True, "message": "已忽略并移入垃圾桶"}
 
     def clear_all_content(self) -> dict[str, Any]:
+        self._guard_local_delete()
         def clear() -> dict[str, Any]:
             self._cooperate()
+            self._guard_local_delete()
             removed = self.storage.clear_library_data()
             self.db.clear_content_data()
             self.cleanup.run()
@@ -979,6 +995,9 @@ class PullManager:
         refresh_counts: bool = True,
         reason: str = "手动删除",
     ) -> dict[str, Any]:
+        cache = getattr(self.storage, "immich_cache", None)
+        if cache and cache.sync.enabled is True:
+            return cache.sync.move(folder_name, {int(pair_index)})
         self._background_checkpoint()
         folder = self.db.get_folder(folder_name)
         if not folder:
@@ -1031,6 +1050,12 @@ class PullManager:
             targets_by_folder.setdefault(folder_name, set()).add(pair_index)
 
         removed = []
+        cache = getattr(self.storage, "immich_cache", None)
+        if cache and cache.sync.enabled is True:
+            for folder_name, pairs in targets_by_folder.items():
+                cache.sync.move(folder_name, pairs)
+                removed.extend({"folder_name": folder_name, "pair_index": pair} for pair in sorted(pairs))
+            return {"removed": removed, "sidebar_counts": self._refresh_delete_sidebar_counts()}
         removed_assets: list[dict[str, Any]] = []
         deleted_pair_marks: list[dict[str, Any]] = []
         folder_updates: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
@@ -1129,6 +1154,8 @@ class PullManager:
                     try:
                         self.move_to_trash(folder_name, reason=f"重复内容，保留 {keep_folder_name}")
                     except RuntimeError:
+                        if self.storage.uses_immich and self.storage.immich_cache.sync.enabled:
+                            raise
                         continue
                     removed.append(folder_name)
                 duplicate_payload = self.duplicate_service.remove_folders(removed, change=change)
@@ -2044,6 +2071,8 @@ class PullManager:
                 target=f"重建 {level} 缩略图",
                 next_step="并发生成缩略图",
             )
+            if self.storage.uses_immich:
+                raise RuntimeError("Immich 缓存已启用，已跳过本地缩略图重建")
             removed = self.storage.clear_thumbnail_level("small")
             self._cooperate()
             self.indexer.rebuild_gallery_indexes(
@@ -2303,6 +2332,7 @@ class PullManager:
         }
         cookie_state = self.auth.get_cookie_state()
         wanted_uids = [str(uid) for uid in target_uids] if target_uids else None
+        recycled = {name for name, _ in self.db.recycled_pairs}
         folders = self.db.iter_folders(subscription_uids=wanted_uids)
         total_folders = self.db.folder_count(wanted_uids)
         self._set_progress(
@@ -2348,6 +2378,9 @@ class PullManager:
                 next_step="修复缺失素材" if cookie_state.cookie else "统计校验结果",
                 stats=stats,
             )
+            if folder["folder_name"] in recycled:
+                stats["skipped"] += 1
+                continue
             stats["deduped_files"] += self._dedupe_folder_files(folder["folder_name"])
             if not cookie_state.cookie:
                 stats["skipped"] += 1
@@ -3108,8 +3141,9 @@ class PullManager:
             [reason],
             payload,
         )
-        self.storage.remove_folder_assets(folder["folder_name"])
-        self.db.delete_folder(folder["folder_name"])
+        if not getattr(self.storage, "immich_cache", None) or not self.storage.immich_cache.sync.enabled:
+            self.storage.remove_folder_assets(folder["folder_name"])
+            self.db.delete_folder(folder["folder_name"])
 
     def _folder_has_duplicate_prefixes(self, folder: Path) -> bool:
         if not folder.exists():

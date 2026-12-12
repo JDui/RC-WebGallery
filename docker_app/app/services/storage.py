@@ -122,6 +122,17 @@ class StorageService:
         self.config = config
         self.priority = priority
         self.db = None
+        self.immich_cache = None
+
+    @property
+    def uses_immich(self) -> bool:
+        return bool(self.immich_cache and self.immich_cache.enabled)
+
+    def preview_asset(self, asset):
+        if asset and self.uses_immich and asset.get("id"):
+            url = f"/api/gallery/immich/{asset['id']}"
+            return {**asset, "small_thumb_url": url, "thumb_url": url, "cover_url": url}
+        return asset
 
     def prepare_folder(self, folder_name: str, source: str, pub_date: str | None) -> None:
         """Allocate once; existing legacy paths stay valid until explicit migration."""
@@ -272,7 +283,7 @@ class StorageService:
         return removed
 
     @contextmanager
-    def reference_protection(self):
+    def reference_protection(self, *, exclude_media_thumbs=False):
         """Reuse one exact, disk-backed protection snapshot for a cleanup batch.
 
         Callers must let a changed-reference error stop/retry the batch; a
@@ -285,7 +296,7 @@ class StorageService:
                     watch = _ReferenceWatch(self.db)
                 stack.callback(watch.close)
             protected = stack.enter_context(_DiskPaths(self.config.data_dir))
-            for path in self._reference_paths():
+            for path in self._reference_paths(exclude_media_thumbs=exclude_media_thumbs):
                 protected.add(path)
             if watch is not None:
                 watch.check()
@@ -440,10 +451,13 @@ class StorageService:
         with self._trash_candidates(trash_items) as (files, _):
             yield from files
 
-    def _reference_paths(self, *, include_legacy_thumbnails: bool = True) -> Iterator[Path]:
+    def _reference_paths(self, *, include_legacy_thumbnails: bool = True, exclude_media_thumbs=False) -> Iterator[Path]:
         if self.db is None:
             return
         asset_fields = _REFERENCE_FIELDS['assets']
+        if exclude_media_thumbs:
+            asset_fields = tuple(field for field in asset_fields if field not in (
+                'thumb_rel_path', 'small_thumb_rel_path', 'tiny_thumb_rel_path'))
         if not include_legacy_thumbnails:
             asset_fields = tuple(field for field in asset_fields if field not in ('thumb_rel_path', 'tiny_thumb_rel_path'))
         tables = (

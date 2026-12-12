@@ -8,6 +8,10 @@ services:
     environment:
       APP_REPO_ROOT: /workspace
       APP_STORAGE_ROOT: /workspace/storage
+      # Optional fallback. Configure thumbnails and trash in ZZS Settings or use key files (see README).
+      # ZZS_IMMICH_API: http://immich-server:2283/api
+      # ZZS_IMMICH_LIBRARY: <external-library-uuid>
+      # ZZS_IMMICH_ROOT: /zzs
     volumes:
       - ..:/workspace
     restart: unless-stopped

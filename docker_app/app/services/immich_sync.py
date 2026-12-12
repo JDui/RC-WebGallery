@@ -1,0 +1,379 @@
+"""Incremental Immich reads and reversible, library-scoped trash operations."""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+import re
+import sqlite3
+import time
+from uuid import UUID, uuid4
+
+from app.services.immich_cache import ImmichError, _identity
+from app.services.utils import now_iso
+
+
+class ImmichSync:
+    def __init__(self, cache):
+        self.cache = cache
+        self.error = ""
+        self.last = None
+        self.revision = ""
+        self.next_check = 0
+
+    @property
+    def db(self):
+        return self.cache.storage.db
+
+    @property
+    def enabled(self):
+        return bool(self.cache.enabled and self.cache.state.get("linked"))
+
+    @staticmethod
+    def previewable(asset):
+        return not (asset.get("isOffline") or asset.get("isTrashed") or asset.get("isEdited")
+                    or asset.get("visibility") in ("locked", "hidden"))
+
+    def status(self):
+        return {"linked": self.enabled, "sync_error": self.error, "last_sync": self.last,
+                "trash_revision": self.revision, "trash_count": getattr(self, "count", 0)}
+
+    def submit(self, action, payload):
+        if not self.cache.enabled:
+            raise ImmichError("请先检测并启用 Immich 缓存")
+        if action == "link" and payload.get("confirmed") is not True:
+            raise ImmichError("请确认开启双向删除和恢复")
+        labels = {"link": "启用 Immich 回收站", "unlink": "关闭回收站联动", "sync": "同步 Immich 变更"}
+        return self.cache.manager.start_background_action("immich-" + action, labels[action],
+                                                         lambda: self.refresh(action))
+
+    def tick(self):
+        if not self.cache.enabled or time.monotonic() < self.next_check:
+            return
+        upgrade = getattr(self.cache.manager, "data_upgrade", None)
+        if upgrade and upgrade.blocked:
+            return
+        if not self.cache.lock.acquire(blocking=False):
+            return
+        try:
+            self.refresh("sync")
+        except Exception:
+            # Never log headers, requested URLs, or upstream response bodies.
+            self.next_check = time.monotonic() + 120
+        finally:
+            self.cache.lock.release()
+
+    def _request(self, client, method, endpoint, *, data=None, allow_missing=False):
+        with client.request(method, self.cache.base + endpoint, json=data, timeout=(4, 30),
+                            allow_redirects=False) as response:
+            if allow_missing and response.status_code in (400, 403, 404):
+                return None
+            if not 200 <= response.status_code < 300:
+                raise ImmichError(f"Immich 请求失败（HTTP {response.status_code}），请检查服务和密钥权限")
+            if method != "GET":
+                return None
+            try:
+                result = response.json()
+            except ValueError:
+                raise ImmichError("Immich 响应无效") from None
+            if not isinstance(result, dict):
+                raise ImmichError("Immich 响应无效")
+            return result
+
+    def _policy(self, client):
+        features = self._request(client, "GET", "/server/features")
+        days = self._request(client, "GET", "/server/config").get("trashDays")
+        if features.get("trash") is not True or type(days) is not int or days < 1:
+            raise ImmichError("Immich 回收站未启用或保留期无效，已暂停联动")
+        return days
+
+    def _check_source(self):
+        if not self.cache.enabled or self.cache.source != self.cache.state.get("source"):
+            raise ImmichError("图库配置已改变，请核对原外部库后重新检测")
+
+    def refresh(self, action):
+        cache = self.cache
+        with cache.lock, closing(sqlite3.connect(cache.path)) as conn:
+            try:
+                if action == "unlink":
+                    if self.items():
+                        raise ImmichError("请先恢复或在 Immich 中处理完回收站内的项目，再关闭联动")
+                    cache._save(conn, {**cache.state, "linked": False, "days": None})
+                    self.error = ""
+                    return {"message": "已关闭回收站联动"}
+                self._check_source()
+                started = datetime.now(timezone.utc)
+                linked = self.enabled or action == "link"
+                days = None
+                if linked:
+                    with cache._client(recycle=True) as client:
+                        days = self._policy(client)
+                        if action == "link":
+                            perms = set(self._request(client, "GET", "/api-keys/me").get("permissions", []))
+                            if "all" not in perms and not {"asset.read", "asset.delete"} <= perms:
+                                raise ImmichError("回收站密钥需要 asset.read 和 asset.delete 权限")
+                        changes = self._pull_trash(client)
+                with cache._client() as client:
+                    self._delta(conn, client, started)
+                cache._save(conn, {**cache.state, "linked": linked, "days": days, "cursor": started.isoformat()})
+                if linked:
+                    self._apply(*changes)
+                self.last = now_iso()
+                self.error = ""
+                self.next_check = time.monotonic() + (55 if linked else 290)
+                return {"message": "已同步 Immich 变更"}
+            except Exception as exc:
+                self.error = str(exc) if isinstance(exc, ImmichError) else "同步中断，请检查 Immich 后重试"
+                raise
+
+    def _delta(self, conn, client, started):
+        cursor = self.cache.state.get("cursor") or self.cache.state.get("checked")
+        since = datetime.fromisoformat(cursor).astimezone(timezone.utc) - timedelta(minutes=2)
+        filters = {"updatedAfter": since.isoformat(), "updatedBefore": started.isoformat(), "withDeleted": True}
+        conn.execute("create table if not exists blur(remote text primary key,value text) without rowid")
+        for rel, remote, asset in self.cache.search(client, filters):
+            if asset.get("isTrashed") and self.enabled:
+                # Recycled pairs are filtered before serving. Keep their links for instant restore.
+                continue
+            if not self.previewable(asset):
+                conn.execute("delete from links where remote=? or path=?", (remote, rel))
+                continue
+            local = self.cache._regular(rel)
+            if not local:
+                continue
+            self.cache.remember_hash(conn, "blur", remote, asset)
+            identity = _identity(local.stat())
+            paths = [rel]
+            if rel.startswith("data/sites/"):
+                paths += self._mirrors(rel, local)
+            for path in paths:
+                conn.execute("insert or replace into links values(?,?,?)", (path, remote, identity))
+
+    def _mirrors(self, rel, source):
+        # A generic hard link can be an unrelated post. Require the site/post identity as well.
+        with self.db.read_connect() as db:
+            rows = db.execute("""select p.source_id,p.id,s.filename from site_assets s join site_posts p
+                on p.id=s.post_id where s.rel_path=? and s.status='ready'""", (rel,)).fetchall()
+            result = []
+            for source_id, post, filename in rows:
+                prefix = f"site_{source_id}_{post}_"
+                for path, name in db.execute("""select rel_path,filename from assets where
+                    substr(folder_name,1,?)=? and media_type='image'""", (len(prefix), prefix)):
+                    target = self.cache._regular(path)
+                    if target and re.sub(r"^\d{3,}__", "", name) == filename and target.samefile(source):
+                        result.append(path)
+            return result
+
+    def _asset(self, client, remote, *, missing=False):
+        asset = self._request(client, "GET", f"/assets/{UUID(remote)}", allow_missing=missing)
+        if asset is None:
+            return None
+        if (asset.get("id") != remote or asset.get("libraryId") != self.cache.library
+                or not str(asset.get("originalPath") or "").startswith(self.cache.prefix)
+                or asset.get("isOffline") or not isinstance(asset.get("isTrashed"), bool)):
+            raise ImmichError("资产离线、已移动或不属于指定外部库，未继续操作")
+        return asset
+
+    def _relative(self, asset):
+        return "data/" + asset["originalPath"][len(self.cache.prefix):]
+
+    def _records(self, folder=None, pair=None):
+        with self.db.read_connect() as db:
+            if folder is None:
+                rows = db.execute("select * from main.immich_recycle where retired=0")
+            else:
+                rows = db.execute("select * from main.immich_recycle where folder_name=? and pair_index=?",
+                                  (folder, pair))
+            return [dict(r) for r in rows]
+
+    def items(self):
+        with self.db.read_connect() as db:
+            rows = db.execute("""select r.folder_name,r.pair_index,r.origin,r.noted,f.title,f.subscription_name
+                from main.immich_recycle r left join folders f on f.folder_name=r.folder_name
+                where r.retired=0 group by r.folder_name,r.pair_index order by r.noted desc""")
+            return [dict(row) for row in rows]
+
+    def _pull_trash(self, client):
+        # Query only the trash, including items deleted while this instance was off.
+        previous = defaultdict(list)
+        for row in self._records():
+            previous[row["remote"]].append(row)
+        seen = set()
+        additions, restored, retired = [], set(), set()
+        for rel, remote, asset in self.cache.search(client, {"trashedAfter": "1970-01-01T00:00:00Z"}):
+            if not asset.get("isTrashed"):
+                continue
+            seen.add(remote)
+            if asset.get("isOffline") or remote in previous:
+                continue
+            local = self.cache._regular(rel)
+            if not local:
+                continue
+            paths = [rel]
+            if rel.startswith("data/sites/"):
+                paths += self._mirrors(rel, local)
+            with self.db.read_connect() as db:
+                for path in paths:
+                    rows = db.execute("""select folder_name,pair_index from assets where rel_path=?
+                        and ((media_type='image' and ?='IMAGE') or (media_type in ('video','livephoto') and ?='VIDEO'))""",
+                        (path, asset.get("type"), asset.get("type"))).fetchall()
+                    for folder, pair in rows:
+                        additions.append((remote, folder, pair, rel, now_iso(), "Immich"))
+        for remote, rows in previous.items():
+            if remote in seen:
+                continue
+            asset = self._asset(client, remote, missing=True)
+            if asset is None:
+                # Immich can reject access to a purged id. Confirm against the original path
+                # before retiring the entry. No response ever authorizes a local unlink.
+                path = self.cache.prefix + rows[0]["remote_path"].removeprefix("data/")
+                check = self.cache.search(client, {"originalPath": path, "withDeleted": True})
+                if not any(uid == remote for _, uid, _ in check):
+                    retired.add(remote)
+            elif (not asset["isTrashed"] and all(self._relative(asset) == r["remote_path"] for r in rows)
+                  and self.cache._regular(self._relative(asset))):
+                restored.add(remote)
+        return additions, restored, retired
+
+    def _apply(self, additions, restored=(), retired=()):
+        if not (additions or restored or retired):
+            with self.db.read_connect() as db:
+                dirty = db.execute("select 1 from main.immich_recycle_dirty limit 1").fetchone()
+            if dirty:
+                self.repair_indexes()
+                self.revision = uuid4().hex
+            return
+        with self.db._write_lock:
+            with self.db.connect() as db:
+                for remote, folder, pair, path, noted, origin in additions:
+                    db.execute("""insert or replace into main.immich_recycle
+                        (remote,folder_name,pair_index,remote_path,noted,origin) values(?,?,?,?,?,?)""",
+                        (remote, folder, pair, path, noted, origin))
+                    db.execute("insert or ignore into main.immich_recycle_dirty values(?)", (folder,))
+                for remote in restored:
+                    db.execute("""insert or ignore into main.immich_recycle_dirty
+                        select folder_name from main.immich_recycle where remote=?""", (remote,))
+                    db.execute("delete from main.immich_recycle where remote=?", (remote,))
+                for remote in retired:
+                    db.execute("update main.immich_recycle set retired=1 where remote=?", (remote,))
+            self.repair_indexes()
+            self.revision = uuid4().hex
+
+    def repair_indexes(self):
+        self.db.reload_recycled_pairs()
+        with self.db.read_connect() as db:
+            dirty = [r[0] for r in db.execute("select folder_name from main.immich_recycle_dirty")]
+            self.count = db.execute("""select count(*) from (select 1 from main.immich_recycle
+                where retired=0 group by folder_name,pair_index)""").fetchone()[0]
+        for name in dirty:
+            folder = self.db.get_folder(name)
+            if folder:
+                self.cache.manager.indexer._replace_gallery_index(folder, self.db.list_assets_for_folder(name))
+            with self.db.connect() as db:
+                db.execute("delete from main.immich_recycle_dirty where folder_name=?", (name,))
+        if dirty:
+            self.db.refresh_sidebar_count_cache(["all", "favorites", "livephoto", "video"])
+
+    def _targets(self, client, conn, assets):
+        groups = defaultdict(list)
+        for row in assets:
+            groups[row["pair_index"]].append(row)
+        targets = []
+        checked = {}
+        for pair, rows in groups.items():
+            linked_motion = None
+            for row in sorted(rows, key=lambda r: r["media_type"] != "image"):
+                path = row["rel_path"]
+                local = self.cache._regular(path)
+                if not local:
+                    raise ImmichError("原文件缺失，已取消整次操作")
+                if local.parent.name == ".covers" and any(r["media_type"] == "video" for r in rows):
+                    continue
+                link = conn.execute("select remote,identity from links where path=?", (path,)).fetchone()
+                if row["media_type"] == "livephoto" and linked_motion:
+                    motion = self._asset(client, linked_motion)
+                    if self._relative(motion) != path or motion.get("type") != "VIDEO":
+                        raise ImmichError("实况配对与 Immich 不一致")
+                    continue
+                if not link or link[1] != _identity(local.stat()):
+                    raise ImmichError("含未匹配或已变化的媒体，请先同步 Immich 索引")
+                remote = link[0]
+                if remote not in checked:
+                    checked[remote] = self._asset(client, remote)
+                asset = checked[remote]
+                rel = self._relative(asset)
+                if rel != path:
+                    source = self.cache._regular(rel)
+                    if not source or not rel.startswith("data/sites/") or self._mirrors(rel, source) != [path]:
+                        raise ImmichError("预览映射不能唯一确定原文件，已取消删除")
+                if asset.get("type") != ("IMAGE" if row["media_type"] == "image" else "VIDEO"):
+                    raise ImmichError("Immich 媒体类型不匹配")
+                if asset.get("livePhotoVideoId"):
+                    if not any(r["media_type"] == "livephoto" for r in rows):
+                        raise ImmichError("Immich 含额外的实况视频，无法确认配对")
+                    linked_motion = asset["livePhotoVideoId"]
+                if asset["isTrashed"]:
+                    raise ImmichError("Immich 中已有项目在回收站，请先同步")
+                if not self.previewable(asset):
+                    raise ImmichError("Immich 资产已编辑或不可见，请核对后再删除")
+                targets.append((remote, row["folder_name"], pair, rel, now_iso(), "ZZS"))
+        return targets
+
+    @contextmanager
+    def _mutation(self):
+        if not self.cache.lock.acquire(timeout=3):
+            raise ImmichError("正在处理 Immich 任务，请稍后重试")
+        try:
+            yield
+        finally:
+            self.cache.lock.release()
+
+    def move(self, folder, pairs=None):
+        with self._mutation():
+            self._check_source()
+            if not self.enabled:
+                raise ImmichError("联动状态已改变，请刷新页面")
+            visible = self.db.visible_assets(self.db.list_assets_for_folder(folder))
+            assets = [a for a in visible if pairs is None or a["pair_index"] in pairs]
+            if not assets or (pairs and {a["pair_index"] for a in assets} != pairs):
+                raise ImmichError("内容已变化，请刷新后重试")
+            with self.cache._client(recycle=True) as client, closing(sqlite3.connect(self.cache.path)) as conn:
+                self._policy(client)
+                targets = self._targets(client, conn, assets)
+                ids = sorted({row[0] for row in targets})
+                if not ids:
+                    raise ImmichError("没有可联动的媒体")
+                current = self.db.visible_assets(self.db.list_assets_for_folder(folder))
+                if {(a["id"], a["rel_path"]) for a in current} != {(a["id"], a["rel_path"]) for a in visible}:
+                    raise ImmichError("操作期间贴文已变化，请刷新后重新确认")
+                self._request(client, "DELETE", "/assets", data={"ids": ids, "force": False})
+                if any(not self._asset(client, remote)["isTrashed"] for remote in ids):
+                    raise ImmichError("Immich 尚未确认移入，请同步回收站后再核对")
+                self._apply(targets)
+            return {"ok": True, "message": "已移入 Immich 回收站", "linked": True,
+                    "remove_empty_folder": len(visible) == len(assets),
+                    "sidebar_counts": self.db.get_sidebar_count_cache()}
+
+    def restore(self, folder, pair):
+        with self._mutation():
+            self._check_source()
+            if not self.enabled:
+                raise ImmichError("回收站联动未启用")
+            rows = self._records(folder, pair)
+            if not rows or any(r["retired"] for r in rows):
+                raise ImmichError("项目已变化，请先同步回收站")
+            ids = []
+            with self.cache._client(recycle=True) as client:
+                for row in rows:
+                    asset = self._asset(client, row["remote"])
+                    if self._relative(asset) != row["remote_path"] or not self.cache._regular(row["remote_path"]):
+                        raise ImmichError("原文件缺失或路径已改变，无法恢复")
+                    if asset["isTrashed"]:
+                        ids.append(row["remote"])
+                if ids:
+                    self._request(client, "POST", "/trash/restore/assets", data={"ids": ids})
+                    if any(self._asset(client, remote)["isTrashed"] for remote in ids):
+                        raise ImmichError("Immich 尚未确认恢复，请同步后重试")
+                self._apply([], [r["remote"] for r in rows])
+            return {"ok": True, "message": "已从 Immich 回收站恢复"}
+

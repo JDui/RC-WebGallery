@@ -46,7 +46,7 @@ class GalleryService:
         if category == "video":
             view_mode = "folder"
         source_kind = self._normalize_source_kind(source_kind)
-        cacheable = sort_order != "random"
+        cacheable = sort_order != "random" and not getattr(self.storage, "uses_immich", False)
         cache_signature = self.db.gallery_page_cache_signature() if cacheable else ""
         cache_key = self._gallery_cache_key(
             category=category,
@@ -294,6 +294,10 @@ class GalleryService:
         if not folder:
             return None
         assets = self.db.list_assets_for_folder(folder_name) if assets is None else assets
+        if self.db.recycled_pairs:
+            assets = self.db.visible_assets(assets)
+            if not assets:
+                return None
         images = [self._asset_json(asset) for asset in assets if asset["media_type"] == "image"]
         livephotos = [self._asset_json(asset) for asset in assets if asset["media_type"] == "livephoto"]
         videos = [self._asset_json(asset) for asset in assets if asset["media_type"] == "video"]
@@ -364,6 +368,10 @@ class GalleryService:
 
     def _folder_card_from_folder(self, folder: dict, assets: list[dict] | None = None) -> dict:
         assets = self.db.list_assets_for_folder(folder["folder_name"]) if assets is None else assets
+        if self.db.recycled_pairs:
+            assets = self.db.visible_assets(assets)
+            folder = {**folder, "has_images": any(a["media_type"] == "image" for a in assets),
+                      "has_livephoto": any(a["media_type"] == "livephoto" for a in assets)}
         if not assets:
             return {}
         image_assets = [asset for asset in assets if asset["media_type"] == "image"]
@@ -403,6 +411,9 @@ class GalleryService:
     def _pair_card(self, item: dict) -> dict:
         image = self._forward_asset(loads_json(item.get("image_json"), None))
         livephoto = self._forward_asset(loads_json(item.get("livephoto_json"), None))
+        if getattr(self.storage, "uses_immich", False):
+            url = pick_thumb_url([image, livephoto])
+            item = {**item, "preview_url": url, "thumb_url": url}
         return {
             **{key: item.get(key, '') for key in ('author_id', 'author_name', 'creator_name', 'creator_url', 'source_kind')},
             "item_key": item["item_key"],
@@ -430,19 +441,19 @@ class GalleryService:
             "height": (image or livephoto or {}).get("height"),
         }
 
-    @staticmethod
-    def _forward_asset(asset: dict | None) -> dict | None:
+    def _forward_asset(self, asset: dict | None) -> dict | None:
         # Old browse indexes can remain valid without a whole-library rebuild.
         # Retired playback URLs must not escape through their stored JSON.
         if asset is None:
             return None
-        return {key: value for key, value in asset.items() if key != "reverse_url"}
+        asset = {key: value for key, value in asset.items() if key != "reverse_url"}
+        return self.storage.preview_asset(asset) if getattr(self.storage, "uses_immich", False) else asset
 
     def _asset_json(self, asset: dict | None) -> dict | None:
         if not asset:
             return None
         metadata = loads_json(asset.get("metadata_json"), {})
-        return {
+        return self._forward_asset({
             "id": asset["id"],
             "media_type": asset["media_type"],
             "pair_index": asset["pair_index"],
@@ -454,7 +465,7 @@ class GalleryService:
             "width": asset.get("width"),
             "height": asset.get("height"),
             "metadata": metadata,
-        }
+        })
 
     def _display_ratio(self, asset: dict) -> str:
         width = float(asset.get("width") or 1)
@@ -507,6 +518,12 @@ class GalleryService:
             key = "folders.folder_name || '::' || p.pair_index"
         else:
             where_sql += ' and exists(select 1 from assets a where a.folder_name=folders.folder_name)'
+        if self.db.recycled_pairs:
+            if pair_mode:
+                where_sql += ' and not exists(select 1 from main.immich_recycle r where r.folder_name=folders.folder_name and r.pair_index=p.pair_index)'
+            else:
+                where_sql += """ and exists(select 1 from assets a where a.folder_name=folders.folder_name
+                    and not exists(select 1 from main.immich_recycle r where r.folder_name=a.folder_name and r.pair_index=a.pair_index))"""
         direction = 'asc' if sort_order == 'asc' else 'desc'
         column = 'created_at' if sort_order == 'imported' else 'pub_ts'
         order = f'folders.{column} {direction},folders.folder_name {direction}' + (',p.pair_index asc' if pair_mode else '')
