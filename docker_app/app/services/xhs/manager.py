@@ -1,9 +1,10 @@
 from __future__ import annotations
-from app.services.database_safety import durable_replace
+from app.services.database_safety import durable_replace, sync_directory
 
 from datetime import datetime
 from contextlib import contextmanager
 import hashlib
+import os
 import re
 import shutil
 import time
@@ -14,6 +15,7 @@ from PIL import Image
 
 from app.services.utils import TIMEZONE, dumps_json, loads_json, now_iso, parse_date
 from app.services.livephoto import LivePhotoError
+from app.services.xhs.archive import _digest, _regular, _shared_file
 from app.services.xhs.models import XhsAsset, XhsNote, XhsValidationError, fields
 from app.services.xhs.sync import XhsConflict, XhsSyncService, update_note_web_url
 from app.services.xhs.worker_client import WorkerError, XhsWorkerClient
@@ -273,6 +275,11 @@ class XhsManager:
         for path in (self.storage.config.data_dir / 'sites').glob('xhs-*/*/*/*.part'):
             if path.is_file() and not path.is_symlink():
                 path.unlink(missing_ok=True)
+        temp = self.storage.config.data_dir / 'temp' / 'xhs'
+        if temp.resolve() == self.storage.config.storage_root.resolve() / 'data/temp/xhs':
+            for path in temp.glob('*.part'):
+                if re.fullmatch(r'[0-9a-f]{32}\.part', path.name) and not path.is_symlink() and path.is_file():
+                    path.unlink(missing_ok=True)
 
     def fail_job(self, job_id, category):
         with self.db.connect() as conn:
@@ -452,15 +459,22 @@ class XhsManager:
                                  (post['note_type'], post['author_id'], post['author_name'], post['id']))
                 expected_keys = set()
                 live_errors = []
+                deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+                post['_changed'] = set()
+                post['_motion'] = {a.ordinal for a in assets if a.kind == 'livephoto'}
                 for asset in assets:
                     if cooperate:
                         cooperate()
                     stable_key = f"urn:xhs:{source['source_id']}:{post['note_id']}:{asset.ordinal}:{asset.kind}"
                     expected_keys.add(stable_key)
+                    if asset.ordinal + 1 in deleted:
+                        continue
                     row = self.db.upsert_site_asset(post['id'], {'url': stable_key, 'media_type': asset.kind,
                         'filename': previous_assets.get(stable_key, {}).get('filename') or f'{asset.ordinal:03d}-{asset.kind}'})
                     old_path = self.storage.resolve_storage_path(row.get('rel_path'))
-                    if post['media_revision'] >= 1 and row['status'] == 'ready' and old_path and old_path.is_file() and old_path.stat().st_size:
+                    if row['status'] == 'duplicate' and asset.ordinal not in post['_motion']:
+                        continue
+                    if row['status'] == 'ready' and old_path and old_path.is_file() and old_path.stat().st_size:
                         continue
                     try:
                         if asset.kind == 'livephoto' and asset.ordinal in missing_motion:
@@ -548,9 +562,15 @@ class XhsManager:
                          (status, error, now_iso(), status, post_id))
 
     def _download_asset(self, session_id, post, row, asset, source, quota, cooperate):
-        folder = self.storage.site_post_folder(f"xhs-{source['source_id']}", post['pub_date'], post['note_id'])
-        part = folder / f'{asset.ordinal:03d}-{asset.kind}.part'
-        target = None
+        name = f"xhs_{source['source_id']}_{post['note_id']}"
+        self.storage.prepare_folder(name, f"xhs-{source['source_id']}", post.get('pub_date'))
+        folder = self.storage.image_folder(name) if asset.kind == 'image' else self.storage.livephoto_folder(name)
+        temp = self.storage.config.data_dir / 'temp' / 'xhs'
+        if temp.resolve() != self.storage.config.storage_root.resolve() / 'data/temp/xhs':
+            raise WorkerError('MEDIA_DOWNLOAD_FAILED', {'stage': 'temp-path'})
+        temp.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        part = temp / f'{uuid4().hex}.part'
         try:
             with self.worker.response('GET', f"/sessions/{session_id}/assets/{post['note_id']}/{asset.ordinal}/{asset.kind}", stream=True) as response:
                 mime = response.headers.get('Content-Type', '').split(';')[0]
@@ -559,9 +579,10 @@ class XhsManager:
                 if mime not in extensions or (asset.kind == 'image') != mime.startswith('image/'):
                     raise WorkerError('MEDIA_DOWNLOAD_FAILED',
                                       {'stage': 'mime', 'mime': mime[:64], 'kind': asset.kind})
-                target = folder / f'{asset.ordinal:03d}-{asset.kind}{extensions[mime]}'
+                filename = f'{asset.ordinal:03d}-{asset.kind}{extensions[mime]}'
+                target = folder / f'{asset.ordinal + 1:03d}__{filename}'
                 digest, count = hashlib.sha256(), 0
-                with part.open('wb') as output:
+                with part.open('xb') as output:
                     for chunk in response.iter_content(64 * 1024):
                         if cooperate:
                             cooperate()
@@ -579,10 +600,33 @@ class XhsManager:
                     with Image.open(part) as image:
                         width, height = image.size
                         image.verify()
-                durable_replace(part, target)
+                # Keep posts independent, but share bytes for exact repeats. Never
+                # merge motion pairs or covers on the basis of the still alone.
+                duplicate = False
+                if asset.kind == 'image' and post.get('note_type') == 'image' and not post.get('_motion'):
+                    with self.db.connect() as conn:
+                        matches = list(conn.execute("""select s.post_id,s.rel_path from xhs_asset_details d
+                            join site_assets s on s.id=d.asset_id join xhs_like_state l on l.site_post_id=s.post_id
+                            where d.sha256=? and l.source_id=? and s.id!=? and s.status='ready'
+                            and s.media_type='image' and s.rel_path like 'data/images/%'
+                            order by (s.post_id=?) desc,s.id""",
+                            (digest.hexdigest(), source['source_id'], row['id'], post['id'])))
+                    for match in matches:
+                        existing = _regular(self.storage, match['rel_path'])
+                        if not existing or existing == target or _digest(existing) != digest.hexdigest():
+                            continue
+                        if match['post_id'] == post['id']:
+                            duplicate = True
+                        else:
+                            _shared_file(existing, part)
+                        break
+                if not duplicate:
+                    durable_replace(part, target)
+                    post.setdefault('_changed', set()).add(target)
                 with self.db.connect() as conn:
-                    conn.execute('''update site_assets set status='ready',filename=?,rel_path=?,error=null,updated_at=? where id=?''',
-                                 (target.name, self.storage.relative_to_storage(target), now_iso(), row['id']))
+                    conn.execute('''update site_assets set status=?,filename=?,rel_path=?,error=null,updated_at=? where id=?''',
+                                 ('duplicate' if duplicate else 'ready', filename,
+                                  None if duplicate else self.storage.relative_to_storage(target), now_iso(), row['id']))
                     conn.execute('''insert into xhs_asset_details(asset_id,sha256,bytes,width,height,variant,duration)
                         values (?,?,?,?,?,?,?) on conflict(asset_id) do update set
                         sha256=excluded.sha256,bytes=excluded.bytes,width=excluded.width,height=excluded.height,
@@ -592,7 +636,6 @@ class XhsManager:
                                   float(response.headers.get('X-Asset-Duration', 0))))
                 return count
         except Exception as exc:
-            part.unlink(missing_ok=True)
             if isinstance(exc, WorkerError):
                 self.db.set_site_asset_result(row['id'], 'failed', error=exc.category)
                 raise
@@ -602,6 +645,8 @@ class XhsManager:
                 diagnostic['errno'] = errno
             self.db.set_site_asset_result(row['id'], 'failed', error='MEDIA_DOWNLOAD_FAILED')
             raise WorkerError('MEDIA_DOWNLOAD_FAILED', diagnostic) from exc
+        finally:
+            part.unlink(missing_ok=True)
 
     def _archive(self, source, post):
         folder_name = f"xhs_{source['source_id']}_{post['note_id']}"
@@ -610,35 +655,55 @@ class XhsManager:
         image_folder.mkdir(parents=True, exist_ok=True)
         video_folder.mkdir(parents=True, exist_ok=True)
         expected_paths = set()
-        changed_paths = []
+        changed_paths = set(post.get('_changed', ()))
+        dynamic_id = f"site:{source['source_id']}:{post['id']}"
+        deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+        indexed = {a['rel_path'] for a in self.db.list_assets_for_folder(folder_name)}
         stored = self.db.list_site_assets(post['id'])
         image_ordinals = {int(asset['url'].split(':')[-2]) for asset in stored
                           if asset['media_type'] == 'image' and asset['status'] == 'ready' and asset['rel_path']}
         for asset in stored:
             if asset['status'] != 'ready' or not asset['rel_path']:
+                if asset.get('rel_path'):
+                    expected_paths.add(self.storage.resolve_storage_path(asset['rel_path']))
                 continue
             path = self.storage.resolve_storage_path(asset['rel_path'])
             if not path or not path.is_file():
                 continue
             ordinal = int(asset['url'].split(':')[-2]) + 1
+            if ordinal in deleted:
+                continue
             target = (image_folder if asset['media_type'] == 'image' else video_folder) / f'{ordinal:03d}__{asset["filename"]}'
             expected_paths.add(target)
-            if not target.is_file() or target.stat().st_mtime < path.stat().st_mtime:
-                if shutil.disk_usage(target.parent).free < path.stat().st_size + 128 * 1024 * 1024:
-                    raise WorkerError('MEDIA_QUOTA_EXCEEDED')
-                shutil.copy2(path, target)
-                changed_paths.append(target)
+            if path != target.resolve():
+                # Pre-upgrade interrupted notes can have a single surviving download.
+                # Link first, commit the new reference, then release the old name.
+                if (not asset['rel_path'].startswith(f"data/sites/xhs-{source['source_id']}/")
+                        or path.parent.name != post['note_id'] or path.name != asset['filename']
+                        or _regular(self.storage, asset['rel_path']) != path):
+                    raise WorkerError('MEDIA_DOWNLOAD_FAILED', {'stage': 'legacy-path'})
+                if not target.exists():
+                    os.link(path, target)
+                    sync_directory(target.parent)
+                if not target.samefile(path) and _digest(target) != _digest(path):
+                    raise WorkerError('MEDIA_DOWNLOAD_FAILED', {'stage': 'archive-conflict'})
+                self.db.set_site_asset_result(asset['id'], 'ready', self.storage.relative_to_storage(target))
+                path.unlink(missing_ok=True)
+                changed_paths.add(target)
+            if asset['rel_path'] not in indexed:
+                changed_paths.add(target)
             if asset['media_type'] == 'video' and ordinal - 1 not in image_ordinals:
                 cover = image_folder / f'{ordinal:03d}__video-cover.jpg'
                 expected_paths.add(cover)
                 self.indexer.thumbnailer.ensure_video_cover(target, cover)
         for directory in (image_folder, video_folder):
             for old in directory.iterdir():
-                if old.is_file() and len(old.name) > 5 and old.name[:3].isdigit() and old.name[3:5] == '__' and old not in expected_paths:
+                if (old.is_file() and not old.is_symlink() and old not in expected_paths
+                        and re.fullmatch(r'\d{3}__(?:\d{3}-(?:image|video|livephoto)\.\w+|video-cover\.jpg)', old.name)
+                        and self.storage.relative_to_storage(old) in indexed):
                     old.unlink()
         published = parse_date(post['pub_date'])
         pub_ts = int(datetime.combine(published, datetime.min.time(), TIMEZONE).timestamp()) if published else 0
-        dynamic_id = f"site:{source['source_id']}:{post['id']}"
         self.indexer.index_folder(folder_name, pub_ts, post['title'], '', dynamic_id, dynamic_id,
                                   subscription_uid=f"site:{source['source_id']}", subscription_name=source['name'],
                                   metadata={'source': 'xhs', 'site_post_id': post['id'], 'site_post_url': post['url'],
@@ -701,19 +766,23 @@ class XhsManager:
             assets = [dict(row) for row in conn.execute('''select a.*,d.sha256,l.note_id from site_assets a
                 join site_posts p on p.id=a.post_id left join xhs_asset_details d on d.asset_id=a.id
                 join xhs_like_state l on l.site_post_id=p.id
-                where p.source_id=? and a.status='ready' ''', (source_id,))]
+                where p.source_id=? and a.status='ready'
+                and not exists (select 1 from trash_items t where t.folder_name='xhs_'||l.source_id||'_'||l.note_id
+                    and t.restored_at is null)
+                and not exists (select 1 from deleted_pair_marks m where m.folder_name='xhs_'||l.source_id||'_'||l.note_id
+                    and m.pair_index=cast(substr(a.filename,1,3) as integer)+1)''', (source_id,))]
         failed = 0
         for asset in assets:
             if cooperate:
                 cooperate()
-            cached = self.storage.resolve_storage_path(asset['rel_path'])
+            referenced = self.storage.resolve_storage_path(asset['rel_path'])
             folder_name = f"xhs_{source_id}_{asset['note_id']}"
             parent = (self.storage.image_folder(folder_name) if asset['media_type'] == 'image'
                       else self.storage.livephoto_folder(folder_name))
             ordinal = int(asset['url'].split(':')[-2]) + 1
             archived = parent / f'{ordinal:03d}__{asset["filename"]}'
             valid = bool(asset['sha256'])
-            for path in (cached, archived):
+            for path in dict.fromkeys((referenced, archived)):
                 if not valid or not path or not path.is_file():
                     valid = False
                     break

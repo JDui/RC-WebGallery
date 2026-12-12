@@ -191,7 +191,7 @@ class XhsSyncService:
                 item["note_count"] = conn.execute("select count(*) from xhs_like_state where source_id = ?", (source_id,)).fetchone()[0]
                 item["pending_media"] = conn.execute(
                     """select count(*) from site_assets a join xhs_like_state l on a.post_id = l.site_post_id
-                       where l.source_id = ? and a.status != 'ready'""", (source_id,),
+                       where l.source_id = ? and a.status not in ('ready','duplicate','excluded')""", (source_id,),
                 ).fetchone()[0]
                 item['pending_notes'] = conn.execute('''select count(*) from xhs_note_downloads d join site_posts p on p.id=d.post_id
                     where p.source_id=? and d.status!='ready' ''', (source_id,)).fetchone()[0]
@@ -452,9 +452,9 @@ class XhsSyncService:
                 if any(asset.kind == 'livephoto' for asset in note.assets):
                     conn.execute("""update xhs_note_downloads set status='pending',error_category=null
                         where post_id=? and status='ready' and exists
-                        (select 1 from site_assets where post_id=? and media_type='livephoto' and status!='ready')""",
+                        (select 1 from site_assets where post_id=? and media_type='livephoto' and status not in ('ready','excluded'))""",
                                  (post_id, post_id))
-                conn.execute("update site_posts set asset_count = (select count(*) from site_assets where post_id = ?) where id = ?", (post_id, post_id))
+                conn.execute("update site_posts set asset_count = (select count(*) from site_assets where post_id = ? and status!='duplicate') where id = ?", (post_id, post_id))
             if complete:
                 conn.execute(
                     """update xhs_like_state set is_currently_liked = 0 where source_id = ?

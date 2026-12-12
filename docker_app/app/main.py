@@ -39,6 +39,7 @@ from app.services.site_syncer import SiteSyncManager
 from app.services.xhs.routes import create_router as create_xhs_router
 from app.services.xhs.sync import XhsSyncService
 from app.services.xhs.manager import XhsManager
+from app.services.xhs.archive import migrate_archive
 from app.services.xhs.embedded import EmbeddedWorker
 from app.services.xhs.browser import BrowserGateway, create_browser_router
 from app.services.xhs.sync import XhsConflict
@@ -130,6 +131,8 @@ async def lifespan(app: FastAPI):
             db.keep_hot()
             with db.connect() as conn:
                 data_upgrade.version = conn.execute('select version from data_layout where id=1').fetchone()[0]
+            if not data_upgrade.blocked:
+                await run_in_threadpool(migrate_archive, db, storage)
             if embedded_xhs.enabled:
                 xhs_manager.worker = await run_in_threadpool(embedded_xhs.start)
             xhs_manager.recover()

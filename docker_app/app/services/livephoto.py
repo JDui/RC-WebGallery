@@ -151,7 +151,7 @@ class LivePhotoService:
     @staticmethod
     def checksum(path):
         # Used for the existing XHS integrity check: metadata edits necessarily
-        # change the archive checksum, while the downloaded cache stays original.
+        # change the archive checksum. Keep the source digest in xhs_asset_details.
         digest = hashlib.sha256()
         with Path(path).open('rb') as handle:
             while chunk := handle.read(1024 * 1024):

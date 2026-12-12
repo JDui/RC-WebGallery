@@ -83,19 +83,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.21 在图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.22 将小红书下载与图库索引统一到一份正式文件。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.21-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.22-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.21_amd64.tar zzs-bili-gallery:12.21-amd64
+docker save -o dist/zzs-bili-gallery_v12.22_amd64.tar zzs-bili-gallery:12.22-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.21_amd64.tar
-docker image inspect zzs-bili-gallery:12.21-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.22_amd64.tar
+docker image inspect zzs-bili-gallery:12.22-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -123,7 +123,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.21_amd64.tar
+docker load -i zzs-bili-gallery_v12.22_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -183,7 +183,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.21-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.22-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -193,9 +193,17 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.21"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.21-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.21_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.22"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.22-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.22_amd64.tar</code>。
 
 ## 小红书个人点赞
+
+### v12.22 单份归档与 Immich
+
+小红书下载先写入 `data/temp/xhs/*.part`，校验后原子移动至 `data/images`（图片）或 `data/livephoto`（实况和普通视频）。下载记录和图库指向同一文件。中断时保留已完成的媒体，启动时清理未完成的临时文件。同篇普通图文中完全相同的静态图只收录一次。不同笔记保留各自的内容关系，文件系统支持时用硬链接共享相同普通图片的数据。实况保留各自的配对标识。
+
+首次启动先备份数据库，再按来源、笔记、序号、媒体类型和校验值核对历史副本。切换引用成功后只清理已验证的旧副本，结果见 `config/xhs-single-copy.json`。已删除、未完成、无归档或校验异常的唯一下载文件保留待处理。请勿手动清空 `sites`，其他站点可能直接引用它。
+
+Immich 外部库已有 `/zzs/images`、`/zzs/sites` 时，增加 `/zzs/livephoto/xhs-<来源编号>` 并排除 `**/sites/xhs-*/**`、`**/temp/**`、`**/.thumbs/**`、`**/.covers/**`、`**/.source_covers/**`、`**/.reverse/**` 和 `**/.livephoto-*/**`，然后重新扫描该库。实况视频和图片需属于同一用户。
 
 小红书浏览器内置于主应用，首次在真实页面手动扫码，后续复用私有浏览器配置目录。主应用不读取或导出 Cookie。此功能只归档本人点赞，不支持他人点赞、发布或自动点赞；登录失效、验证码、平台限制和网页结构异常会停止任务，等待人工处理。页面适配尚需使用者在自己的账号环境验证，不能将合成测试当作真实账号验收。
 
@@ -240,7 +248,7 @@ docker compose -f docker_app/docker-compose.nas-amd64.yml up -d --force-recreate
 
 小红书不继承站点代理、系统环境代理或 B 站刷新周期。基础周期至少 23 分钟，每次任务完成后重新抽取提前或延后 1–22 分钟的偏移。首次拉取条数始终可修改；变更后下次同步按新上限重新扫描，跳过旧锚点并复用已下载文件。首次读取达到条数上限时记为部分扫描；页面完整性可靠时会保存本轮前部笔记为锚点，已确认排序稳定的来源下轮即可使用锚点早停，不要求先读完整个点赞列表。定期完整核对从首次限量基线或最近一次完整扫描起算，普通增量命中不会推迟核对。旧版已标记首次完成但没有检查点的来源，会在下次同步按首次条数重建锚点。首次限量扫描和正常锚点早停均不据此判断旧点赞已取消。增量扫描翻过 2 倍首次拉取条数（设为“不限”时按 1000 条计）仍未命中任何锚点时按止损结束，本轮前部笔记提交为新锚点，下一轮即可恢复早停；止损轮不算完整快照，同样不取消旧点赞。扑空轮在读过的笔记中发现与锚点同作者且标题吻合的笔记（疑似作者删旧发新、更换了笔记 ID）时视同触底：超过首次拉取条数后即提前结束并按本轮前部刷新锚点；标题比对仅作止损信号，不参与锚点 ID 命中判定。仅可信自然末页会更新取消点赞状态，保留本地归档和收藏。还可使用“忽略锚点完整扫描”进行核对。
 
-当前版本优先尝试小红书提供的原始视频 Key 与可用的 screencast 资源，再选择其他视频流，并将疑似带水印的流降为回退选项。原始流只做短时探测，失败或超时后自动回退到可播放流，单个媒体项受总时长预算约束，不会拖住整次同步；媒体失败会保留具体原因（如来源不可用、类型不符、超时或解码失败），不再统一显示为浏览器服务错误。是否能取得无水印版本取决于笔记实际提供的资源，仍需使用真实笔记样本验证。未知资源先保留解析待办；可用“重试媒体”重新解析过期地址，已下载成功的文件不重复下载。“检查本地归档”离线比对下载缓存与图库文件的 SHA-256，将缺失或损坏项保留为待重试，不访问小红书。图文、视频封面与明确存在的 Live Photo 分别归档；普通视频不计为 Live Photo。实况视频按小红书网页端的真实结构探测：优先读取图片条目自带的 `stream`（各编码的 `masterUrl` 与 `backupUrls`），兼容把视频放在 `live_photo` 子对象里的旧形态，并与视频笔记共用同一套无水印排序、原始流短探测与备用地址回退预算。SSR 快照里看不到实况流时会再多等几次 `/v1/feed` 响应，避免实况被静默丢掉；实况取不到只记该条失败并保留静态图，不会连带整篇笔记归档失败，解析诊断会区分“载荷里确实有实况线索”与“本来就没有实况”。本人点赞笔记不经过普通站点的关键词过滤；手动排除仍生效。
+当前版本优先尝试小红书提供的原始视频 Key 与可用的 screencast 资源，再选择其他视频流，并将疑似带水印的流降为回退选项。原始流只做短时探测，失败或超时后自动回退到可播放流，单个媒体项受总时长预算约束，不会拖住整次同步；媒体失败会保留具体原因（如来源不可用、类型不符、超时或解码失败），不再统一显示为浏览器服务错误。是否能取得无水印版本取决于笔记实际提供的资源，仍需使用真实笔记样本验证。未知资源先保留解析待办；可用“重试媒体”重新解析过期地址，已下载成功的文件不重复下载。“检查本地归档”离线核对正式归档与下载时记录的校验值，实况采用配对后的校验值，将缺失或损坏项保留为待重试，不访问小红书。图文、视频封面与明确存在的 Live Photo 分别归档；普通视频不计为 Live Photo。实况视频按小红书网页端的真实结构探测：优先读取图片条目自带的 `stream`（各编码的 `masterUrl` 与 `backupUrls`），兼容把视频放在 `live_photo` 子对象里的旧形态，并与视频笔记共用同一套无水印排序、原始流短探测与备用地址回退预算。SSR 快照里看不到实况流时会再多等几次 `/v1/feed` 响应，避免实况被静默丢掉；实况取不到只记该条失败并保留静态图，不会连带整篇笔记归档失败，解析诊断会区分“载荷里确实有实况线索”与“本来就没有实况”。本人点赞笔记不经过普通站点的关键词过滤；手动排除仍生效。
 
 Live Photo 以同序号的静态图和 MP4 视频分别保存，并在图库中配对播放。载荷声明实况但缺少视频地址，或视频下载失败时，静态图仍可归档，笔记显示“静态图已归档，实况待重试”，不会误记为全部完成；“重试媒体”会重新解析并补齐实况，复用已经下载成功的文件。升级后，旧版浏览器来源中已完成的图文笔记会一次性重新检查实况，保留本地文件，无须完全重置抓取。格式与验证说明见 [小红书 Live Photo](docs/xhs-livephoto.md)。
 

@@ -124,7 +124,7 @@ class LivePhotoRecovery:
                      and p.stem == video.stem and p.suffix.lower() in IMAGES]
             if len(found) == 1:
                 return found[0]
-        # XHS keeps the untouched download cache separately from gallery copies.
+        # Older interrupted XHS downloads may still have an untouched source.
         match = __import__('re').fullmatch(r'xhs_([0-9]+)_([A-Za-z0-9_-]+)', name)
         if match and group['index'] is not None:
             key = f'urn:xhs:{match[1]}:{match[2]}:{group["index"] - 1}:image'

@@ -2154,8 +2154,26 @@ class Database:
                 (1 if is_favorite else 0, now_iso(), folder_name),
             )
 
-    def delete_asset(self, asset_id: int) -> None:
+    @staticmethod
+    def _release_xhs_media(conn, folder_name, pair_index=None):
+        """An explicit deletion must also release the downloader's alias of the same file."""
+        if not folder_name.startswith('xhs_'):
+            return
+        suffix = ' and pair_index=?' if pair_index is not None else ''
+        args = (folder_name, pair_index) if pair_index is not None else (folder_name,)
+        conn.execute("""update site_assets set rel_path=null,status='excluded'
+            where url like 'urn:xhs:%' and rel_path in
+            (select rel_path from assets where folder_name=?""" + suffix + ')', args)
+        conn.execute("""update livephoto_pairs set image_path=null,video_path=null,
+            image_checksum=null,video_checksum=null,status='pending'
+            where transaction_json is null and folder_name=?""" + suffix, args)
+
+    def delete_asset(self, asset_id: int, *, missing=False) -> None:
         with self.connect() as conn:
+            if not missing:
+                asset = conn.execute('select folder_name,pair_index from assets where id=?', (asset_id,)).fetchone()
+                if asset:
+                    self._release_xhs_media(conn, *asset)
             conn.execute("delete from assets where id = ?", (asset_id,))
 
     def delete_assets(self, asset_ids: list[int]) -> int:
@@ -2163,6 +2181,11 @@ class Database:
         if not normalized:
             return 0
         with self.connect() as conn:
+            for offset in range(0, len(normalized), 500):
+                batch = normalized[offset:offset + 500]
+                for row in conn.execute('select distinct folder_name,pair_index from assets where folder_name glob '
+                                        "'xhs_*' and id in (" + ','.join('?' for _ in batch) + ')', batch).fetchall():
+                    self._release_xhs_media(conn, *row)
             conn.executemany("delete from assets where id = ?", [(asset_id,) for asset_id in normalized])
         return len(normalized)
 
@@ -2692,10 +2715,15 @@ class Database:
             identity = (str(folder["top_dynamic_id"]), str(folder["source_dynamic_id"]))
             conn.execute("delete from blacklist_items where top_dynamic_id = ? and source_dynamic_id = ?", identity)
             conn.execute("delete from deleted_pair_marks where top_dynamic_id = ? and source_dynamic_id = ?", identity)
+            if str(item['folder_name']).startswith('xhs_'):
+                conn.execute("""update xhs_note_downloads set status='pending',error_category=null
+                    where post_id in (select site_post_id from xhs_like_state
+                    where 'xhs_'||source_id||'_'||note_id=?)""", (item['folder_name'],))
             conn.execute("update trash_items set restored_at = ? where id = ?", (now_iso(), item_id))
 
     def delete_folder(self, folder_name: str) -> None:
         with self.connect() as conn:
+            self._release_xhs_media(conn, folder_name)
             conn.execute("delete from folders where folder_name = ?", (folder_name,))
             conn.execute("delete from folder_index where folder_name = ?", (folder_name,))
             conn.execute("delete from pair_index where folder_name = ?", (folder_name,))
