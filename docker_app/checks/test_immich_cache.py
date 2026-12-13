@@ -285,6 +285,45 @@ def test_linked_pair_round_trip(sync_gallery):
     assert service.get_gallery_items(view_mode="pair")["total"] == 2
 
 
+@pytest.mark.parametrize("matches", [0, 1, 2])
+def test_preview_link_requires_unique_original(sync_gallery, monkeypatch, matches):
+    cache, _, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    row = api.assets["ok.png"]
+    path = row["rel_path"]
+    preview = dict(api.asset, id=str(uuid4()), originalPath="/zzs/images/other/ok.png")
+    with closing(sqlite3.connect(cache.path)) as conn:
+        conn.execute("update links set remote=? where path=?", (preview["id"], path))
+        conn.commit()
+    get_asset = cache.sync._asset
+    monkeypatch.setattr(cache.sync, "_asset", lambda client, uid, **kw:
+                        preview if uid == preview["id"] else get_asset(client, uid, **kw))
+    search = cache.search
+
+    def candidates(client, filters, **kwargs):
+        if "originalPath" not in filters:
+            yield from search(client, filters, **kwargs)
+            return
+        assert filters["originalPath"] == api.asset["originalPath"]
+        yield "data/images/other/ok.png", preview["id"], preview
+        for i in range(matches):
+            uid = str(uuid4()) if i else api.asset["id"]
+            yield path, uid, dict(api.asset, id=uid)
+
+    monkeypatch.setattr(cache, "search", candidates)
+    if matches != 1:
+        with pytest.raises(ImmichError, match="取消删除"):
+            cache.sync.move("demo", {row["pair_index"]})
+        assert not api.writes
+        assert not cache.sync.items()
+    else:
+        cache.sync.move("demo", {row["pair_index"]})
+        assert api.writes == [("DELETE", "/assets", {"ids": [api.asset["id"]], "force": False})]
+    with closing(sqlite3.connect(cache.path)) as conn:
+        expected = api.asset if matches == 1 else preview
+        assert conn.execute("select remote from links where path=?", (path,)).fetchone()[0] == expected["id"]
+
+
 def test_failed_first_link_stays_off_after_restart(sync_gallery, gallery):
     cache, service, api = sync_gallery
     api.asset["isTrashed"] = True
