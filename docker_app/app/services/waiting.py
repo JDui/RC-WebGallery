@@ -43,9 +43,36 @@ class WaitingPool:
                 folder_name text primary key, kind text not null, created_at text not null,
                 site_dir text unique, state text not null default 'waiting',
                 journal text, error text)""")
+            conn.execute("""create table if not exists waiting_scan(
+                id integer primary key check(id=1), source text not null)""")
             pending = conn.execute("select folder_name from waiting_posts where state in ('archiving','finishing')").fetchall()
+        if not pending:
+            self._flush_scan()
         for row in pending:
             self.executor.submit(self._run, row[0])
+
+    @staticmethod
+    def _busy(conn):
+        return bool(conn.execute("select 1 from waiting_posts where state in ('archiving','finishing') limit 1").fetchone())
+
+    def has_transfers(self):
+        with self.db.read_connect() as conn:
+            # A previously pending HTTP retry must also wait for the final handoff.
+            return self._busy(conn) or bool(conn.execute("select 1 from waiting_scan limit 1").fetchone())
+
+    def _flush_scan(self):
+        # A successful transfer may precede a failed final item or a restart.
+        # Hand off to Immich's persistent outbox only once the whole queue drains.
+        with self.db.connect() as conn:
+            if self._busy(conn):
+                return
+            row = conn.execute("select source from waiting_scan where id=1").fetchone()
+            if not row:
+                return
+            cache = self.storage.immich_cache
+            if self.storage.uses_immich and json.loads(row[0]) == getattr(cache, 'source', None):
+                cache.sync.media_added()
+            conn.execute('delete from waiting_scan where id=1')
 
     def reserve(self, folder, source, date, site=None):
         """Record normal destinations under Waiting before the downloader opens any file."""
@@ -96,14 +123,26 @@ class WaitingPool:
             row = conn.execute('select state,error from waiting_posts where folder_name=?', (folder,)).fetchone()
             return dict(row) if row else {'state': 'archived'}
 
-    def submit(self, folder):
+    def submit_group(self, names):
+        """Commit the group once, before any worker can start moving it."""
+        folders = list(dict.fromkeys(names))
+        queued = set()
         with self.db.connect() as conn:
-            changed = conn.execute("""update waiting_posts set state='archiving',error=null
-                where folder_name=? and state='waiting' and exists(select 1 from folders where folder_name=?)""",
-                                   (folder, folder)).rowcount
-        if changed:
-            self.executor.submit(self._run, folder)
-        return {"state": "archiving"} if changed else self.status(folder)
+            for offset in range(0, len(folders), 300):
+                chunk = folders[offset:offset + 300]
+                marks = ",".join("?" for _ in chunk)
+                rows = conn.execute(f"""update waiting_posts set state='archiving',error=null
+                    where state='waiting' and folder_name in ({marks})
+                    and exists(select 1 from folders f where f.folder_name=waiting_posts.folder_name)
+                    returning folder_name""", chunk)
+                queued.update(row[0] for row in rows)
+        for folder in folders:
+            if folder in queued:
+                self.executor.submit(self._run, folder)
+        return len(queued)
+
+    def submit(self, folder):
+        return {"state": "archiving"} if self.submit_group([folder]) else self.status(folder)
 
     def _paths(self, rel):
         if not rel.startswith(PREFIX) or len(Path(rel).parts) < 4 or '..' in Path(rel).parts or Path(rel).parts[2] not in ('images','livephoto','sites'):
@@ -194,6 +233,7 @@ class WaitingPool:
                 with self.db.connect() as conn:
                     conn.execute("update waiting_posts set state='waiting',journal=case when ? then journal else null end,error=? where folder_name=?",
                                  (keep_plan, str(exc) if isinstance(exc, ValueError) else '归档失败，请检查存储后重试', folder))
+                self._flush_scan()
                 return
             self._finish(folder, moved, clean)
 
@@ -219,7 +259,11 @@ class WaitingPool:
                     parent.rmdir()
                 except OSError:
                     break
-        if clean:
-            self.storage.immich_cache.sync.media_added()
         with self.db.connect() as conn:
+            if clean and moved:
+                source = getattr(self.storage.immich_cache, 'source', None)
+                conn.execute("insert or replace into waiting_scan(id,source) values(1,?)", (json.dumps(source),))
             conn.execute('delete from waiting_posts where folder_name=?', (folder,))
+            drained = not self._busy(conn)
+        if drained:
+            self._flush_scan()

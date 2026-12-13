@@ -35,7 +35,7 @@ class ImmichSync:
         self._pending_prune = set()
 
     def media_added(self):
-        """Coalesce committed downloads, keeping a source-bound outbox across restarts."""
+        """Coalesce completed archive batches, keeping a source-bound outbox across restarts."""
         cache = self.cache
         if not cache.enabled or cache.source != cache.state.get("source"):
             return
@@ -75,7 +75,12 @@ class ImmichSync:
                     self._pending = False
                     self._scan_started = None
                     return
-                # A new download during the HTTP call must schedule another scan.
+                # A newer group can arrive during the debounce window or retry delay.
+                # The queue state is durable, including work resumed after a restart.
+                pool = getattr(cache.storage, "waiting", None)
+                if pool is not None and pool.has_transfers():
+                    return
+                # A new archive during the HTTP call must schedule another scan.
                 self._pending = False
                 self._scan_started = None
             with cache._client() as client:

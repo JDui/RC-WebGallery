@@ -409,6 +409,13 @@ def get_folder_detail(folder_name: str) -> dict[str, Any]:
 
 @app.post("/api/gallery/archive")
 def archive_post(payload: dict = Body(...)):
+    if "folders" in payload:
+        names = payload["folders"]
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+            raise HTTPException(400, "无效的归档组")
+        if not storage.waiting:
+            raise HTTPException(409, "待审区尚未就绪")
+        return {"queued": storage.waiting.submit_group(names)}
     name = str(payload.get("folder_name") or "")
     if not storage.waiting or not db.get_folder(name):
         raise HTTPException(404, "条目不存在")

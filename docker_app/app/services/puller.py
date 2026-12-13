@@ -2758,8 +2758,6 @@ class PullManager:
             # Pair only freshly downloaded files (or a previously failed pairing).
             # Reindexing/importing old archives never triggers metadata changes.
             self.indexer.livephotos.normalize_download(folder_name, created_paths)
-            if saved_files and self.storage.uses_immich and not self.storage.is_waiting(folder_name):
-                self.storage.immich_cache.sync.media_added()
             return saved_files
 
     def _folder_needs_sync(self, folder_name: str, candidate: MatchCandidate, options: dict[str, bool]) -> bool:

@@ -1,5 +1,6 @@
 """Small, disposable regression suite for the Waiting review/archive boundary."""
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from PIL import Image
@@ -148,3 +149,94 @@ def test_recent_updates_exposes_pending_state_and_archive_conflict_is_safe(env):
     assert pool.status(name)["state"] == "waiting"
     assert "目标已存在" in pool.status(name)["error"]
     assert image.exists()
+
+
+def test_submit_group_deduplicates_old_names_archives_peers_and_retries_failed_item(env):
+    db, storage, pool = env
+
+    def waiting_item(name, *, with_file=True):
+        pool.reserve(name, "up-main", "2026-12-14")
+        _folder(db, name, "up-main", name, name)
+        root = storage.image_folder(name)
+        root.mkdir(parents=True)
+        image = root / "001.jpg"
+        if with_file:
+            image.write_bytes(name.encode())
+            _waiting_asset(db, storage, name, image)
+        return root, image
+
+    first_root, first_image = waiting_item("group-first")
+    second_root, second_image = waiting_item("group-second")
+    broken_root, broken_image = waiting_item("group-broken", with_file=False)
+
+    # The repeated name and an already archived/unknown old post are ignored;
+    # all other waiting rows are committed together before workers start.
+    assert pool.submit_group(["group-first", "group-first", "group-broken", "old-post", "group-second"]) == 3
+    pool.executor.shutdown(wait=True)
+    assert pool.status("group-first")["state"] == "archived"
+    assert pool.status("group-second")["state"] == "archived"
+    assert pool.status("group-broken")["state"] == "waiting"
+    assert "条目已移除" in pool.status("group-broken")["error"]
+    assert first_image.exists() is False and second_image.exists() is False
+
+    # Repair only the failed item and retry it; the already archived peers are
+    # not selected again, while the repaired item can complete independently.
+    broken_image.write_bytes(b"repaired")
+    _waiting_asset(db, storage, "group-broken", broken_image)
+    pool.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive-retry")
+    assert pool.submit_group(["group-broken", "group-broken", "group-first"]) == 1
+    pool.executor.shutdown(wait=True)
+    assert pool.status("group-broken")["state"] == "archived"
+    assert broken_image.exists() is False
+
+
+def test_waiting_scan_notifies_once_only_after_group_drains_and_ignores_pure_failure(env):
+    db, storage, pool = env
+    source = ["https://immich.invalid/api", "library", "/zzs/"]
+    sync = Mock()
+    storage.immich_cache = SimpleNamespace(enabled=True, source=source,
+                                           state={"source": source}, sync=sync)
+
+    def item(name, valid=True):
+        pool.reserve(name, "up-main", "2026-12-14")
+        _folder(db, name, "up-main", name, name)
+        root = storage.image_folder(name)
+        root.mkdir(parents=True)
+        image = root / "001.jpg"
+        if valid:
+            image.write_bytes(name.encode())
+            _waiting_asset(db, storage, name, image)
+        return image
+
+    first = item("scan-first")
+    second = item("scan-second")
+    first_guard = pool.guard("scan-first")
+    first_guard.acquire()
+    assert pool.submit_group(["scan-first"]) == 1
+    assert pool.submit_group(["scan-second"]) == 1
+    sync.media_added.assert_not_called()
+    first_guard.release()
+    pool.executor.shutdown(wait=True)
+    sync.media_added.assert_called_once_with()
+
+    # A successful peer followed by a failed final item still flushes the one
+    # durable outbox entry, while a group containing only failures emits none.
+    sync.reset_mock()
+    good = item("scan-good")
+    bad = item("scan-bad", valid=False)
+    pool.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive-failure")
+    good_guard = pool.guard("scan-good")
+    good_guard.acquire()
+    assert pool.submit_group(["scan-good"]) == 1
+    assert pool.submit_group(["scan-bad"]) == 1
+    sync.media_added.assert_not_called()
+    good_guard.release()
+    pool.executor.shutdown(wait=True)
+    sync.media_added.assert_called_once_with()
+
+    sync.reset_mock()
+    pure_bad = item("scan-pure-bad", valid=False)
+    pool.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive-pure-failure")
+    assert pool.submit_group(["scan-pure-bad"]) == 1
+    pool.executor.shutdown(wait=True)
+    sync.media_added.assert_not_called()

@@ -504,7 +504,7 @@
                 <div class="section-heading page-toolbar">
 
                     <div class="button-row">
-                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击已阅后在后台移入正式图库，启用 Immich 缩略图时会清理本地小图并请求扫描。旧帖已归档。">?</button>
+                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击组右下角的已阅，会将本组全部待审贴文（含折叠项）移入正式图库，启用 Immich 缩略图时会清理本地小图，全部排队组完成后统一请求一次扫描。旧帖已归档。">?</button>
                         <span class="inline-tag" x-show="recentUpdates.total_items" x-text="`${recentUpdates.total_items} 条动态 · ${recentUpdates.total_groups} 次更新`" x-cloak></span>
                         <button class="secondary-button" @click="refreshRecentUpdates()" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
                     </div>
@@ -560,21 +560,25 @@
                                                 </div>
                                                 <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use href="#icon-photos"></use></svg>
                                                     <span x-text="recentUpdateImageText(item)"></span>
-                                                    <button class="review-action" type="button" x-show="item.archive_state === 'waiting'" @click.stop="archivePost(item)" :title="item.archive_error || '移入正式图库'" x-text="item.archive_error ? '重试' : '已阅'"></button>
-                                                    <span class="review-result" x-show="item.archive_state !== 'waiting'" x-text="item.archive_state === 'archiving' ? '归档中' : '已归档'"></span>
                                                 </div>
                                             </div>
                                         </article>
                                     </template>
                                 </div>
-                                <button
-                                    type="button"
-                                    class="secondary-button recent-update-toggle"
-                                    x-show="isRecentUpdateExpandable(group) && !isRecentUpdateExpanded(group)"
-                                    @click="expandRecentUpdate(group)"
-                                    x-text="`查看全部 ${group.items.length} 条`"
-                                    x-cloak
-                                ></button>
+                                <footer class="recent-update-footer">
+                                    <button type="button" class="secondary-button recent-update-toggle"
+                                        x-show="isRecentUpdateExpandable(group) && !isRecentUpdateExpanded(group)"
+                                        @click="expandRecentUpdate(group)" x-text="`查看全部 ${group.items.length} 条`" x-cloak></button>
+                                    <div class="recent-group-review" aria-live="polite">
+                                        <button class="secondary-button review-action" type="button"
+                                            x-show="groupArchiveState(group) === 'waiting'"
+                                            @click="archiveGroup(group)"
+                                            :aria-label="`已阅，归档本组全部待审贴文（含折叠项），共 ${group.items.filter(i => i.archive_state === 'waiting').length} 条`"
+                                            x-text="group.items.some(i => i.archive_error) ? '重试归档' : '已阅'" x-cloak></button>
+                                        <span class="review-result" x-show="groupArchiveState(group) !== 'waiting'"
+                                            x-text="groupArchiveLabel(group)" x-cloak></span>
+                                    </div>
+                                </footer>
                             </div>
                         </article>
                     </template>
@@ -813,95 +817,115 @@
                     <span role="alert" x-show="panelErrors.tasks" x-text="panelErrors.tasks"></span>
                     <button type="button" class="secondary-button" x-show="panelErrors.tasks && !panelLoading.tasks" @click="refreshTasks().catch(() => {})">重试</button>
                 </div>
-                <div class="section-heading page-toolbar">
-                    <div>
-                        <p class="field-copy" x-text="`运行 ${pullStatus.running ? 1 : 0} · 等待 ${queuedTasks.length} · 历史 ${sidebarCounts.tasks || taskRuns.length}`"></p>
-                    </div>
-                    <div class="button-row">
-                        <button class="secondary-button" @click="refreshTasks().catch(() => {})" :disabled="panelLoading.tasks" x-text="panelLoading.tasks ? '加载中…' : '刷新'"></button>
-                        <div class="button-row confirm-row" x-show="clearTaskLogsConfirmStep === 0">
-                            <button class="secondary-button confirm-anchor" @click="askClearTaskLogs()" x-text="clearTaskLogsButtonLabel()"></button>
-                        </div>
-                        <div class="button-row confirm-row" x-show="clearTaskLogsConfirmStep === 1" x-cloak>
-                            <button class="primary-button danger-confirm confirm-anchor" @click="confirmClearTaskLogs()">确认清理</button>
-                        </div>
-                    </div>
-                </div>
-                <article class="panel-card task-current-card" :class="{ 'is-idle': !pullStatus.running }">
-                    <div class="panel-card-main task-current-main">
-                        <div class="task-title-row">
-                            <h4 x-text="pullStatus.running ? '任务执行中' : '当前空闲'"></h4>
-                            <span class="inline-tag accent" x-show="pullStatus.running" x-text="taskModeLabel(pullStatus.mode)"></span>
-
-                        </div>
-                        <p x-show="pullStatus.running" x-text="pullStatus.message || '没有正在运行的任务'"></p>
-                        <div class="task-progress-shell" x-show="pullStatus.running || taskProgressValue(pullStatus) > 0" x-cloak>
-                            <div class="task-progress-bar"><span :style="`width: ${taskProgressValue(pullStatus)}%`"></span></div>
-                            <small x-text="taskProgressText(pullStatus)"></small>
-                        </div>
-                        <div class="task-detail-grid" x-show="pullStatus.running" x-cloak>
-                            <span><strong>当前来源</strong><em x-text="pullStatus.current_source || pullStatus.site_detail?.current_source || '-'"></em></span>
-                            <span><strong>当前内容</strong><em x-text="pullStatus.current_post || pullStatus.site_detail?.current_post || '-'"></em></span>
-                            <span><strong>队列</strong><em x-text="`${queuedTasks.length || 0} 个后台任务待执行`"></em></span>
-                            <span><strong>最近任务</strong><em x-text="pullStatus.last_run ? `#${pullStatus.last_run.id}` : '-'"></em></span>
-                        </div>
-                        <span class="task-idle-meta" x-show="!pullStatus.running" x-text="`等待 ${queuedTasks.length} · 最近 ${pullStatus.last_run ? '#' + pullStatus.last_run.id : '暂无'}`"></span>
-                        <div class="inline-tags" x-show="pullStatus.running">
-                            <template x-for="tag in taskCounterTags(pullStatus)" :key="tag.label">
-                                <span class="inline-tag" x-text="`${tag.label} ${tag.value}`"></span>
-                            </template>
-                        </div>
-                    </div>
-                    <div class="panel-card-actions">
-                        <button class="secondary-button" @click="openCurrentTaskInspector($event)" data-tooltip="查看任务日志与详情" aria-label="查看任务日志与详情">日志</button>
-                        <button class="secondary-button" x-show="currentTaskHasAddedItems()" @click="openCurrentAddedItems($event)" x-cloak data-tooltip="查看本次任务新增的内容" aria-label="查看本次任务新增的内容">新增内容</button>
-                        <button class="secondary-button" x-show="pullStatus.running" x-cloak :disabled="!pullStatus.running || pullStatus.paused" @click="pauseTask()">暂停</button>
-                        <button class="secondary-button" x-show="pullStatus.running" x-cloak :disabled="!pullStatus.running || !pullStatus.paused" @click="resumeTask()">继续</button>
-                        <button class="secondary-button danger-button" x-show="pullStatus.running" x-cloak :disabled="!pullStatus.running" @click="cancelTask()">取消</button>
-                    </div>
-                </article>
-                <article class="panel-card task-queue-card" x-show="queuedTasks.length > 0" x-cloak>
-                    <div class="panel-card-main">
-                        <h4 class="heading-with-help">待执行队列<button type="button" class="help-button" aria-label="待执行队列说明" data-tooltip="新的拉取、校验和放行下载会顺序排队执行。">?</button></h4>
-                        <div class="task-queue-list">
-                            <template x-for="item in queuedTasks" :key="item.queue_id">
-                                <div class="task-queue-row">
-                                    <div>
-                                        <strong x-text="`#${item.queue_id} · 第 ${item.position || '-'} 位`"></strong>
-                                        <p x-text="item.label || item.kind"></p>
-                                        <small x-text="`${taskModeLabel(item.kind)} · ${displayDate(item.queued_at)}`"></small>
-                                    </div>
-                                    <div class="button-row confirm-row">
-                                        <button class="secondary-button" @click="openQueuedTaskInspector(item, $event)">细节</button>
-                                        <button class="secondary-button danger-button confirm-anchor" @click="askCancelQueuedTask(item.queue_id)" x-text="queuedTaskCancelLabel(item)"></button>
-                                    </div>
+                <div class="task-board">
+                    <article class="task-surface task-now" :class="{ 'is-idle': !pullStatus.running }" aria-label="当前任务">
+                        <header class="task-line">
+                            <div class="task-identity" role="status">
+                                <span class="task-glyph"><svg class="nav-icon" aria-hidden="true"><use href="#icon-tasks"></use></svg></span>
+                                <h3 x-text="pullStatus.running ? taskModeLabel(pullStatus.mode) : (queuedTasks.length ? '准备执行' : '队列空闲')"></h3>
+                                <span class="task-state" x-show="pullStatus.running" :data-state="pullStatus.paused ? 'paused' : 'running'" x-text="pullStatus.cancel_requested ? '取消中' : pullStatus.paused ? '已暂停' : '运行中'"></span>
+                            </div>
+                            <div class="task-tools">
+                                <button class="secondary-button" @click="refreshTaskBoard()" :disabled="panelLoading.tasks" x-text="panelLoading.tasks ? '刷新中' : '刷新'"></button>
+                                <button class="secondary-button" @click="openCurrentTaskInspector($event)" x-show="!pullStatus.running && pullStatus.last_run">最近日志</button>
+                            </div>
+                        </header>
+                        <div class="task-running" x-show="pullStatus.running" x-cloak>
+                            <div class="task-line task-caption">
+                                <p x-text="pullStatus.message || pullStatus.current_step || '正在处理'"></p>
+                                <strong x-text="hasTaskProgress(pullStatus) ? taskProgressText(pullStatus) : pullStatus.paused ? '已暂停' : pullStatus.stage === 'prepare' ? '准备中' : '处理中'"></strong>
+                            </div>
+                            <div class="task-meter" role="progressbar" aria-label="任务进度" :aria-valuenow="hasTaskProgress(pullStatus) ? taskProgressValue(pullStatus) : null" :class="{ unknown: !hasTaskProgress(pullStatus), stopped: pullStatus.paused || pullStatus.cancel_requested }">
+                                <span :style="{width: hasTaskProgress(pullStatus) ? taskProgressValue(pullStatus) + '%' : '30%'}"></span>
+                            </div>
+                            <div class="task-context" x-show="taskContext(pullStatus)" x-text="taskContext(pullStatus)"></div>
+                            <div class="task-run-footer">
+                                <div class="task-metrics" x-show="taskCounterTags(pullStatus).length">
+                                    <template x-for="tag in taskCounterTags(pullStatus)" :key="tag.label">
+                                        <span :class="{ 'is-error': tag.label === '失败' && tag.value }"><span x-text="tag.label"></span> <b x-text="tag.value"></b></span>
+                                    </template>
                                 </div>
-                            </template>
-                        </div>
-                    </div>
-                </article>
-                <div class="task-history-toggle" x-show="taskHistoryExpanded || hasHiddenTaskRuns()" x-cloak>
-                    <button class="secondary-button" :aria-expanded="taskHistoryExpanded" @click="taskHistoryExpanded = !taskHistoryExpanded" x-text="taskHistoryExpanded ? '收起历史，仅显示待处理与最近成功任务' : `展开全部 ${taskRuns.length} 条历史`"></button>
-                </div>
-                <template x-for="item in visibleTaskRuns()" :key="item.id">
-                    <article class="panel-card">
-                        <div class="panel-card-main">
-                            <h4 x-text="`${taskModeLabel(item.task_type)} #${item.id}`"></h4>
-                            <p x-show="['failed', 'cancelled', 'paused'].includes(item.status)" x-text="taskSummary(item)"></p>
-                            <div class="inline-tags">
-                                <span class="inline-tag" x-text="taskStatusText(item.status)"></span>
-                                <span class="inline-tag" x-text="`开始：${displayDate(item.created_at)}`"></span>
-                                <span class="inline-tag" x-show="item.finished_at" x-text="`完成：${displayDate(item.finished_at)}`"></span>
-                                <span class="inline-tag" x-show="item.finished_at" x-text="taskDuration(item)"></span>
+                                <div class="task-tools">
+                                    <button class="secondary-button" @click="openCurrentTaskInspector($event)">日志</button>
+                                    <button class="secondary-button" x-show="currentTaskHasAddedItems()" @click="openCurrentAddedItems($event)">新增内容</button>
+                                    <button class="secondary-button" :disabled="taskControlBusy || pullStatus.cancel_requested" @click="controlCurrentTask(pullStatus.paused ? 'resume' : 'pause')" x-text="pullStatus.paused ? '继续' : '暂停'"></button>
+                                    <button class="secondary-button danger-button" :disabled="taskControlBusy || pullStatus.cancel_requested" @click="controlCurrentTask('cancel')" @blur="cancelRunningKey = ''" @keydown.escape="cancelRunningKey = ''" x-text="pullStatus.cancel_requested ? '取消中' : cancelRunningKey === runningTaskKey() ? '确认取消' : '取消'"></button>
+                                </div>
                             </div>
                         </div>
-                        <div class="panel-card-actions">
-                            <button class="secondary-button" @click="openTaskInspector(item, $event)" data-tooltip="查看任务日志与详情" aria-label="查看任务日志与详情">日志</button>
-                            <button class="secondary-button" x-show="taskHasAddedItems(item)" @click="openTaskAddedItems(item, $event)" x-cloak data-tooltip="查看本次任务新增的内容" aria-label="查看本次任务新增的内容">新增内容</button>
-                            <button class="secondary-button" x-show="canRetryTask(item)" x-cloak @click="retryTask(item)" :disabled="taskRetryPending[item.id]" x-text="taskRetryPending[item.id] ? '提交中' : '重试'"></button>
-                        </div>
                     </article>
-                </template>
+
+                    <section class="task-surface task-wait" x-show="queuedTasks.length" x-cloak>
+                        <header class="task-line">
+                            <h3 class="heading-with-help">等待执行 <small x-text="queuedTasks.length"></small><button type="button" class="help-button" aria-label="等待执行说明" data-tooltip="按队列顺序依次执行。撤销只影响所选的等待任务。">?</button></h3>
+                        </header>
+                        <template x-for="item in queuedTasks" :key="item.queue_id">
+                            <div class="task-wait-row">
+                                <span class="task-position" x-text="item.position"></span>
+                                <div class="task-name"><strong x-text="item.label || taskModeLabel(item.kind)"></strong><small x-text="`#${item.queue_id} · ${displayDate(item.queued_at)}`"></small></div>
+                                <div class="task-tools">
+                                    <button class="secondary-button" @click="openQueuedTaskInspector(item, $event)">详情</button>
+                                    <button class="secondary-button danger-button" @click="askCancelQueuedTask(item.queue_id)" @blur="queuedCancelConfirmId = null" x-text="queuedTaskCancelLabel(item)"></button>
+                                </div>
+                            </div>
+                        </template>
+                    </section>
+
+                    <section class="task-surface task-history" aria-label="任务记录">
+                        <header class="task-line">
+                            <h3 class="heading-with-help">任务记录 <small x-text="filteredTaskRuns().length"></small><button type="button" class="help-button" aria-label="任务记录说明" data-tooltip="搜索和筛选范围为最近加载的 50 条记录。默认显示未成功的记录和最近三条成功记录。清理会移除全部已结束的日志，不受筛选限制。">?</button></h3>
+                            <div class="task-tools">
+                                <button class="secondary-button danger-button" x-show="!clearTaskLogsConfirmStep" @click="askClearTaskLogs()" :disabled="!taskRuns.length">清理日志</button>
+                                <button class="secondary-button" x-show="clearTaskLogsConfirmStep" @click="cancelClearTaskLogs()">返回</button>
+                                <button class="secondary-button danger-button" x-show="clearTaskLogsConfirmStep" @click="confirmClearTaskLogs()">确认清理</button>
+                            </div>
+                        </header>
+                        <div class="task-filters">
+                            <label class="task-search">
+                                <svg class="nav-icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+                                <input class="ui-field" type="search" aria-label="搜索任务记录" placeholder="搜索任务名称、编号或结果" x-model.debounce.150ms="taskQuery">
+                            </label>
+                            <select class="ui-field" x-model="taskFilter" aria-label="按任务状态筛选">
+                                <option value="all">全部状态</option>
+                                <option value="attention">需要处理</option>
+                                <option value="success">已完成</option>
+                                <option value="partial">部分完成</option>
+                                <option value="failed">失败</option>
+                                <option value="cancelled">已取消</option>
+                                <option value="paused">已暂停</option>
+                                <option value="running">未结束</option>
+                            </select>
+                        </div>
+                        <div class="task-record task-columns" aria-hidden="true">
+                            <span>任务</span><span>状态</span><span>开始时间 / 耗时</span><span>操作</span>
+                        </div>
+                        <template x-for="item in visibleTaskRuns()" :key="item.id">
+                            <article class="task-record">
+                                <div class="task-name">
+                                    <div><strong x-text="taskModeLabel(item.task_type)"></strong> <small x-text="'#' + item.id"></small></div>
+                                    <p x-show="item.message && item.status !== 'success'" x-text="item.message" :title="item.message"></p>
+                                </div>
+                                <span class="task-state" :data-state="item.status" x-text="taskStatusText(item.status)"></span>
+                                <div class="task-when">
+                                    <time :datetime="item.created_at" x-text="displayDate(item.created_at)"></time>
+                                    <small x-show="item.finished_at" :title="'完成时间 ' + displayDate(item.finished_at)" x-text="taskDuration(item)"></small>
+                                </div>
+                                <div class="task-tools" :class="{ 'has-extra': taskHasAddedItems(item) || canRetryTask(item) }">
+                                    <button class="secondary-button" @click="openTaskInspector(item, $event)" :aria-label="'查看任务 #' + item.id + ' 日志'">日志</button>
+                                    <button class="secondary-button" x-show="taskHasAddedItems(item)" @click="openTaskAddedItems(item, $event)">新增内容</button>
+                                    <button class="secondary-button task-retry" x-show="canRetryTask(item)" @click="retryTask(item)" :disabled="taskRetryPending[item.id]" x-text="taskRetryPending[item.id] ? '提交中' : '重试'"></button>
+                                </div>
+                            </article>
+                        </template>
+                        <div class="task-no-results" x-show="!panelLoading.tasks && !filteredTaskRuns().length" x-cloak>
+                            <span x-text="taskFiltersActive() ? '没有匹配的任务' : '暂无任务记录'"></span>
+                            <button class="secondary-button" x-show="taskFiltersActive()" @click="taskQuery = ''; taskFilter = 'all'">重置筛选</button>
+                        </div>
+                        <div class="task-more" x-show="!taskFiltersActive() && (taskHistoryExpanded || hasHiddenTaskRuns())" x-cloak>
+                            <button class="secondary-button" :aria-expanded="taskHistoryExpanded" @click="taskHistoryExpanded = !taskHistoryExpanded" x-text="taskHistoryExpanded ? '收起记录' : `查看全部 ${filteredTaskRuns().length} 条记录`"></button>
+                        </div>
+                    </section>
+                </div>
             </section>
 
             <section class="panel-view" data-testid="section-immich-trash" x-show="currentView === 'immichTrash'" x-cloak :inert="currentView !== 'immichTrash'">
@@ -1115,7 +1139,7 @@
                     </article>
 
                     <article class="settings-card immich-cache-card" x-show="settingsGroup === 'media'" data-settings-group="media">
-                        <h4 class="heading-with-help">引用 Immich 缓存<button type="button" class="help-button" aria-label="引用 Immich 缓存说明" data-tooltip="先将 ZZS 的 data 目录接入 Immich 外部库并完成扫描。只需填写服务器地址和 API 密钥，自动识别并保存后勾选确认。首次检测全量匹配，之后约每 5 分钟同步变更。订阅有新增时合并请求扫描已绑定的外部库，需要管理员密钥具备 library.update 权限。开启回收站后约每分钟同步。重新检测和卸载前会核对全库。ZZS 停止生成图库缩略图，未命中时使用原图或已有视频封面。关闭后自动补建本地缩略图。">?</button>
+                        <h4 class="heading-with-help">引用 Immich 缓存<button type="button" class="help-button" aria-label="引用 Immich 缓存说明" data-tooltip="将 images、livephoto 和 sites 接入 Immich 外部库，排除 Waiting。只需填写服务器地址和 API 密钥，自动识别并保存后勾选确认。首次检测全量匹配，之后约每 5 分钟同步变更。拉取时不请求扫描。点击已阅后，等所有组归档结束再统一请求扫描已绑定的外部库，需要管理员密钥具备 library.update 权限。开启回收站后约每分钟同步。重新检测和卸载前会核对全库。待审区保留一档小图，归档后清理，未命中时使用原图或已有视频封面。关闭后自动补建本地缩略图。">?</button>
                             <span class="inline-tag" x-text="immichCache.enabled ? '已启用' : '未启用'"></span>
                         </h4>
                         <div class="immich-connection" :class="{ unconfigured: !immichCache.configured && !immichCache.enabled }">

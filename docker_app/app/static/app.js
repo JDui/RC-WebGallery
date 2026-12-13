@@ -239,6 +239,7 @@ function galleryApp(initialSettings = {}) {
   const keyedIdleTasks = new Map();
   let recentUpdatesFetchController = null;
   const archivePending = new Set();
+  const archiveSubmitting = new Set();
   let archiveTimer = 0;
   let archivePolling = false;
   let recentUpdatesRequestKind = null;
@@ -739,6 +740,10 @@ function galleryApp(initialSettings = {}) {
     lastTaskId: null,
     lastRunning: false,
     taskHistoryExpanded: false,
+    taskQuery: "",
+    taskFilter: "all",
+    taskControlBusy: false,
+    cancelRunningKey: "",
     viewerSyntheticTapUntil: 0,
     bodyLockTop: null,
     bodyLockPaddingRight: "",
@@ -861,6 +866,7 @@ function galleryApp(initialSettings = {}) {
       appDestroyed = true;
       clearTimeout(archiveTimer);
       archivePending.clear();
+      archiveSubmitting.clear();
       duplicateRequestToken += 1;
       qrStatusRevision += 1;
       this.xhsLoginRevision += 1;
@@ -8400,19 +8406,43 @@ function galleryApp(initialSettings = {}) {
       this.recentUpdatesPendingRefresh = false;
     },
 
-    async archivePost(item) {
-      const name = item.folder_name;
-      if (item.archive_state !== "waiting" || archivePending.has(name)) return;
-      item.archive_state = "archiving";
+    groupArchiveState(group) {
+      if (group.items.some(item => item.archive_state === "archiving")) return "archiving";
+      return group.items.some(item => item.archive_state === "waiting") ? "waiting" : "archived";
+    },
+
+    groupArchiveLabel(group) {
+      if (this.groupArchiveState(group) !== "archiving") return "已归档";
+      const done = group.items.filter(item => item.archive_state === "archived").length;
+      return `归档中 ${done}/${group.items.length}`;
+    },
+
+    async archiveGroup(group) {
+      if (this.groupArchiveState(group) !== "waiting") return;
+      // Use the whole group, including the cards hidden by the collapsed grid.
+      const targets = new Set(group.items.filter(item => item.archive_state === "waiting")
+        .map(item => item.folder_name));
+      const folders = [...targets].filter(name => !archivePending.has(name) && !archiveSubmitting.has(name));
+      if (!folders.length) return;
+      for (const name of folders) archiveSubmitting.add(name);
+      for (const batch of this.recentUpdates.groups) {
+        for (const item of batch.items) {
+          if (targets.has(item.folder_name)) item.archive_state = "archiving";
+        }
+      }
       try {
         await this.api("/api/gallery/archive", {
-          method: "POST", body: JSON.stringify({ folder_name: name }), timeoutMs: 10000,
+          method: "POST", body: JSON.stringify({ folders }), timeoutMs: 15000,
         });
       } catch (error) {
         this.notify("error", "正在核对归档状态", error.message);
+      } finally {
+        for (const name of folders) {
+          archiveSubmitting.delete(name);
+          archivePending.add(name);
+        }
+        this.scheduleArchivePoll();
       }
-      archivePending.add(name);
-      this.scheduleArchivePoll();
     },
 
     scheduleArchivePoll(delay = 350) {
@@ -8426,23 +8456,24 @@ function galleryApp(initialSettings = {}) {
           const result = await this.api("/api/gallery/archive/status", {
             method: "POST", body: JSON.stringify({ folders }), timeoutMs: 10000,
           });
-          for (const row of result.items) {
-            if (row.state === "archiving") continue;
+          const completed = new Map(result.items.filter(row => row.state !== "archiving").map(row => [row.folder_name, row]));
+          if (!completed.size) return;
+          for (const group of this.recentUpdates.groups) {
+            for (const item of group.items) {
+              const row = completed.get(item.folder_name);
+              if (row) Object.assign(item, row.card || {}, { archive_state: row.state, archive_error: row.error });
+            }
+          }
+          const failure = result.items.find(row => row.error);
+          if (failure) this.notify("error", "部分贴文归档失败", failure.error);
+          for (const row of completed.values()) {
             const name = row.folder_name;
             archivePending.delete(name);
             this.invalidateDetailCache(name);
-            for (const group of this.recentUpdates.groups) {
-              for (const item of group.items) {
-                if (item.folder_name !== name) continue;
-                Object.assign(item, row.card || {}, { archive_state: row.state, archive_error: row.error });
-              }
-            }
-            if (row.error) this.notify("error", "归档失败", row.error);
-            if (row.card) {
-              for (const card of this.gallery.items || []) {
-                if (card.folder_name === name && !card.item_key) Object.assign(card, row.card);
-              }
-            }
+          }
+          for (const card of this.gallery.items || []) {
+            const row = completed.get(card.folder_name);
+            if (row?.card && !card.item_key) Object.assign(card, row.card);
           }
           if (result.items.some(row => row.card)) this.clearLocalGalleryCaches();
         } catch {
@@ -8489,7 +8520,8 @@ function galleryApp(initialSettings = {}) {
         };
         for (const group of groups) {
           for (const item of group.items) {
-            if (item.archive_state === "archiving") archivePending.add(item.folder_name);
+            if (archiveSubmitting.has(item.folder_name)) item.archive_state = "archiving";
+            else if (item.archive_state === "archiving") archivePending.add(item.folder_name);
             if (archivePending.has(item.folder_name)) item.archive_state = "archiving";
           }
         }
@@ -8681,9 +8713,67 @@ function galleryApp(initialSettings = {}) {
       this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
     },
 
+    async refreshTaskBoard() {
+      await Promise.allSettled([this.refreshStatus(), this.refreshTasks()]);
+    },
+
+    runningTaskKey() {
+      const status = this.pullStatus;
+      return status.running ? [status.mode, status.last_run?.id, status.started_at].join("/") : "";
+    },
+
+    async controlCurrentTask(action) {
+      if (this.taskControlBusy || !this.pullStatus.running || this.pullStatus.cancel_requested) return;
+      if (action === "cancel" && this.cancelRunningKey !== this.runningTaskKey()) {
+        this.cancelRunningKey = this.runningTaskKey();
+        return;
+      }
+      this.cancelRunningKey = "";
+      this.taskControlBusy = true;
+      try {
+        if (action === "cancel") await this.cancelTask();
+        else if (action === "pause") await this.pauseTask();
+        else await this.resumeTask();
+      } catch (error) {
+        this.notify("error", "任务操作失败", error.message);
+        await this.refreshTaskBoard();
+      } finally {
+        this.taskControlBusy = false;
+      }
+    },
+
+    hasTaskProgress(status) {
+      // The task manager initializes all jobs with 0/1 and a nominal 1%.
+      return Number(status?.total) > 0 && Number.isFinite(Number(status.processed))
+        && !(Number(status.total) === 1 && Number(status.processed) === 0 && Number(status.progress || 0) <= 1);
+    },
+
+    taskContext(status) {
+      const source = status.current_source || status.site_detail?.current_source;
+      const post = status.current_post || status.site_detail?.current_post;
+      return [source, post].filter(value => value && !status.message?.includes(value)).join(" · ");
+    },
+
+    taskFiltersActive() {
+      return !!this.taskQuery.trim() || this.taskFilter !== "all";
+    },
+
+    filteredTaskRuns() {
+      const query = this.taskQuery.trim().toLowerCase();
+      const active = this.pullStatus.running ? this.pullStatus.last_run?.id : null;
+      return (this.taskRuns || []).filter(item => {
+        if (item.status === "running" && active != null && item.id === active) return false;
+        if (this.taskFilter === "attention") {
+          if (!["failed", "partial", "paused", "running"].includes(item.status)) return false;
+        } else if (this.taskFilter !== "all" && this.taskFilter !== item.status) return false;
+        return !query || [this.taskModeLabel(item.task_type), item.task_type, "#" + item.id,
+          item.message, this.taskStatusText(item.status)].join(" ").toLowerCase().includes(query);
+      });
+    },
+
     visibleTaskRuns() {
-      const runs = this.taskRuns || [];
-      if (this.taskHistoryExpanded) {
+      const runs = this.filteredTaskRuns();
+      if (this.taskHistoryExpanded || this.taskFiltersActive()) {
         return runs;
       }
       const attention = runs.filter((item) => item.status !== "success");
@@ -8694,7 +8784,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     hasHiddenTaskRuns() {
-      return !this.taskHistoryExpanded && this.visibleTaskRuns().length < (this.taskRuns || []).length;
+      return !this.taskHistoryExpanded && this.visibleTaskRuns().length < this.filteredTaskRuns().length;
     },
 
     taskSummary(item) {
@@ -9005,6 +9095,7 @@ function galleryApp(initialSettings = {}) {
         validate: "校验",
         index: "索引",
         "data-upgrade": "数据维护",
+        "database-backup": "数据库备份",
         "thumbnail-rebuild": "缩略图",
         "immich-enable": "启用 Immich 缓存",
         "immich-refresh": "检测 Immich 索引",
@@ -9090,18 +9181,16 @@ function galleryApp(initialSettings = {}) {
 
     async pauseTask() {
       this.setImmediateTaskFeedback("正在暂停当前任务...", { paused: true });
-      const result = await this.api("/api/tasks/pause", { method: "POST" });
+      await this.api("/api/tasks/pause", { method: "POST" });
       await this.refreshStatus();
       await this.refreshTasks();
-      this.notify("info", "任务已暂停", result.message);
     },
 
     async resumeTask() {
       this.setImmediateTaskFeedback("正在继续当前任务...", { paused: false });
-      const result = await this.api("/api/tasks/resume", { method: "POST" });
+      await this.api("/api/tasks/resume", { method: "POST" });
       await this.refreshStatus();
       await this.refreshTasks();
-      this.notify("success", "任务已继续", result.message);
     },
 
     async cancelTask() {

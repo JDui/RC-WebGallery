@@ -612,6 +612,30 @@ def test_scan_coalesces_restarts_and_follows_up_only_for_the_bound_library(galle
     client.post.assert_called_once()
 
 
+def test_scan_pending_waits_for_waiting_transfers_then_dispatches_once(gallery):
+    """An expired pending scan must remain queued until Waiting fully drains."""
+    cache, _, client, _ = gallery
+    cache.manager.data_upgrade = None
+    cache.submit("enable", {"confirmed": True})
+    client.post.reset_mock()
+    cache.storage.waiting = SimpleNamespace(has_transfers=lambda: True)
+    cache.sync.media_added()
+    cache.sync._scan_due = 0
+    cache.sync.scan_tick()
+    client.post.assert_not_called()
+    assert cache.sync.status()["scan_pending"]
+
+    cache.storage.waiting.has_transfers = lambda: False
+    cache.sync.scan_tick()
+    client.post.assert_called_once_with(
+        f"{cache.base}/libraries/{cache.library}/scan",
+        timeout=(3, 8), allow_redirects=False,
+    )
+    assert not cache.sync.status()["scan_pending"]
+    cache.sync.scan_tick()
+    client.post.assert_called_once()
+
+
 def test_scan_failure_is_pending_and_changed_library_is_never_scanned(gallery):
     cache, _, client, _ = gallery
     cache.manager.data_upgrade = None
