@@ -33,7 +33,9 @@ class CleanupService:
                 removed_files += self._remove_if_exists(asset.get("thumb_rel_path"))
                 removed_files += self._remove_if_exists(asset.get("small_thumb_rel_path"))
                 removed_files += self._remove_if_exists(asset.get("tiny_thumb_rel_path"))
-                removed_files += self._remove_if_exists(asset.get("cover_rel_path"))
+                cover = asset.get("cover_rel_path")
+                if cover and '.source_covers' not in Path(cover).parts:
+                    removed_files += self._remove_if_exists(cover)
                 removed_files += self._remove_if_exists(asset.get("reverse_rel_path"))
                 # Missing files still need the downloader reference for repair.
                 self.db.delete_asset(int(asset["id"]), missing=True)

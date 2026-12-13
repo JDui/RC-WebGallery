@@ -1418,17 +1418,32 @@
                     </article>
 
                     <article class="settings-card storage-stats-card" x-show="settingsGroup === 'maintenance'" data-settings-group="maintenance">
-                        <h4 class="heading-with-help">数据统计<button type="button" class="help-button" aria-label="数据统计说明" data-tooltip="展示原图、缩略图与垃圾文件占用；垃圾文件包含废弃的旧 thumb 和 tiny 缩略图，保留订阅和站点头像。开启“定期清理垃圾文件”后，每次拉取完成（动态、站点、小红书）都会自动清理垃圾桶残留文件与孤立记录；关闭时仅清理孤立记录，可在此手动清理。">?</button></h4>
+                        <h4 class="heading-with-help">数据统计<button type="button" class="help-button" aria-label="数据统计说明" data-tooltip="原始媒体包含实况原封面。派生文件包含缩略图、视频封面和旧倒放。清理时优先复用原封面，逐字节相同的配对图片与封面可共用硬链接，保留独立视频海报。预计可释放包含垃圾文件和可清理的派生文件、重复封面，实际结果取决于文件引用和硬链接。开启定期清理后会在拉取完成时执行。">?</button></h4>
                         <div class="storage-stat-list">
                             <div class="storage-stat-row">
-                                <span>原图文件</span>
+                                <span>原始媒体</span>
                                 <strong x-text="storageStats.updated_at ? formatBytes(storageStats.image_bytes) : '未统计'"></strong>
                                 <small x-show="storageStats.updated_at" x-text="`${storageStats.image_files || 0} 个文件`"></small>
                             </div>
                             <div class="storage-stat-row">
-                                <span>缩略图文件</span>
+                                <span>派生文件</span>
                                 <strong x-text="storageStats.updated_at ? formatBytes(storageStats.thumbnail_bytes) : '未统计'"></strong>
                                 <small x-show="storageStats.updated_at" x-text="`${storageStats.thumbnail_files || 0} 个文件`"></small>
+                            </div>
+                            <div class="storage-stat-row" x-show="storageStats.empty_dirs != null">
+                                <span>重复封面</span>
+                                <strong x-text="formatBytes(storageStats.cover_duplicate_bytes || 0)"></strong>
+                                <small x-text="`${storageStats.cover_duplicate_files || 0} 个文件`"></small>
+                            </div>
+                            <div class="storage-stat-row" x-show="storageStats.retained_mirror_files > 0">
+                                <span class="heading-with-help">保留的镜像<button type="button" class="help-button" aria-label="保留的站点镜像说明" data-tooltip="Immich 记录已永久移除，但本地站点图片仍存在，可能是唯一副本。已计入原始媒体，不会自动删除。">?</button></span>
+                                <strong x-text="formatBytes(storageStats.retained_mirror_bytes || 0)"></strong>
+                                <small x-text="`${storageStats.retained_mirror_files || 0} 个文件`"></small>
+                            </div>
+                            <div class="storage-stat-row" x-show="storageStats.empty_dirs != null">
+                                <span>预计可释放</span>
+                                <strong x-text="formatBytes((storageStats.trash_bytes || 0) + (storageStats.derivative_bytes || 0) + (storageStats.cover_duplicate_bytes || 0))"></strong>
+                                <small x-text="`${storageStats.empty_dirs || 0} 个空目录`"></small>
                             </div>
                             <div class="storage-stat-row danger">
                                 <span>垃圾文件</span>
@@ -1441,7 +1456,7 @@
 
                         <div class="button-row">
                             <button class="secondary-button" :data-tooltip="`最近统计：${storageStatsUpdatedText()}`" @click="refreshStorageStats(true)" :disabled="storageStatsLoading || storageStatsQueued" x-text="storageStatsLoading ? '读取中' : (storageStatsQueued ? (pullStatus.running &amp;&amp; pullStatus.mode === 'storage-stats' ? '正在统计' : '统计已排队') : '重新统计')"></button>
-                            <button class="secondary-button danger-button" @click="cleanupStorageTrash()" :disabled="storageCleanupRunning || !(storageStats.trash_files > 0)" x-text="storageCleanupRunning ? '提交中' : '清理垃圾文件'"></button>
+                            <button class="secondary-button danger-button" @click="cleanupStorageTrash()" :disabled="storageCleanupRunning || !(storageStats.trash_files || storageStats.empty_dirs || storageStats.derivative_files || storageStats.cover_duplicate_files || storageStats.stale_reverse_refs)" x-text="storageCleanupRunning ? '提交中' : '清理垃圾文件'"></button>
                         </div>
                     </article>
                 </div>

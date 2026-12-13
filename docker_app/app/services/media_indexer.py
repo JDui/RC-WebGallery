@@ -255,7 +255,10 @@ class MediaIndexer:
                 source = self.storage.resolve_storage_path(asset["rel_path"])
                 if source and source.is_file():
                     cover = source.parent / ".covers" / (source.stem + ".jpg")
-                    if self.thumbnailer.ensure_video_cover(source, cover) or cover.is_file():
+                    original = self.live_source_cover(source) if asset["media_type"] == "livephoto" else None
+                    if original:
+                        cover = original
+                    if original or self.thumbnailer.ensure_video_cover(source, cover) or cover.is_file():
                         asset["cover_rel_path"] = self.storage.relative_to_storage(cover)
                         with self.db.connect() as conn:
                             conn.execute("update assets set cover_rel_path=? where id=?",
@@ -482,6 +485,18 @@ class MediaIndexer:
         result = self.sidecar.derive_image(source, thumb, small, self.thumbnailer.sidecar_options())
         return bool(result and small.exists())
 
+    @staticmethod
+    def live_source_cover(video):
+        path = video.parent / ".source_covers" / (video.stem + ".jpg")
+        if not path.is_file() or path.resolve() != path.absolute():
+            return None
+        try:
+            with Image.open(path) as image:
+                image.verify()
+            return path
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return None
+
     def _index_livephotos(
         self,
         folder_name: str,
@@ -503,7 +518,8 @@ class MediaIndexer:
         next_pair_index = max([asset["pair_index"] for asset in image_assets], default=0) + 1
         for fallback_index, file_path in enumerate(video_files, start=1):
             self._background_checkpoint()
-            cover_path = folder_path / ".covers" / f"{file_path.stem}.jpg"
+            original = None if standalone_video else self.live_source_cover(file_path)
+            cover_path = original or folder_path / ".covers" / f"{file_path.stem}.jpg"
             provided_cover = None
             if standalone_video:
                 provided_cover = next((asset for asset in image_assets or []
@@ -516,7 +532,7 @@ class MediaIndexer:
             cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             small_cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             if generate_derivatives and not self.storage.uses_immich:
-                if not provided_cover:
+                if not provided_cover and not original:
                     self.thumbnailer.ensure_video_cover(file_path, cover_path)
                 if cover_path.exists():
                     self.thumbnailer.ensure_small_image_thumbnail(cover_path, small_cover_webp)

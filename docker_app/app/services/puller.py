@@ -19,6 +19,7 @@ from app.services.database_safety import durable_replace
 from app.services.bilibili import BilibiliAuthService
 from app.services.cleanup import CleanupService
 from app.services.cleanup_jobs import CleanupJobs
+from app.services.media_maintenance import maintenance
 from app.services.filtering import FilterEngine
 from app.services.legacy_import import LegacyImporter
 from app.services.legacy_bridge import (
@@ -1456,9 +1457,10 @@ class PullManager:
                 stats["auto_storage_cleanup"] = auto_cleanup_stats
             stats["storage_stats"] = self._refresh_storage_stats_cache()
             stats["events"] = self._runtime_events()
-            self.db.finish_task_run(task_id, "success", "站点同步完成", stats)
+            status, message = self.site_syncer.sync_outcome(stats)
+            self.db.finish_task_run(task_id, status, message, stats)
             stats["sidebar_counts"] = self._refresh_content_sidebar_counts()
-            self._status = {"running": False, "message": "站点同步完成", "mode": "idle", "stats": stats}
+            self._status = {"running": False, "message": message, "mode": "idle", "stats": stats}
         except Exception as exc:
             self.db.finish_task_run(
                 task_id,
@@ -1509,6 +1511,7 @@ class PullManager:
         task_id = self.db.create_task_run("storage-cleanup", "running", "开始清理垃圾文件", {"retry_action": retry_action})
         try:
             cleanup_stats = self.storage.cleanup_trash_asset_files(self.db.list_trash_items())
+            cleanup_stats["media"] = maintenance(self, apply=True)
             cleanup_stats["cleanup"] = self.cleanup.run()
             cleanup_stats["storage_stats"] = self._refresh_storage_stats_cache()
             cleanup_stats["retry_action"] = retry_action
@@ -1540,6 +1543,7 @@ class PullManager:
         try:
             stats: dict[str, Any] = {
                 "trash": self.storage.cleanup_trash_asset_files(self.db.list_trash_items()),
+                "media": maintenance(self, apply=True),
             }
             if sweep_orphans:
                 stats["orphans"] = self.cleanup.run()
@@ -2935,6 +2939,7 @@ class PullManager:
 
     def _refresh_storage_stats_cache(self) -> dict[str, Any]:
         stats = self.storage.storage_usage_stats(self.db.list_trash_items())
+        stats.update(maintenance(self, apply=False))
         stats["updated_at"] = now_iso()
         return self.db.set_storage_stats_cache(stats)
 

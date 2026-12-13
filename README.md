@@ -83,22 +83,22 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.33 精简离线镜像，修复联动删除后返回贴文列表时的闪烁与跳位。v12.32 修复 Immich 联动删除时预览映射与原件不一致的问题。v12.31 修正 Live Photo 播放时机。缩略图保持静止，打开或切换大图时沿用已选播放模式。v12.30 新增 Rust 缩略图头部检查和订阅新增后自动请求 Immich 扫描，改进实况自动播放、瀑布流滚动、连续删除与预览图重试。v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.34 优先使用文章发布日期，重启后延续站点同步计划，复用实况原封面并清理旧倒放与空目录。v12.33 精简离线镜像，修复联动删除后返回贴文列表时的闪烁与跳位。v12.32 修复 Immich 联动删除时预览映射与原件不一致的问题。v12.31 修正 Live Photo 播放时机。缩略图保持静止，打开或切换大图时沿用已选播放模式。v12.30 新增 Rust 缩略图头部检查和订阅新增后自动请求 Immich 扫描，改进实况自动播放、瀑布流滚动、连续删除与预览图重试。v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
 docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:runtime-amd64 .
 mkdir -p dist
-docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.33-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.33_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
-docker load -i dist/zzs-bili-gallery_v12.33_amd64.tar
+docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.34-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.34_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
+docker load -i dist/zzs-bili-gallery_v12.34_amd64.tar
 ~~~
 
-精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.32-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
+精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.33-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.33_amd64.tar
-docker image inspect zzs-bili-gallery:12.33-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.34_amd64.tar
+docker image inspect zzs-bili-gallery:12.34-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -126,7 +126,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.33_amd64.tar
+docker load -i zzs-bili-gallery_v12.34_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -186,7 +186,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.33-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.34-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -196,7 +196,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.33"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.33-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.33_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.34"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.34-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.34_amd64.tar</code>。
 
 ## 普通站点与 Immich
 

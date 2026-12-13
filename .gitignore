@@ -28,6 +28,8 @@ docker_app/checks/*
 !docker_app/checks/test_xhs_single_copy.py
 !docker_app/checks/test_xhs_video_covers.py
 !docker_app/checks/test_site_mirrors.py
+!docker_app/checks/test_media_maintenance.py
+!docker_app/checks/test_site_publication.py
 !docker_app/checks/test_immich_cache.py
 immich-cache.key
 immich-trash.key

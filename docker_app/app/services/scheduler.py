@@ -49,10 +49,31 @@ class SchedulerService:
             self.scheduler.add_job(
                 self.start_scheduled_site_sync,
                 IntervalTrigger(hours=site_interval_hours),
+                next_run_time=self._next_site_run(site_interval_hours),
                 id="scheduled-site-sync",
                 replace_existing=True,
             )
         self.reload_xhs()
+
+    def _next_site_run(self, hours):
+        # A new container or a settings reload must not restart a long interval.
+        # A single-source manual refresh does not advance the whole site's clock.
+        now = datetime.now(timezone.utc)
+        interval = timedelta(hours=hours)
+        with self.db.read_connect() as conn:
+            row = conn.execute("""select created_at from task_runs
+                where task_type='site-sync' and json_extract(
+                    case when json_valid(details_json) then details_json else '{}' end,
+                    '$.retry_action.source_id') is null order by id desc limit 1""").fetchone()
+        if not row:
+            return now + interval
+        try:
+            started = datetime.fromisoformat(row[0])
+            if started.tzinfo is None or started > now:
+                return now + interval
+        except (ValueError, TypeError):
+            return now + interval
+        return max(now + timedelta(seconds=30), started + interval)
 
     def reload_xhs(self) -> None:
         self.xhs.reload()

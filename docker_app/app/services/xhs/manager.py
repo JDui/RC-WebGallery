@@ -661,8 +661,6 @@ class XhsManager:
         folder_name = f"xhs_{source['source_id']}_{post['note_id']}"
         self.storage.prepare_folder(folder_name, f"xhs-{source['source_id']}", post.get('pub_date'))
         image_folder, video_folder = self.storage.image_folder(folder_name), self.storage.livephoto_folder(folder_name)
-        image_folder.mkdir(parents=True, exist_ok=True)
-        video_folder.mkdir(parents=True, exist_ok=True)
         expected_paths = set()
         changed_paths = set(post.get('_changed', ()))
         dynamic_id = f"site:{source['source_id']}:{post['id']}"
@@ -687,7 +685,7 @@ class XhsManager:
             parent = image_folder if asset['media_type'] == 'image' else video_folder
             if asset['media_type'] == 'image' and post['note_type'] == 'video' and ordinal - 1 in videos:
                 parent = posters
-                parent.mkdir(exist_ok=True)
+            parent.mkdir(parents=True, exist_ok=True)
             target = parent / f'{ordinal:03d}__{asset["filename"]}'
             expected_paths.add(target)
             if path != target.resolve():

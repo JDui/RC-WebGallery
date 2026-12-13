@@ -421,7 +421,7 @@ class StorageService:
                 for path in self._files_under(root, include_thumbnails=None):
                     if path in garbage:
                         continue
-                    is_thumb = '.thumbs' in path.parts or '.source_covers' in path.parts
+                    is_thumb = any(part in ('.thumbs', '.covers', '.reverse') for part in path.parts)
                     prefix = 'thumbnail' if is_thumb else 'image'
                     totals[prefix + '_files'] += 1
                     totals[prefix + '_bytes'] += self._sum_file_sizes((path,))

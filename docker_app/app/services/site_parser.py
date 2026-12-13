@@ -364,6 +364,7 @@ def _matches_selector(node: HtmlNode, selector: str) -> bool:
 class SourceParser:
     def __init__(self, fetcher: PageFetcher) -> None:
         self.fetcher = fetcher
+        self.fetch_errors = 0
 
     def suggest(self, entry_url: str) -> dict[str, Any]:
         entry_url = str(entry_url or "").strip()
@@ -450,8 +451,10 @@ class SourceParser:
                 soup = parse_html(self.fetcher.get_text(page_url))
             except (SitePageTooLarge, SiteFetchInterrupted):
                 raise
-            except Exception:
+            except Exception as exc:
                 if page > 1:
+                    if getattr(getattr(exc, "response", None), "status_code", None) not in (404, 410):
+                        self.fetch_errors += 1
                     break
                 raise
             item_selector = source.get("list_item_selector")
@@ -473,6 +476,7 @@ class SourceParser:
                     except (SitePageTooLarge, SiteFetchInterrupted):
                         raise
                     except Exception:
+                        self.fetch_errors += 1
                         continue
                     page_posts += 1
                     if limit and count >= limit:
@@ -494,6 +498,7 @@ class SourceParser:
                 except (SitePageTooLarge, SiteFetchInterrupted):
                     raise
                 except Exception:
+                    self.fetch_errors += 1
                     continue
                 page_posts += 1
                 if limit and count >= limit:
@@ -561,13 +566,17 @@ class SourceParser:
             title = self._selector_text(fallback_node, source.get("title_selector"))
         if not title:
             title = self._selector_text(soup, "h1") or self._selector_text(soup, "title") or "未命名贴文"
-        pub_date = self._selector_date(soup, source.get("date_selector"))
+        # A CDN upload directory can predate publication by years. Check the
+        # article's own publication metadata and visible dates before image URLs.
+        pub_date = self._published_date(soup) or self._selector_date(soup, source.get("date_selector"))
         if not pub_date and fallback_node:
             pub_date = self._selector_date(fallback_node, source.get("date_selector"))
         if not pub_date and fallback_node:
-            pub_date = self._node_asset_date_hint(fallback_node) or self._first_date_in_text(fallback_node.get_text(" ", strip=True))
+            pub_date = self._first_date_in_text(fallback_node.get_text(" ", strip=True))
         if not pub_date:
             pub_date = self._html_date_fallback(soup, text)
+        if not pub_date and fallback_node:
+            pub_date = self._node_asset_date_hint(fallback_node)
         tags = self._selector_texts(soup, source.get("tag_selector"))
         if not tags and fallback_node:
             tags = self._selector_texts(fallback_node, source.get("tag_selector"))
@@ -769,7 +778,7 @@ class SourceParser:
             title = self._node_title_hint(node)
             pub_date = self._selector_date(node, DEFAULT_DATE_SELECTOR)
             if not pub_date:
-                pub_date = self._node_asset_date_hint(node)
+                pub_date = self._first_date_in_text(node.get_text(" ", strip=True)) or self._node_asset_date_hint(node)
             if title:
                 titled += 1
             if pub_date:
@@ -1032,6 +1041,28 @@ class SourceParser:
         if text:
             values.append(text)
         return values
+
+    def _published_date(self, soup: Any) -> str | None:
+        for meta in self._iter_nodes(soup, "meta"):
+            key = str(meta.get("property") or meta.get("name") or meta.get("itemprop") or "").lower()
+            if key in {"article:published_time", "datepublished", "pubdate", "publishdate", "dc.date.issued"}:
+                if parsed := parse_date(str(meta.get("content") or "")):
+                    return parsed.isoformat()
+        for script in self._iter_nodes(soup, "script"):
+            if "ld+json" not in str(script.get("type") or "").lower():
+                continue
+            try:
+                payload = json.loads(script.get_text("", strip=True))
+            except (ValueError, RecursionError):
+                continue
+            nodes = payload if isinstance(payload, list) else [payload]
+            if isinstance(payload, dict) and isinstance(payload.get("@graph"), list):
+                nodes = payload["@graph"]
+            for node in nodes:
+                if isinstance(node, dict) and node.get("@type") not in ("Comment", "Review"):
+                    if parsed := parse_date(str(node.get("datePublished") or "")):
+                        return parsed.isoformat()
+        return None
 
     def _html_date_fallback(self, soup: Any, text: str) -> str | None:
         for node in self._iter_nodes(soup, "meta"):

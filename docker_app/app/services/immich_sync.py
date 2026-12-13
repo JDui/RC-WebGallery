@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from app.services.immich_cache import ImmichError, _identity
 from app.services.memory_reclaim import main_heap
+from app.services.media_maintenance import prune_retired
 from app.services.utils import now_iso
 
 
@@ -31,6 +32,7 @@ class ImmichSync:
         self.scan_sent = None
         self._scan_file = cache.path.with_name("immich-scan-pending.json")
         self._pending = self._scan_file.is_file()
+        self._pending_prune = set()
 
     def media_added(self):
         """Coalesce committed downloads, keeping a source-bound outbox across restarts."""
@@ -221,6 +223,10 @@ class ImmichSync:
                 cache._save(conn, {**cache.state, "linked": linked, "days": days, "cursor": started.isoformat()})
                 if linked:
                     self._apply(*changes)
+                    self._pending_prune.update(changes[2])
+                    if self._pending_prune:
+                        prune_retired(cache.storage, self._pending_prune)
+                        self._pending_prune.clear()
                 self.last = now_iso()
                 self.error = ""
                 self.next_check = time.monotonic() + (55 if linked else 290)

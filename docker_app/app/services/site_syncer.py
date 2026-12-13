@@ -116,9 +116,10 @@ class SiteSyncManager:
         task_id = self.db.create_task_run("site-sync", "running", "同步站点来源")
         try:
             details = self.execute_sync(source_id)
-            self.db.finish_task_run(task_id, "success", "站点同步完成", details)
+            status, message = self.sync_outcome(details)
+            self.db.finish_task_run(task_id, status, message, details)
             details["sidebar_counts"] = self.db.refresh_sidebar_count_cache(["all", "favorites", "livephoto", "review", "logs", "tasks", "subscriptions", "sites"])
-            self._status = {"running": False, "message": "站点同步完成"}
+            self._status = {"running": False, "message": message}
         except Exception as exc:
             details = {"sources": 0, "posts": 0, "downloaded": 0, "blocked": 0, "errors": 0, "added_items": []}
             details["errors"] += 1
@@ -142,6 +143,13 @@ class SiteSyncManager:
             self._status = {"running": False, "message": f"站点全量校验失败: {exc}"}
         finally:
             self._lock.release()
+
+    @staticmethod
+    def sync_outcome(details):
+        if not details.get("errors"):
+            return "success", "站点同步完成"
+        status = "partial" if details.get("discovered") else "failed"
+        return status, f"站点同步有 {details['errors']} 项错误，请查看过滤日志"
 
     def execute_sync(self, source_id: int | None = None, cooperate=None, max_pages: int | None = None) -> dict[str, Any]:
         settings = self.db.get_settings()
@@ -207,7 +215,7 @@ class SiteSyncManager:
                 "站点同步完成",
                 f"发现 {result.get('discovered', 0)} 条，入库 {result.get('posts', 0)} 条，下载 {result.get('downloaded', 0)} 个，拦截 {result.get('blocked', 0)} 条，跳过 {result.get('skipped', 0)} 条，失败 {result.get('errors', 0)} 个",
             )
-        self._status = {"running": False, "message": "站点同步完成"}
+        self._status = {"running": False, "message": self.sync_outcome(details)[1]}
         return details
 
     def execute_full_validation(self, source_id: int, cooperate=None, max_pages: int | None = None) -> dict[str, Any]:
@@ -293,6 +301,9 @@ class SiteSyncManager:
             fetcher.close()
         with posts:
             counters["discovered"] = len(posts)
+            if parser.fetch_errors:
+                counters["errors"] += parser.fetch_errors
+                self._log_site_event(source, "error", f"有 {parser.fetch_errors} 个分页或详情读取失败")
             self._status = {
                 **self._status,
                 "running": True,
@@ -334,7 +345,13 @@ class SiteSyncManager:
                     self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于起始日期")
                     mark_processed(post_index)
                     continue
-                if incremental_cutoff_date and pub_date and pub_date < incremental_cutoff_date:
+                existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
+                # Only an already archived URL can be skipped by the high-water
+                # mark. Late publication and backdated posts still need filtering.
+                if (incremental_cutoff_date and pub_date and pub_date < incremental_cutoff_date
+                        and existing_post and existing_post.get("downloaded_count")
+                        and existing_post.get("downloaded_count") == existing_post.get("asset_count")
+                        and parse_date(existing_post.get("pub_date")) == pub_date):
                     counters["skipped"] += 1
                     self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "skipped", "早于本地最新时间")
                     mark_processed(post_index)
@@ -346,7 +363,6 @@ class SiteSyncManager:
                     continue
                 decision = engine.evaluate(parsed.title, parsed.tags)
                 if not decision.allowed:
-                    existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
                     if existing_post:
                         self.db.set_site_post_status(existing_post["id"], "blocked", decision.reason)
                         self.db.set_site_post_flag(existing_post["id"], "is_blocked", True)
@@ -356,7 +372,6 @@ class SiteSyncManager:
                     mark_processed(post_index)
                     continue
                 counters["posts"] += 1
-                existing_post = self.db.get_site_post_by_source_url(source["id"], parsed.url)
                 post = self.db.upsert_site_post(source["id"], self._post_payload(parsed))
                 dynamic_id = f"site:{source['id']}:{post['id']}"
                 if self.db.is_blacklisted(dynamic_id, dynamic_id):
@@ -1111,7 +1126,8 @@ class SiteSyncManager:
             pub_date = parse_date(post.get("pub_date"))
             if pub_date:
                 dates.append(pub_date)
-        return max(dates) if dates else None
+        today = datetime.now(TIMEZONE).date()
+        return max((d for d in dates if d <= today), default=None)
 
     def _remove_post_from_gallery(self, source: dict[str, Any], post: dict[str, Any]) -> None:
         fallback_folder_name = self._gallery_folder_name(source, post)
