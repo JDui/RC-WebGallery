@@ -33,8 +33,10 @@ class SchedulerService:
             self.scheduler.add_job(cache.sync.tick, IntervalTrigger(seconds=60),
                                    next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
                                    id="immich-delta", replace_existing=True, max_instances=1, coalesce=True)
+        # Apply a reduced retention limit promptly on upgrade, off the startup path.
+        delay = timedelta(seconds=15) if self.db.backups.rotation_due() else timedelta(minutes=5)
         self.scheduler.add_job(self.database_backup, IntervalTrigger(hours=24),
-                               next_run_time=datetime.now(timezone.utc) + timedelta(minutes=5),
+                               next_run_time=datetime.now(timezone.utc) + delay,
                                id='database-backup', replace_existing=True, max_instances=1)
         if settings.get("scheduler_enabled"):
             interval_hours = self._interval_hours(settings.get("scheduler_interval_hours", 12))

@@ -1,9 +1,11 @@
 import asyncio
 import json
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -427,3 +429,70 @@ def test_backup_validation_does_not_hold_application_writer(database, monkeypatc
     result = database.backups.create(force=True)
     assert not result['skipped']
     assert validate(result['path'])['layout_version'] == database.layout_version
+
+
+def _backup_dirs(database):
+    return sorted((database.db_path.parent / 'backups').iterdir())
+
+
+def test_database_backups_keep_only_two_complete_generations(database):
+    """Scheduled, manual, and upgrade snapshots share one two-generation budget."""
+    for reason in ('scheduled', 'manual', 'before-v3-upgrade'):
+        database.backups.create(reason, force=True)
+
+    backups = _backup_dirs(database)
+    assert len(backups) == 2
+    assert all((path / 'manifest.json').is_file() for path in backups)
+    assert [database.backups.validate(path)['reason'] for path in backups] == [
+        'manual', 'before-v3-upgrade']
+
+
+def test_recent_backup_skip_also_prunes_older_generations(database, monkeypatch):
+    rotate = database.backups._rotate
+    monkeypatch.setattr(database.backups, '_rotate', lambda valid: None)
+    first = database.backups.create('scheduled', force=True)
+    database.backups.create('manual', force=True)
+    database.backups.create('before-v3-upgrade', force=True)
+    foreign = Path(first['path']).parent / 'backup-not-managed'
+    shutil.copytree(Path(first['path']), foreign)
+    monkeypatch.setattr(database.backups, '_rotate', rotate)
+    result = database.backups.create('scheduled')
+
+    assert result['skipped']
+    assert len(database.backups._generations()) == 2
+    assert first['path'] not in {str(path) for path in _backup_dirs(database)}
+    assert (foreign / 'app.db').is_file()
+
+
+def test_backup_failure_keeps_valid_generations_and_removes_pending(database, monkeypatch):
+    database.backups.create('scheduled', force=True)
+    database.backups.create('manual', force=True)
+    original = database.backups.validate
+
+    def fail_new(path):
+        if str(path).startswith(str(database.db_path.parent / 'backups' / '.pending-')):
+            raise RuntimeError('模拟校验失败')
+        return original(path)
+
+    monkeypatch.setattr(database.backups, 'validate', fail_new)
+    with pytest.raises(RuntimeError, match='模拟校验失败'):
+        database.backups.create('scheduled', force=True)
+
+    backups = _backup_dirs(database)
+    assert len(backups) == 2
+    assert all(not path.name.startswith('.pending-') for path in backups)
+    assert all(database.backups.validate(path)['version'] == 1 for path in backups)
+
+
+def test_two_current_generations_remove_legacy_layout_snapshot(database):
+    """The old upgrader snapshot is retired only after two current backups exist."""
+    database.backups.create('scheduled', force=True)
+    legacy = database.db_path.parent / 'before-data-layout-v2'
+    legacy.mkdir()
+    (legacy / 'snapshot.json').write_text(json.dumps({'modules': True}), encoding='utf8')
+    for name in ('app.db', 'control.db', 'browse.db'):
+        shutil.copy2(database.db_path.parent / name, legacy / name)
+
+    assert legacy.is_dir()
+    database.backups.create('manual', force=True)
+    assert not legacy.exists()

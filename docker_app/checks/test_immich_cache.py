@@ -11,7 +11,7 @@ from PIL import Image
 import pytest
 import requests
 
-from app.services.immich_cache import ImmichCache, ImmichError
+from app.services.immich_cache import ImmichCache, ImmichError, _identity
 
 
 @pytest.fixture
@@ -287,6 +287,103 @@ def test_linked_pair_round_trip(sync_gallery):
     assert api.writes[-1] == ("POST", "/trash/restore/assets", {"ids": ids})
     assert not cache.sync.items()
     assert service.get_gallery_items(view_mode="pair")["total"] == 2
+
+
+def test_missing_local_link_is_repaired_from_unique_immich_path(sync_gallery):
+    """A stale cache row must not make a valid, uniquely indexed asset undeletable."""
+    cache, _, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    row = api.assets["ok.png"]
+    path = row["rel_path"]
+    with closing(sqlite3.connect(cache.path)) as conn:
+        conn.execute("delete from links where path=?", (path,))
+        conn.commit()
+
+    cache.sync.move("demo", {row["pair_index"]})
+
+    assert api.writes == [("DELETE", "/assets", {"ids": [api.asset["id"]], "force": False})]
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute("select remote from links where path=?", (path,)).fetchone()[0] == api.asset["id"]
+
+
+@pytest.mark.parametrize("matches", [0, 2])
+def test_missing_local_link_stays_safe_when_immich_path_is_not_unique(sync_gallery, monkeypatch, matches):
+    """Repair is conservative when the path is absent or maps to several assets."""
+    cache, _, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    row = api.assets["ok.png"]
+    path = row["rel_path"]
+    with closing(sqlite3.connect(cache.path)) as conn:
+        conn.execute("delete from links where path=?", (path,))
+        conn.commit()
+    original_search = cache.search
+
+    def no_unique(client, filters, **kwargs):
+        if "originalPath" in filters:
+            for _ in range(matches):
+                remote = str(uuid4())
+                yield path, remote, dict(api.asset, id=remote)
+            return
+        yield from original_search(client, filters, **kwargs)
+
+    monkeypatch.setattr(cache, "search", no_unique)
+    with pytest.raises(ImmichError, match="Immich"):
+        cache.sync.move("demo", {row["pair_index"]})
+    assert api.writes == []
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute("select 1 from links where path=?", (path,)).fetchone() is None
+
+
+def test_missing_gallery_link_reuses_same_post_site_hardlink(sync_gallery, tmp_path):
+    """A site mirror may borrow the link of its same-post published hard link."""
+    cache, service, api = sync_gallery
+    db = service.db
+    source = db.create_site_source({"name": "Mirror test", "slug": "mirror-test",
+                                    "source_type": "html", "entry_url": "https://example.invalid"})
+    post = db.upsert_site_post(source["id"], {"url": "https://example.invalid/post/1",
+                                              "title": "Mirror post", "slug": "mirror-post"})
+    folder = f"site_{source['id']}_{post['id']}_mirror-post"
+    source_rel = "data/sites/mirror-test/item.png"
+    source_file = cache.config.storage_root / source_rel
+    source_file.parent.mkdir(parents=True)
+    source_file.write_bytes(api.album.joinpath("ok.png").read_bytes())
+    mirror = cache.config.images_dir / folder / "001__item.png"
+    mirror.parent.mkdir(parents=True)
+    mirror.hardlink_to(source_file)
+    indexer = cache.manager.indexer
+    indexer.index_folder(folder, 1, "Mirror post", "", "site-1", "post-1", generate_derivatives=False)
+    site_asset = db.upsert_site_asset(post["id"], {"url": "https://example.invalid/item.png",
+                                                    "media_type": "image", "filename": "item.png"})
+    db.set_site_asset_result(site_asset["id"], "ready", source_rel)
+    db.mark_gallery_index_rebuilt()
+    row = db.list_assets_for_folder(folder)[0]
+    api.asset["originalPath"] = "/zzs/sites/mirror-test/item.png"
+    cache.submit("link", {"confirmed": True})
+    with closing(sqlite3.connect(cache.path)) as conn:
+        conn.execute("delete from links where path in (?,?)", (row["rel_path"], source_rel))
+        conn.execute("insert into links(path,remote,identity) values(?,?,?)",
+                     (source_rel, api.asset["id"], _identity(source_file.stat())))
+        conn.commit()
+    search_count = len(api.searches)
+
+    cache.sync.move(folder, {row["pair_index"]})
+
+    assert api.writes == [("DELETE", "/assets", {"ids": [api.asset["id"]], "force": False})]
+    assert all("originalPath" not in query for query in api.searches[search_count:])
+    with closing(sqlite3.connect(cache.path)) as conn:
+        assert conn.execute("select remote from links where path=?", (row["rel_path"],)).fetchone()[0] == api.asset["id"]
+
+
+def test_existing_link_rejects_changed_local_identity(sync_gallery):
+    cache, _, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    row = api.assets["ok.png"]
+    original = cache._regular(row["rel_path"])
+    original.write_bytes(original.read_bytes() + b"changed")
+
+    with pytest.raises(ImmichError, match="原文件已变化"):
+        cache.sync.move("demo", {row["pair_index"]})
+    assert api.writes == []
 
 
 @pytest.mark.parametrize("matches", [0, 1, 2])

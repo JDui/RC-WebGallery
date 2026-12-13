@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -48,7 +50,27 @@ def atomic_json(path, value):
         temp.unlink(missing_ok=True)
 
 
+def _linked(path):
+    return path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+
+
+@contextmanager
+def _staging(stage):
+    stage.mkdir()
+    try:
+        sync_directory(stage.parent)
+        yield
+    finally:
+        # A successful publication renamed this directory. On failure clean up
+        # only the private staging directory created by this call.
+        if stage.exists() and not _linked(stage):
+            shutil.rmtree(stage)
+            sync_directory(stage.parent)
+
+
 class DatabaseBackups:
+    LIMIT = 2
+
     def __init__(self, db):
         self.db = db
         self.lock = threading.Lock()
@@ -68,7 +90,7 @@ class DatabaseBackups:
         """Read back a complete generation without altering its files."""
         from app.services.content_shards import SHARDS, check_database, check_catalog, checked_path, verify_identity
         directory = Path(directory)
-        if directory.is_symlink() or (hasattr(directory, 'is_junction') and directory.is_junction()):
+        if _linked(directory) or _linked(directory / 'manifest.json'):
             raise RuntimeError('备份不能是符号链接')
         manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
         layout = manifest.get('layout_version')
@@ -93,21 +115,88 @@ class DatabaseBackups:
             check_database(conn, ('main', *names[1:]))
         return manifest
 
-    def status(self):
+    def _generations(self):
         parent = self.db.db_path.parent / 'backups'
+        if _linked(parent) or not parent.is_dir():
+            return []
+        # Names start with the UTC creation timestamp. Never rotate unrelated
+        # folders, even if they contain a copied manifest.
+        return sorted((p for p in parent.iterdir()
+                       if re.fullmatch(r'[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}', p.name)
+                       and not _linked(p) and p.is_dir() and not _linked(p / 'manifest.json')
+                       and (p / 'manifest.json').is_file()), reverse=True)
+
+    def rotation_due(self):
+        try:
+            return len(self._generations()) > self.LIMIT
+        except OSError:
+            # Let the normal backup job report filesystem errors.
+            return False
+
+    @staticmethod
+    def _remove_snapshot(path, names, manifest):
+        if _linked(path):
+            return
+        entries = list(path.iterdir())
+        if any(_linked(p) or not p.is_file() for p in entries):
+            return
+        if {p.name for p in entries} != set(names):
+            return
+        if json.loads((path / manifest[0]).read_text(encoding='utf-8')) != manifest[1]:
+            return
+        for item in entries:
+            item.unlink()
+        path.rmdir()
+        sync_directory(path.parent)
+
+    def _rotate(self, valid):
+        # All entries have passed read-back validation, newest first. Scheduled,
+        # manual and upgrade backups share one limit.
+        for path, manifest in valid[self.LIMIT:]:
+            self._remove_snapshot(path, [*manifest['databases'], 'manifest.json'],
+                                  ('manifest.json', manifest))
+        legacy = self.db.db_path.parent / 'before-data-layout-v2'
+        if len(valid) < self.LIMIT or _linked(legacy) or not legacy.is_dir():
+            return
+        # The old upgrader needs its separate restart snapshot until migration
+        # has succeeded and two full backups of this dataset exist.
+        if self.db.layout_version != 3 or any(
+                m['layout_version'] != 3 or m.get('dataset_id') != self.db._dataset_id
+                for _, m in valid[:self.LIMIT]):
+            return
+        marker = legacy / 'snapshot.json'
+        if _linked(marker) or not marker.is_file():
+            return
+        try:
+            meta = json.loads(marker.read_text(encoding='utf-8'))
+        except ValueError:
+            return
+        if not isinstance(meta, dict) or set(meta) != {'modules'} or type(meta['modules']) is not bool:
+            return
+        files = ['snapshot.json', 'app.db']
+        if meta['modules']:
+            files.extend(['control.db', 'browse.db'])
+        for name in files[1:]:
+            for suffix in ('-wal', '-shm'):
+                sidecar = legacy / (name + suffix)
+                if sidecar.exists():
+                    if suffix == '-wal' and sidecar.stat().st_size:
+                        return
+                    files.append(sidecar.name)
+        self._remove_snapshot(legacy, files, ('snapshot.json', meta))
+
+    def status(self):
         latest = None
-        if parent.is_dir() and not parent.is_symlink():
-            for path in sorted(parent.iterdir(), reverse=True):
-                if path.name.startswith('.') or not path.is_dir() or path.is_symlink():
-                    continue
-                try:
-                    manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
-                    if manifest.get('version') == 1:
-                        latest = {'path': str(path), 'created_at': manifest.get('created_at'), 'reason': manifest.get('reason')}
-                        break
-                except (OSError, ValueError):
-                    continue
-        return {'last_attempt': self.last_result, 'latest': latest, 'interval_hours': 24, 'media_included': False}
+        for path in self._generations():
+            try:
+                manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+                if manifest.get('version') == 1:
+                    latest = {'path': str(path), 'created_at': manifest.get('created_at'), 'reason': manifest.get('reason')}
+                    break
+            except (OSError, ValueError, AttributeError):
+                continue
+        return {'last_attempt': self.last_result, 'latest': latest, 'interval_hours': 24,
+                'retention': self.LIMIT, 'media_included': False}
 
     def _create(self, reason='scheduled', *, force=False):
         """Keep complete generations; a failed attempt never prunes good ones.
@@ -120,68 +209,67 @@ class DatabaseBackups:
         root = self.db.db_path.parent
         parent = root / 'backups'
         with self.lock:
-            if parent.is_symlink() or (hasattr(parent, 'is_junction') and parent.is_junction()):
+            if _linked(parent):
                 raise RuntimeError('备份目录不能是符号链接')
             parent.mkdir(exist_ok=True)
-            complete = sorted(p for p in parent.iterdir() if p.is_dir() and not p.name.startswith('.') and (p / 'manifest.json').is_file())
+            complete = self._generations()
             valid = []
+            recent = None
             for path in complete:
                 try:
                     manifest = self.validate(path)
-                    valid.append(path)
-                except (OSError, ValueError, sqlite3.Error, RuntimeError):
-                    # Keep damaged evidence; never count it toward redundancy.
+                except (OSError, ValueError, sqlite3.Error, RuntimeError, AttributeError):
+                    # An invalid backup is not a substitute for either good copy.
                     continue
-                age = datetime.now(timezone.utc).timestamp() - datetime.fromisoformat(manifest['created_at']).timestamp()
-                if not force and 0 <= age < 86400 and manifest['layout_version'] == self.db.layout_version and manifest.get('dataset_id') == self.db._dataset_id:
-                    return {'skipped': True, 'path': str(path)}
+                valid.append((path, manifest))
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(manifest['created_at'])).total_seconds()
+                if (not force and recent is None and 0 <= age < 86400
+                        and manifest['layout_version'] == self.db.layout_version
+                        and manifest.get('dataset_id') == self.db._dataset_id):
+                    recent = path
+            if recent is not None:
+                self._rotate(valid)
+                return {'skipped': True, 'path': str(recent)}
             name = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid4().hex[:8]
             stage, target = parent / ('.pending-' + name), parent / name
-            stage.mkdir()
-            sync_directory(parent)
-            with self.db._write_lock:
-                names = self.db.database_names()
-                # Never open a missing source using sqlite's create-if-missing mode.
-                with closing(sqlite3.connect(checked_path(root, 'app').resolve().as_uri() + '?mode=rw', uri=True, timeout=60)) as guard:
-                    if self.db.shards_enabled:
-                        verify_identity(guard, 'main', self.db._dataset_id, 'app')
-                    guard.execute('pragma journal_mode=delete')
-                    guard.execute('pragma synchronous=extra')
-                    for module in names[1:]:
-                        attach(guard, root, module, dataset_id=self.db._dataset_id)
-                    guard.execute('begin immediate')
-                    try:
-                        check_database(guard, ('main', *names[1:]))
+            with _staging(stage):
+                with self.db._write_lock:
+                    names = self.db.database_names()
+                    # Never open a missing source using sqlite's create-if-missing mode.
+                    with closing(sqlite3.connect(checked_path(root, 'app').resolve().as_uri() + '?mode=rw', uri=True, timeout=60)) as guard:
                         if self.db.shards_enabled:
-                            check_catalog(guard)
-                        for module in names:
-                            source = checked_path(root, module)
-                            destination = stage / source.name
-                            with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination)) as dst:
-                                src.backup(dst)
-                                if [r[0] for r in dst.execute('pragma quick_check')] != ['ok']:
-                                    raise RuntimeError(f'备份校验失败：{source.name}')
-                            sync_file(destination)
-                        atomic_json(stage / 'manifest.json', {
-                            'version': 1, 'layout_version': self.db.layout_version,
-                            'dataset_id': self.db._dataset_id, 'reason': reason,
-                            'created_at': datetime.now(timezone.utc).isoformat(),
-                            'databases': [f'{module}.db' for module in names],
-                            'media_included': False,
-                        })
-                    finally:
-                        guard.rollback()
-            # All copied files are now independent of the live databases.
-            # Validation, publication and retention need only the backup lock.
-            self.validate(stage)
-            sync_directory(stage)
-            stage.rename(target)
-            sync_directory(parent)
-            # Keep at least three completed snapshots AND the pre-upgrade one.
-            # Only delete directories whose manifest belongs to this feature.
-            import shutil
-            for old in (valid + [target])[:-3]:
-                manifest = json.loads((old / 'manifest.json').read_text(encoding='utf-8'))
-                if manifest.get('version') == 1 and manifest.get('reason') == 'scheduled' and not old.is_symlink():
-                    shutil.rmtree(old)
+                            verify_identity(guard, 'main', self.db._dataset_id, 'app')
+                        guard.execute('pragma journal_mode=delete')
+                        guard.execute('pragma synchronous=extra')
+                        for module in names[1:]:
+                            attach(guard, root, module, dataset_id=self.db._dataset_id)
+                        guard.execute('begin immediate')
+                        try:
+                            check_database(guard, ('main', *names[1:]))
+                            if self.db.shards_enabled:
+                                check_catalog(guard)
+                            for module in names:
+                                source = checked_path(root, module)
+                                destination = stage / source.name
+                                with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(destination)) as dst:
+                                    src.backup(dst)
+                                    if [r[0] for r in dst.execute('pragma quick_check')] != ['ok']:
+                                        raise RuntimeError(f'备份校验失败：{source.name}')
+                                sync_file(destination)
+                            atomic_json(stage / 'manifest.json', {
+                                'version': 1, 'layout_version': self.db.layout_version,
+                                'dataset_id': self.db._dataset_id, 'reason': reason,
+                                'created_at': datetime.now(timezone.utc).isoformat(),
+                                'databases': [f'{module}.db' for module in names],
+                                'media_included': False,
+                            })
+                        finally:
+                            guard.rollback()
+                # All copied files are now independent of the live databases.
+                # Validation, publication and retention need only the backup lock.
+                published = self.validate(stage)
+                sync_directory(stage)
+                stage.rename(target)
+                sync_directory(parent)
+            self._rotate([(target, published), *valid])
             return {'skipped': False, 'path': str(target), 'databases': len(names)}

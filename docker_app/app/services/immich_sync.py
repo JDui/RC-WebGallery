@@ -273,13 +273,30 @@ class ImmichSync:
                 prefix = f"site_{source_id}_{post}_"
                 for path, name in db.execute("""select rel_path,filename from assets where
                     substr(folder_name,1,?)=? and media_type='image'""", (len(prefix), prefix)):
+                    if re.sub(r"^\d{3,}__", "", name) != filename:
+                        continue
                     target = self.cache._regular(path)
-                    if target and re.sub(r"^\d{3,}__", "", name) == filename and target.samefile(source):
+                    if target and target.samefile(source):
                         result.add(path)
             return sorted(result)
 
-    def _original_for_preview(self, client, row, local):
-        """A preview UUID may represent a different hard link or a Live Photo still."""
+    def _site_original(self, row, local):
+        """Resolve only the published hard link for this specific post and filename."""
+        post = re.match(r"^site_(\d+)_(\d+)_", row["folder_name"])
+        if not post or row["media_type"] != "image":
+            return None
+        with self.db.read_connect() as db:
+            rows = db.execute("""select distinct s.rel_path from site_assets s
+                join site_posts p on p.id=s.post_id where p.source_id=? and p.id=?
+                and s.status='ready' and s.media_type='image' and s.filename=?""",
+                (*post.groups(), re.sub(r"^\d{3,}__", "", local.name))).fetchall()
+        sources = [rel for (rel,) in rows if rel and rel.startswith("data/sites/")
+                   and (source := self.cache._regular(rel)) and source.samefile(local)
+                   and self._mirrors(rel, source) == [row["rel_path"]]]
+        return sources[0] if len(sources) == 1 else None
+
+    def _original_for_preview(self, client, row, local, *, missing_conn=None):
+        """Resolve a missing link or a preview UUID that points at another file."""
         path = row["rel_path"]
 
         def lookup(rel):
@@ -295,26 +312,27 @@ class ImmichSync:
                 raise ImmichError("Immich 原件路径已变化，请同步索引后重试")
             return asset
 
+        # Incremental sync can index the published file before its gallery mirror
+        # exists. Reuse that link only after checking both the inode and the UUID.
+        source = self._site_original(row, local) if missing_conn is not None else None
+        if source:
+            cached = missing_conn.execute("select remote,identity from links where path=?", (source,)).fetchone()
+            if cached:
+                if cached[1] != _identity(local.stat()):
+                    raise ImmichError("站点原文件已变化，已取消删除，请重新检测 Immich 索引")
+                asset = self._asset(client, cached[0], missing=True)
+                if asset and self._relative(asset) == source:
+                    return asset
         exact = lookup(path)
         if exact:
             return exact
-        # Some libraries exclude gallery mirrors. Only consider the owning post's
-        # published file, never an arbitrary inode match from another post.
-        post = re.match(r"^site_(\d+)_(\d+)_", row["folder_name"])
-        if post and row["media_type"] == "image":
-            with self.db.read_connect() as db:
-                rows = db.execute("""select distinct s.rel_path from site_assets s
-                    join site_posts p on p.id=s.post_id where p.source_id=? and p.id=?
-                    and s.status='ready' and s.media_type='image' and s.filename=?""",
-                    (*post.groups(), re.sub(r"^\d{3,}__", "", local.name))).fetchall()
-            sources = [rel for (rel,) in rows if rel and rel.startswith("data/sites/")
-                       and (source := self.cache._regular(rel)) and source.samefile(local)
-                       and self._mirrors(rel, source) == [path]]
-            if len(sources) == 1 and (asset := lookup(sources[0])):
-                return asset
+        if missing_conn is None:
+            source = self._site_original(row, local)
+        if source and (asset := lookup(source)):
+            return asset
         if row["media_type"] == "livephoto":
             raise ImmichError("Immich 未确认实况视频配对，请扫描外部库并同步索引后重试")
-        raise ImmichError("无法唯一确认原件，已取消删除，请扫描 Immich 外部库并同步索引")
+        raise ImmichError(f"第 {row['pair_index']} 项未匹配到唯一原件，已取消删除，请检查 Immich 外部库索引")
 
     def _asset(self, client, remote, *, missing=False):
         asset = self._request(client, "GET", f"/assets/{UUID(remote)}", allow_missing=missing)
@@ -428,6 +446,7 @@ class ImmichSync:
 
     def _targets(self, client, conn, assets):
         repairs = []
+        new_links = {}
         groups = defaultdict(list)
         for row in assets:
             groups[row["pair_index"]].append(row)
@@ -448,14 +467,20 @@ class ImmichSync:
                     if self._relative(motion) != path or motion.get("type") != "VIDEO":
                         raise ImmichError("实况配对与 Immich 不一致")
                     continue
-                if not link or link[1] != _identity(local.stat()):
-                    raise ImmichError("含未匹配或已变化的媒体，请先同步 Immich 索引")
-                remote = link[0]
-                if remote not in checked:
-                    checked[remote] = self._asset(client, remote)
-                asset = checked[remote]
-                rel = self._relative(asset)
-                if rel != path:
+                identity = _identity(local.stat())
+                if not link:
+                    asset = self._original_for_preview(client, row, local, missing_conn=conn)
+                    remote, rel = asset["id"], self._relative(asset)
+                    new_links[path] = (remote, identity, rel)
+                else:
+                    if link[1] != identity:
+                        raise ImmichError(f"第 {pair} 项原文件已变化，已取消删除，请重新检测 Immich 索引")
+                    remote = link[0]
+                    if remote not in checked:
+                        checked[remote] = self._asset(client, remote)
+                    asset = checked[remote]
+                    rel = self._relative(asset)
+                if link and rel != path:
                     source = self.cache._regular(rel)
                     if (row["media_type"] != "image" or not source or not rel.startswith("data/sites/")
                             or self._mirrors(rel, source) != [path]):
@@ -475,9 +500,16 @@ class ImmichSync:
                 if not self.previewable(asset):
                     raise ImmichError("Immich 资产已编辑或不可见，请核对后再删除")
                 targets.append((remote, row["folder_name"], pair, rel, now_iso(), "ZZS"))
-        if repairs:
+        if repairs or new_links:
+            for path, (_, identity, rel) in new_links.items():
+                local = self.cache._regular(path)
+                source = local if rel == path else self.cache._regular(rel)
+                if not local or not source or _identity(local.stat()) != identity or not source.samefile(local):
+                    raise ImmichError("核对期间原文件已变化，已取消删除")
             with conn:
                 conn.executemany("update links set remote=? where path=? and remote=? and identity=?", repairs)
+                conn.executemany("insert into links(path,remote,identity) values(?,?,?)",
+                                 ((path, uid, identity) for path, (uid, identity, _) in new_links.items()))
         return targets
 
     @contextmanager
