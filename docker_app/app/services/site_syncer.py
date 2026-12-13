@@ -391,75 +391,96 @@ class SiteSyncManager:
                     self.db.set_site_post_status(post["id"], "discovered", None)
                     post = self.db.get_site_post(post["id"]) or {**post, "is_blocked": False, "filter_reason": None}
 
-                post_folder = self.storage.site_post_folder(source["slug"], parsed.pub_date, post["slug"])
-                download_assets = self._apply_image_skip(parsed.assets, source)[:max_media]
-                if not download_assets:
-                    counters["no_media"] += 1
-                    self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "no-media", "未发现可下载媒体")
-                download_jobs = []
-                saved_files = 0
-                seen_urls: set[str] = set()
-                existing_assets = {asset["url"]: asset for asset in self.db.list_site_assets(post["id"])}
-                used_filenames = {asset["filename"] for asset in existing_assets.values()}
-                for index, asset in enumerate(download_assets, start=1):
-                    if cooperate:
-                        cooperate()
-                    asset_url = str(asset.url or "").strip()
-                    if not asset_url or asset_url in seen_urls:
+                name = self._gallery_folder_name(source, post)
+                with self.storage.download_guard(name):
+                    download_assets = self._apply_image_skip(parsed.assets, source)[:max_media]
+                    if not download_assets:
+                        counters["no_media"] += 1
+                        self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "no-media", "未发现可下载媒体")
+                    download_jobs = []
+                    saved_files = 0
+                    seen_urls: set[str] = set()
+                    rows = self.db.list_site_assets(post["id"])
+                    existing_assets = {asset["url"]: asset for asset in rows}
+                    excluded = self._removed_assets(name, dynamic_id, rows)
+                    ready = [row for row in rows if row["status"] == "ready"]
+                    if ready and all(row["id"] in excluded for row in ready):
+                        counters["skipped"] += 1
+                        mark_processed(post_index)
                         continue
-                    seen_urls.add(asset_url)
-                    filename = existing_assets.get(asset.url, {}).get("filename")
-                    if not filename:
-                        filename = clean_filename(asset.url, parsed.title, index, asset.media_type)
-                        if filename in used_filenames:
-                            path = Path(filename)
-                            suffix = hashlib.sha256(asset_url.encode()).hexdigest()[:12]
-                            filename = f"{path.stem}-{suffix}{path.suffix}"
-                    used_filenames.add(filename)
-                    db_asset = self.db.upsert_site_asset(post["id"], {"url": asset.url, "media_type": asset.media_type, "filename": filename})
-                    target = post_folder / filename
-                    if db_asset.get("status") == "duplicate":
+                    if not download_assets:
+                        mark_processed(post_index)
                         continue
-                    if db_asset.get("status") == "ready":
-                        # 同帖同素材优先复用已记录的文件，日期、标题或排序变化不应触发重新下载。
-                        try:
-                            saved_path = self.storage.resolve_storage_path(db_asset.get("rel_path"))
-                        except ValueError:
-                            saved_path = None
-                        if saved_path and saved_path.is_file() and saved_path.stat().st_size > 0:
-                            continue
-                        if target.is_file() and target.stat().st_size > 0:
-                            self.db.set_site_asset_result(db_asset["id"], "ready", self.storage.relative_to_storage(target))
-                            continue
-                    download_jobs.append({"asset_id": db_asset["id"], "url": asset.url, "target": target})
-                for result in self._download_assets(download_jobs, source_settings, request_sleep):
-                    try:
+                    post_folder = None
+                    used_filenames = {asset["filename"] for asset in existing_assets.values()}
+                    for index, asset in enumerate(download_assets, start=1):
                         if cooperate:
                             cooperate()
-                        if result.get("error"):
-                            raise result["error"]
-                        target = result["target"]
-                        self.db.set_site_asset_result(result["asset_id"], "ready", self.storage.relative_to_storage(target))
-                        counters["downloaded"] += 1
-                        saved_files += 1
-                    except Exception as exc:
-                        self.db.set_site_asset_result(result["asset_id"], "failed", error=str(exc))
-                        self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "download-error", f"下载失败: {exc}")
-                        counters["errors"] += 1
-                self.dedupe_post_images(post["id"])
-                self.db.update_site_post_counts(post["id"])
-                mirrored = self._mirror_post_to_gallery(source, self.db.get_site_post(post["id"]) or post, parsed)
-                if saved_files and mirrored and getattr(self.storage, "uses_immich", False):
-                    self.storage.immich_cache.sync.media_added()
-                self._record_added_item(
-                    counters,
-                    source,
-                    self.db.get_site_post(post["id"]) or post,
-                    parsed,
-                    saved_files,
-                    existing_post is None,
-                    mirrored,
-                )
+                        asset_url = str(asset.url or "").strip()
+                        if not asset_url or asset_url in seen_urls:
+                            continue
+                        seen_urls.add(asset_url)
+                        previous = existing_assets.get(asset_url)
+                        if previous:
+                            if previous["id"] in excluded or previous["status"] == "duplicate":
+                                continue
+                            if previous["status"] == "ready":
+                                try:
+                                    saved = self.storage.resolve_storage_path(previous.get("rel_path"))
+                                except ValueError:
+                                    saved = None
+                                if saved and saved.is_file() and saved.stat().st_size > 0:
+                                    continue
+                        if post_folder is None:
+                            post_folder = self.storage.site_post_folder(source["slug"], parsed.pub_date, post["slug"], name=name)
+                        filename = (previous or {}).get("filename")
+                        if not filename:
+                            filename = clean_filename(asset.url, parsed.title, index, asset.media_type)
+                            if filename in used_filenames:
+                                path = Path(filename)
+                                suffix = hashlib.sha256(asset_url.encode()).hexdigest()[:12]
+                                filename = f"{path.stem}-{suffix}{path.suffix}"
+                        used_filenames.add(filename)
+                        db_asset = self.db.upsert_site_asset(post["id"], {"url": asset.url, "media_type": asset.media_type, "filename": filename})
+                        target = post_folder / filename
+                        if db_asset.get("status") == "ready":
+                            if target.is_file() and target.stat().st_size > 0:
+                                self.db.set_site_asset_result(db_asset["id"], "ready", self.storage.relative_to_storage(target))
+                                continue
+                        download_jobs.append({"asset_id": db_asset["id"], "url": asset.url, "target": target})
+                    for result in self._download_assets(download_jobs, source_settings, request_sleep):
+                        try:
+                            if cooperate:
+                                cooperate()
+                            if result.get("error"):
+                                raise result["error"]
+                            target = result["target"]
+                            self.db.set_site_asset_result(result["asset_id"], "ready", self.storage.relative_to_storage(target))
+                            counters["downloaded"] += 1
+                            saved_files += 1
+                        except Exception as exc:
+                            self.db.set_site_asset_result(result["asset_id"], "failed", error=str(exc))
+                            self.db.add_site_filter_log(source["id"], parsed.url, parsed.title, "download-error", f"下载失败: {exc}")
+                            counters["errors"] += 1
+                    if post_folder is None and self.db.get_folder(name):
+                        # No changed assets. Do not regenerate mirrors, IDs or thumbnails.
+                        counters["skipped"] += 1
+                        mark_processed(post_index)
+                        continue
+                    self.dedupe_post_images(post["id"], excluded)
+                    self.db.update_site_post_counts(post["id"])
+                    mirrored = self._mirror_post_to_gallery(source, self.db.get_site_post(post["id"]) or post, parsed)
+                    if saved_files and mirrored and getattr(self.storage, "uses_immich", False) and not self.storage.is_waiting(name):
+                        self.storage.immich_cache.sync.media_added()
+                    self._record_added_item(
+                        counters,
+                        source,
+                        self.db.get_site_post(post["id"]) or post,
+                        parsed,
+                        saved_files,
+                        existing_post is None,
+                        mirrored,
+                    )
                 mark_processed(post_index)
             return counters
 
@@ -481,7 +502,7 @@ class SiteSyncManager:
             return
         assets = self.db.list_assets_for_folder(folder_name)
         image_count = sum(1 for asset in assets if asset.get("media_type") == "image")
-        if image_count <= 0:
+        if image_count <= 0 and not any(a.get("media_type") == "video" for a in assets):
             return
         top_dynamic_id = f"site:{source['id']}:{post['id']}"
         source_dynamic_id = top_dynamic_id
@@ -510,11 +531,35 @@ class SiteSyncManager:
                 return
         items.append(item)
 
-    def dedupe_post_images(self, post_id: int) -> int:
+    def _removed_assets(self, folder, dynamic_id, rows):
+        """Use the same stable per-kind order as gallery publication, including gaps."""
+        if not rows:
+            return set()
+        marked = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+        with self.db.read_connect() as conn:
+            recycled = conn.execute(
+                "select pair_index,remote_path from main.immich_recycle where folder_name=?", (folder,)
+            ).fetchall()
+        if not marked and not recycled:
+            return set()
+        paths = {r[1] for r in recycled if r[1]}
+        marked.update(r[0] for r in recycled)
+        removed = set()
+        indices = {}
+        for row in rows:
+            if row["status"] != "ready" or not row.get("rel_path"):
+                continue
+            kind = row["media_type"]
+            indices[kind] = indices.get(kind, 0) + 1
+            if indices[kind] in marked or row["rel_path"] in paths:
+                removed.add(row["id"])
+        return removed
+
+    def dedupe_post_images(self, post_id: int, excluded=()) -> int:
         ready_images = [
             asset
             for asset in self.db.list_site_assets(int(post_id))
-            if asset.get("status") == "ready" and asset.get("rel_path") and asset.get("media_type") == "image"
+            if asset["id"] not in excluded and asset.get("status") == "ready" and asset.get("rel_path") and asset.get("media_type") == "image"
         ]
         seen: list[tuple[int, int]] = []
         removed = 0
@@ -1146,10 +1191,12 @@ class SiteSyncManager:
             for asset in self.db.list_site_assets(int(post["id"]))
             if asset.get("status") == "ready" and asset.get("rel_path") and asset.get("media_type") == "video"
         ]
-        if not ready_images:
+        if not ready_images and not ready_videos:
             return False
 
         folder_name = self._gallery_folder_name(source, post)
+        dynamic_id = f"site:{source['id']}:{post['id']}"
+        excluded = self._removed_assets(folder_name, dynamic_id, ready_images + ready_videos)
         image_folder = self.storage.image_folder(folder_name)
         image_folder.mkdir(parents=True, exist_ok=True)
         expected = set()
@@ -1158,6 +1205,8 @@ class SiteSyncManager:
                 raise ValueError("非法站点图片文件名")
             target = image_folder / f"{pair_index:03d}__{asset['filename']}"
             expected.add(target)
+            if asset["id"] in excluded:
+                continue
             source_path = self.storage.resolve_storage_path(asset.get("rel_path"))
             if not source_path or not source_path.exists():
                 continue
@@ -1191,7 +1240,9 @@ class SiteSyncManager:
                 subscription_name=subscription_name,
                 metadata=metadata,
             )
-            self._replace_gallery_videos(folder_name, ready_videos)
+            self._replace_gallery_videos(folder_name, ready_videos, excluded)
+            if ready_videos:
+                self.indexer.refresh_gallery_index(folder_name)
             return True
 
         image_assets = [
@@ -1221,17 +1272,29 @@ class SiteSyncManager:
             }
         )
         self.db.replace_folder_assets(folder_name, "image", image_assets)
-        self._replace_gallery_videos(folder_name, ready_videos)
+        self._replace_gallery_videos(folder_name, ready_videos, excluded)
         return bool(image_assets)
 
-    def _replace_gallery_videos(self, folder_name: str, ready_videos: list[dict[str, Any]]) -> None:
+    def _replace_gallery_videos(self, folder_name: str, ready_videos: list[dict[str, Any]], excluded=()) -> None:
         video_assets = []
         for index, asset in enumerate(ready_videos, start=1):
+            if asset["id"] in excluded:
+                continue
             rel_path = asset.get("rel_path")
             if not rel_path:
                 continue
+            preview = {}
+            if rel_path.startswith("data/Waiting/"):
+                video = self.storage.resolve_storage_path(rel_path)
+                cover = video.parent / ".covers" / (video.stem + ".jpg")
+                small = video.parent / ".thumbs" / "small" / (video.stem + ".webp")
+                if self.thumbnailer.ensure_video_cover(video, cover) or cover.is_file():
+                    preview["cover_rel_path"] = self.storage.relative_to_storage(cover)
+                    if self.thumbnailer.ensure_small_image_thumbnail(cover, small) or small.is_file():
+                        preview["thumb_rel_path"] = preview["small_thumb_rel_path"] = self.storage.relative_to_storage(small)
             video_assets.append(
                 {
+                    **preview,
                     "pair_index": index,
                     "filename": asset["filename"],
                     "rel_path": rel_path,

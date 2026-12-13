@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import random
 import re
 import time
@@ -27,6 +27,7 @@ from app.theme import revision as ui_theme_revision
 from app.services.bilibili import BilibiliAuthService
 from app.services.cleanup import CleanupService
 from app.services.duplicates import DuplicateService
+from app.services.waiting import WaitingPool
 from app.services.gallery import GalleryService
 from app.services.creators import attach_creators
 from app.services.random_browse import RandomBrowseError, RandomFeedExpired
@@ -117,6 +118,11 @@ class CacheControlStaticFiles(StaticFiles):
 
     def lookup_path(self, path: str):
         full_path, stat_result = super().lookup_path(path)
+        # A viewer opened before the move may still request the old original URL.
+        if not stat_result and self.private_dir and path.startswith("data/Waiting/"):
+            suffix = path.removeprefix("data/Waiting/")
+            if suffix.startswith(("images/", "livephoto/", "sites/")) and ".." not in Path(suffix).parts:
+                full_path, stat_result = super().lookup_path("data/" + suffix)
         if full_path and self.private_dir and Path(full_path).resolve().is_relative_to(self.private_dir):
             return '', None
         return full_path, stat_result
@@ -150,6 +156,8 @@ async def lifespan(app: FastAPI):
             xhs_manager.recover()
             thumbnailer.apply_settings(db.get_settings())
             if not data_upgrade.blocked:
+                storage.waiting = WaitingPool(storage)
+                storage.waiting.start()
                 scheduler.start()
                 pull_manager.start_startup_sync()
                 stop_stacks = start_immich_stacks(
@@ -158,6 +166,8 @@ async def lifespan(app: FastAPI):
                 stop_reclaim = main_heap.start(task_priority.idle_for)
             yield
         finally:
+            if storage.waiting:
+                storage.waiting.executor.shutdown(wait=True)
             if stop_reclaim:
                 stop_reclaim()
             if stop_stacks:
@@ -330,7 +340,7 @@ def refresh_sidebar_counts(payload: dict[str, Any] = Body(default={})) -> dict[s
     if keys is not None and not isinstance(keys, list):
         raise HTTPException(status_code=400, detail="keys 必须是数组")
     normalized_keys = [str(key) for key in keys] if keys else None
-    if normalized_keys is None or "duplicates" in normalized_keys:
+    if not immich_cache.enabled and (normalized_keys is None or "duplicates" in normalized_keys):
         duplicates.list_groups()
     db_keys = [key for key in (normalized_keys or []) if key != "duplicates"]
     if normalized_keys is None or db_keys:
@@ -397,8 +407,43 @@ def get_folder_detail(folder_name: str) -> dict[str, Any]:
     return immich_cache.with_placeholders(detail)
 
 
+@app.post("/api/gallery/archive")
+def archive_post(payload: dict = Body(...)):
+    name = str(payload.get("folder_name") or "")
+    if not storage.waiting or not db.get_folder(name):
+        raise HTTPException(404, "条目不存在")
+    return storage.waiting.submit(name)
+
+
+@app.post("/api/gallery/archive/status")
+def archive_status(payload: dict = Body(...)):
+    names = payload.get("folders")
+    if not isinstance(names, list) or len(names) > 100 or not all(isinstance(n, str) for n in names):
+        raise HTTPException(400, "无效的归档查询")
+    results = []
+    states = storage.waiting.statuses(names)
+    archived = [name for name in names if name not in states]
+    assets = {}
+    for asset in db.list_assets_for_folders(archived):
+        assets.setdefault(asset["folder_name"], []).append(asset)
+    for name in names:
+        state = states.get(name, {"state": "archived"})
+        if state["state"] == "archived":
+            folder = db.get_folder(name)
+            if folder:
+                state["card"] = gallery._folder_card_from_folder(folder, assets.get(name, []))
+        results.append({"folder_name": name, **state})
+    return {"items": results}
+
+
+def require_local_duplicates():
+    if immich_cache.enabled:
+        raise HTTPException(409, "已由 Immich 管理重复内容")
+
+
 @app.get("/api/duplicates/items")
 def duplicate_items(force: bool = False, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    require_local_duplicates()
     if force:
         try:
             pull_manager.start_duplicate_scan()
@@ -412,6 +457,7 @@ def duplicate_items(force: bool = False, limit: int = 50, offset: int = 0) -> di
 
 @app.get("/api/duplicates/groups/{signature}")
 def duplicate_group_page(signature: str, limit: int = 8, offset: int = 0) -> dict[str, Any]:
+    require_local_duplicates()
     try:
         payload = duplicates.group_page(signature, limit=max(1, min(100, limit)), offset=max(0, offset))
     except RuntimeError as exc:
@@ -424,6 +470,7 @@ def duplicate_group_page(signature: str, limit: int = 8, offset: int = 0) -> dic
 
 @app.post("/api/duplicates/{signature}/ignore")
 def ignore_duplicate(signature: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    require_local_duplicates()
     if payload.get("confirmed") is not True:
         raise HTTPException(status_code=400, detail="忽略重复项需要二次确认")
     try:
@@ -434,6 +481,7 @@ def ignore_duplicate(signature: str, payload: dict[str, Any] = Body(default={}))
 
 @app.post("/api/duplicates/{signature}/resolve")
 def resolve_duplicate(signature: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    require_local_duplicates()
     if payload.get("confirmed") is not True:
         raise HTTPException(status_code=400, detail="仅保留贴文并删除其余内容需要二次确认")
     keep_folder_name = str(payload.get("keep_folder_name") or "")
@@ -449,6 +497,7 @@ def resolve_duplicate(signature: str, payload: dict[str, Any] = Body(...)) -> di
 
 @app.post("/api/duplicates/{signature}/cleanup")
 def cleanup_duplicate_images(signature: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    require_local_duplicates()
     if payload.get("confirmed") is not True:
         raise HTTPException(status_code=400, detail="仅清理重复图片需要二次确认")
     try:
@@ -463,6 +512,7 @@ def cleanup_duplicate_images(signature: str, payload: dict[str, Any] = Body(...)
 
 @app.post("/api/duplicates/{signature}/folders/{folder_name}/trash")
 def trash_duplicate_folder(signature: str, folder_name: str) -> dict[str, Any]:
+    require_local_duplicates()
     if duplicates.group_member(signature, folder_name) is None:
         raise HTTPException(status_code=404, detail="重复贴文不存在或已经处理")
     return pull_manager.start_duplicate_trash(signature, folder_name)
@@ -1314,15 +1364,32 @@ def immich_trash_restore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@contextmanager
+def deletion_guard(folder_name, payload):
+    lock = storage.waiting.guard(folder_name) if storage.waiting else None
+    if lock and not lock.acquire(blocking=False):
+        raise HTTPException(409, "该条目正在写入，请稍后重试")
+    try:
+        state = storage.waiting.status(folder_name)["state"] if storage.waiting else "archived"
+        if state in ("archiving", "finishing"):
+            raise HTTPException(409, "该条目正在归档，请稍后重试")
+        linked = immich_cache.sync.enabled and state == "archived"
+        if "linked" in payload and payload["linked"] is not linked:
+            raise HTTPException(409, "回收站联动状态已变化，请刷新后再确认")
+        yield
+    finally:
+        if lock:
+            lock.release()
+
+
 @app.post("/api/gallery/folders/{folder_name}/trash")
 def trash_folder(folder_name: str, background_tasks: BackgroundTasks, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     reason = str(payload.get("reason") or "不喜欢")
-    if isinstance(payload, dict) and "linked" in payload and payload["linked"] is not immich_cache.sync.enabled:
-        raise HTTPException(status_code=409, detail="回收站联动状态已变化，请刷新后再确认")
     try:
         target = xhs_manager.unlike_target(folder_name)
         # 单人自部署场景不做跨站拦截：反代后容器收到的 Host 与浏览器 Origin 常不一致，会误判成跨站。
-        result = pull_manager.move_to_trash(folder_name, reason=reason)
+        with deletion_guard(folder_name, payload):
+            result = pull_manager.move_to_trash(folder_name, reason=reason)
         if target:
             message = '已移入回收站，正在取消原帖点赞' if result.get('linked') else '本地已删除，正在取消原帖点赞'
             task_id = db.create_task_run('xhs-unlike', 'running', message,
@@ -1336,10 +1403,9 @@ def trash_folder(folder_name: str, background_tasks: BackgroundTasks, payload: d
 
 @app.post("/api/gallery/folders/{folder_name}/pairs/{pair_index}/delete")
 def delete_folder_pair(folder_name: str, pair_index: int, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    if isinstance(payload, dict) and "linked" in payload and payload["linked"] is not immich_cache.sync.enabled:
-        raise HTTPException(status_code=409, detail="回收站联动状态已变化，请刷新后再确认")
     try:
-        return pull_manager.delete_pair(folder_name, pair_index)
+        with deletion_guard(folder_name, payload):
+            return pull_manager.delete_pair(folder_name, pair_index)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

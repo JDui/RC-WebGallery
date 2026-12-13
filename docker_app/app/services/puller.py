@@ -232,6 +232,8 @@ class PullManager:
         return self.duplicate_scan_state()
 
     def _run_duplicate_scan(self) -> None:
+        if self.storage.uses_immich:
+            return
         task_id = self.db.create_task_run("duplicate-scan", "running", "正在检测重复图片")
         try:
             self._cooperate()
@@ -886,7 +888,7 @@ class PullManager:
 
     def move_to_trash(self, folder_name: str, reason: str = "不喜欢") -> dict[str, Any]:
         cache = getattr(self.storage, "immich_cache", None)
-        if cache and cache.sync.enabled is True:
+        if cache and cache.sync.enabled is True and not self.storage.is_waiting(folder_name):
             return cache.sync.move(folder_name)
         self._background_checkpoint()
         folder = self.db.get_folder(folder_name)
@@ -998,7 +1000,7 @@ class PullManager:
         reason: str = "手动删除",
     ) -> dict[str, Any]:
         cache = getattr(self.storage, "immich_cache", None)
-        if cache and cache.sync.enabled is True:
+        if cache and cache.sync.enabled is True and not self.storage.is_waiting(folder_name):
             return cache.sync.move(folder_name, {int(pair_index)})
         self._background_checkpoint()
         folder = self.db.get_folder(folder_name)
@@ -2571,8 +2573,6 @@ class PullManager:
                             reason=reason,
                         )
                         continue
-                    if saved_files and getattr(self.storage, "uses_immich", False):
-                        self.storage.immich_cache.sync.media_added()
                     stats["saved_files"] += saved_files
                     stats["downloaded_candidates"] += 1
                     self._record_added_item(stats, candidate, saved_files, existing_folder is None)
@@ -2687,77 +2687,80 @@ class PullManager:
             while self.db.get_folder(folder_name) is not None:
                 folder_name = f"{base}_{suffix}"
                 suffix += 1
-        self.storage.prepare_folder(folder_name, f"bilibili-{candidate.subscription_uid or settings['host_mid']}", self._folder_pub_time(candidate.pub_ts))
-        saved_files = 0
-        header_uid = str(candidate.subscription_uid or settings["host_mid"])
-        options = self._subscription_options(settings, header_uid, subscription)
-        candidate = self._normalize_candidate_media(candidate, options)
-        candidate = self._apply_deleted_pair_marks(candidate)
-        headers = self._build_request_headers(header_uid, cookie, purpose="asset")
-        pair_plan = self._pair_plan(candidate)
-        created_paths: list[Path] = []
+        with self.storage.download_guard(folder_name):
+            self.storage.prepare_download(folder_name, f"bilibili-{candidate.subscription_uid or settings['host_mid']}", self._folder_pub_time(candidate.pub_ts))
+            saved_files = 0
+            header_uid = str(candidate.subscription_uid or settings["host_mid"])
+            options = self._subscription_options(settings, header_uid, subscription)
+            candidate = self._normalize_candidate_media(candidate, options)
+            candidate = self._apply_deleted_pair_marks(candidate)
+            headers = self._build_request_headers(header_uid, cookie, purpose="asset")
+            pair_plan = self._pair_plan(candidate)
+            created_paths: list[Path] = []
 
-        try:
-            pictures_to_download = self._pictures_for_download(candidate, options)
-            if pictures_to_download:
-                folder = self.storage.image_folder(folder_name)
-                folder.mkdir(parents=True, exist_ok=True)
-                for index, picture in enumerate(pictures_to_download, start=1):
-                    self._cooperate()
-                    url = image_url(picture)
-                    if not url:
-                        continue
-                    filename = os.path.basename(urlparse(url).path) or f"{candidate.source_dynamic_id}_{index:02d}.jpg"
-                    pair_index = pair_plan["picture_indices"].get(normalized_media_url(url), index)
-                    target = folder / self._paired_filename(pair_index, filename)
-                    if self._download_if_missing(url, target, headers):
-                        saved_files += 1
-                        created_paths.append(target)
-                    self._sleep_request_jitter(float(settings.get("download_sleep", 0.2)), spread=0.32)
+            try:
+                pictures_to_download = self._pictures_for_download(candidate, options)
+                if pictures_to_download:
+                    folder = self.storage.image_folder(folder_name)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    for index, picture in enumerate(pictures_to_download, start=1):
+                        self._cooperate()
+                        url = image_url(picture)
+                        if not url:
+                            continue
+                        filename = os.path.basename(urlparse(url).path) or f"{candidate.source_dynamic_id}_{index:02d}.jpg"
+                        pair_index = pair_plan["picture_indices"].get(normalized_media_url(url), index)
+                        target = folder / self._paired_filename(pair_index, filename)
+                        if self._download_if_missing(url, target, headers):
+                            saved_files += 1
+                            created_paths.append(target)
+                        self._sleep_request_jitter(float(settings.get("download_sleep", 0.2)), spread=0.32)
 
-            if options["pull_livephoto"] and candidate.live_assets:
-                folder = self.storage.livephoto_folder(folder_name)
-                folder.mkdir(parents=True, exist_ok=True)
-                for index, asset in enumerate(candidate.live_assets, start=1):
-                    self._cooperate()
-                    url = asset["live_url"]
-                    filename = os.path.basename(urlparse(url).path) or f"{candidate.source_dynamic_id}_{index:02d}.mp4"
-                    asset_key = normalized_media_url(url)
-                    pair_index = pair_plan["live_indices"].get(asset_key, index)
-                    target = folder / self._paired_filename(pair_index, filename)
-                    if self._download_if_missing(url, target, headers):
-                        saved_files += 1
-                        created_paths.append(target)
-                    cover_url = asset.get("cover_url")
-                    if cover_url:
-                        stem = Path(self._paired_filename(pair_index, filename)).stem
-                        cover_target = folder / ".source_covers" / f"{stem}.jpg"
-                        if self._download_if_missing(cover_url, cover_target, headers):
-                            created_paths.append(cover_target)
-                    self._sleep_request_jitter(float(settings.get("download_sleep", 0.2)), spread=0.36)
-        except ResourceDownloadError:
-            self._cleanup_failed_candidate_download(folder_name, created_paths, existing is None)
-            raise
+                if options["pull_livephoto"] and candidate.live_assets:
+                    folder = self.storage.livephoto_folder(folder_name)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    for index, asset in enumerate(candidate.live_assets, start=1):
+                        self._cooperate()
+                        url = asset["live_url"]
+                        filename = os.path.basename(urlparse(url).path) or f"{candidate.source_dynamic_id}_{index:02d}.mp4"
+                        asset_key = normalized_media_url(url)
+                        pair_index = pair_plan["live_indices"].get(asset_key, index)
+                        target = folder / self._paired_filename(pair_index, filename)
+                        if self._download_if_missing(url, target, headers):
+                            saved_files += 1
+                            created_paths.append(target)
+                        cover_url = asset.get("cover_url")
+                        if cover_url:
+                            stem = Path(self._paired_filename(pair_index, filename)).stem
+                            cover_target = folder / ".source_covers" / f"{stem}.jpg"
+                            if self._download_if_missing(cover_url, cover_target, headers):
+                                created_paths.append(cover_target)
+                        self._sleep_request_jitter(float(settings.get("download_sleep", 0.2)), spread=0.36)
+            except ResourceDownloadError:
+                self._cleanup_failed_candidate_download(folder_name, created_paths, existing is None)
+                raise
 
-        if created_paths and candidate.live_assets:
-            for group in self.indexer.livephotos.pairs(folder_name):
-                if len(group['images']) == 2 and any(p in created_paths for p in group['images'] + group['videos']):
-                    self.indexer.livephotos.collapse_source_copy(folder_name, group)
+            if created_paths and candidate.live_assets:
+                for group in self.indexer.livephotos.pairs(folder_name):
+                    if len(group['images']) == 2 and any(p in created_paths for p in group['images'] + group['videos']):
+                        self.indexer.livephotos.collapse_source_copy(folder_name, group)
 
-        self.indexer.index_folder(
-            folder_name=folder_name,
-            pub_ts=candidate.pub_ts,
-            title=candidate.text or folder_name,
-            text_prefix=extract_chinese_prefix(candidate.text),
-            top_dynamic_id=candidate.top_dynamic_id,
-            source_dynamic_id=candidate.source_dynamic_id,
-            subscription_uid=candidate.subscription_uid or str(settings["host_mid"]),
-            subscription_name=candidate.subscription_name or self._subscription_name(candidate.subscription_uid or str(settings["host_mid"])),
-        )
-        # Pair only freshly downloaded files (or a previously failed pairing).
-        # Reindexing/importing old archives never triggers metadata changes.
-        self.indexer.livephotos.normalize_download(folder_name, created_paths)
-        return saved_files
+            self.indexer.index_folder(
+                folder_name=folder_name,
+                pub_ts=candidate.pub_ts,
+                title=candidate.text or folder_name,
+                text_prefix=extract_chinese_prefix(candidate.text),
+                top_dynamic_id=candidate.top_dynamic_id,
+                source_dynamic_id=candidate.source_dynamic_id,
+                subscription_uid=candidate.subscription_uid or str(settings["host_mid"]),
+                subscription_name=candidate.subscription_name or self._subscription_name(candidate.subscription_uid or str(settings["host_mid"])),
+            )
+            # Pair only freshly downloaded files (or a previously failed pairing).
+            # Reindexing/importing old archives never triggers metadata changes.
+            self.indexer.livephotos.normalize_download(folder_name, created_paths)
+            if saved_files and self.storage.uses_immich and not self.storage.is_waiting(folder_name):
+                self.storage.immich_cache.sync.media_added()
+            return saved_files
 
     def _folder_needs_sync(self, folder_name: str, candidate: MatchCandidate, options: dict[str, bool]) -> bool:
         candidate = self._normalize_candidate_media(candidate, options)

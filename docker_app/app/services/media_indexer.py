@@ -103,7 +103,7 @@ class MediaIndexer:
         else:
             self.db.replace_folder_assets(folder_name, "video", [])
         self.refresh_gallery_index(folder_name)
-        if notify:
+        if notify and not self.storage.is_waiting(folder_name):
             self.storage.immich_cache.sync.media_added()
 
     def reindex_library(
@@ -441,7 +441,7 @@ class MediaIndexer:
             small_thumb_path = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             width = height = None
             sidecar_result = None
-            if generate_derivatives and not self.storage.uses_immich:
+            if generate_derivatives and (not self.storage.uses_immich or folder_path.is_relative_to(self.storage.config.data_dir / "Waiting")):
                 sidecar_result = self.sidecar.derive_image(file_path, thumb_path, small_thumb_path, self.thumbnailer.sidecar_options())
                 if sidecar_result:
                     width = sidecar_result.get("width")
@@ -468,8 +468,8 @@ class MediaIndexer:
                     "small_thumb_rel_path": self.storage.relative_to_storage(small_thumb_path) if small_thumb_path.exists() else None,
                     "width": width,
                     "height": height,
-                    "duplicate_fingerprint": image_fingerprint(
-                        small_thumb_path if not self.storage.uses_immich and small_thumb_path.exists() else file_path),
+                    "duplicate_fingerprint": None if self.storage.uses_immich else image_fingerprint(
+                        small_thumb_path if small_thumb_path.exists() else file_path),
                     "metadata": {
                         "kind": "image",
                         "pair_hash": self._image_hash(file_path),
@@ -531,7 +531,7 @@ class MediaIndexer:
                     provided_cover = None
             cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
             small_cover_webp = folder_path / ".thumbs" / "small" / f"{file_path.stem}.webp"
-            if generate_derivatives and not self.storage.uses_immich:
+            if generate_derivatives and (not self.storage.uses_immich or folder_path.is_relative_to(self.storage.config.data_dir / "Waiting")):
                 if not provided_cover and not original:
                     self.thumbnailer.ensure_video_cover(file_path, cover_path)
                 if cover_path.exists():

@@ -237,7 +237,11 @@ class GalleryService:
             if entries:
                 candidates.append((task, entries))
 
-        if not candidates:
+        pool = getattr(self.storage, "waiting", None)
+        pending = pool.entries(self._normalize_source_kind(source_kind)) if pool else {}
+        if pending:
+            dynamic_pairs.extend((row["top_dynamic_id"], row["source_dynamic_id"]) for row in pending.values())
+        if not dynamic_pairs:
             return {"groups": [], "total_groups": 0, "total_items": 0}
 
         folders_by_pair = {
@@ -250,6 +254,7 @@ class GalleryService:
             assets_by_folder.setdefault(str(asset.get("folder_name") or ""), []).append(asset)
 
         groups = []
+        remaining = dict(pending)
         for task, entries in candidates:
             items = []
             seen_folders: set[str] = set()
@@ -264,6 +269,9 @@ class GalleryService:
                 seen_folders.add(folder_name)
                 card = self._folder_card_from_folder(folder, assets_by_folder.get(folder_name, []))
                 if card:
+                    row = pending.get(folder_name, {})
+                    card.update(archive_state=row.get("state", "archived"), archive_error=row.get("error"))
+                    remaining.pop(folder_name, None)
                     items.append(card)
             if not items:
                 continue
@@ -282,6 +290,17 @@ class GalleryService:
             )
             if len(groups) >= normalized_limit:
                 break
+        if remaining:
+            extra = []
+            for name, row in remaining.items():
+                folder = folders_by_pair.get((row["top_dynamic_id"], row["source_dynamic_id"]))
+                if folder:
+                    card = self._folder_card_from_folder(folder, assets_by_folder.get(name, []))
+                    if card:
+                        extra.append(dict(card, archive_state=row["state"], archive_error=row["error"]))
+            if extra:
+                groups.insert(0, {"task_id": -1, "task_type": "waiting", "message": "待归档",
+                                  "updated_at": next(iter(remaining.values()))["created_at"], "items": extra})
         attach_creators(self.db, [item for group in groups for item in group["items"]])
         return {
             "groups": groups,
@@ -342,6 +361,7 @@ class GalleryService:
         return {
             **{key: item.get(key, '') for key in ('author_id', 'author_name', 'creator_name', 'creator_url', 'source_kind')},
             "folder_name": item["folder_name"],
+            "waiting": any(str(a.get("url")).startswith("/storage/data/Waiting/") for a in previews if a),
             "title": item.get("title") or item["folder_name"],
             "text_prefix": item.get("text_prefix") or "",
             "pub_time": item.get("pub_time"),
@@ -381,6 +401,7 @@ class GalleryService:
         livephoto_count = sum(1 for asset in assets if asset["media_type"] == "livephoto")
         return {
             "folder_name": folder["folder_name"],
+            "waiting": any(str(a.get("rel_path")).startswith("data/Waiting/") for a in assets),
             "title": folder.get("title") or folder["folder_name"],
             "text_prefix": folder.get("text_prefix") or "",
             "imported_at": folder.get("created_at"),
@@ -417,6 +438,7 @@ class GalleryService:
         return {
             **{key: item.get(key, '') for key in ('author_id', 'author_name', 'creator_name', 'creator_url', 'source_kind')},
             "item_key": item["item_key"],
+            "waiting": str((image or livephoto or {}).get("url")).startswith("/storage/data/Waiting/"),
             "folder_name": item["folder_name"],
             "pair_index": int(item.get("pair_index") or 0),
             "title": item.get("title") or item["folder_name"],

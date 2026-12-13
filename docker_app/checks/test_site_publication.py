@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from app.services.scheduler import SchedulerService
 from app.services.site_parser import SourceParser
@@ -123,3 +124,56 @@ def test_site_sync_outcome_distinguishes_success_partial_and_failed():
     assert SiteSyncManager.sync_outcome({"discovered": 2, "errors": 0})[0] == "success"
     assert SiteSyncManager.sync_outcome({"discovered": 2, "errors": 1})[0] == "partial"
     assert SiteSyncManager.sync_outcome({"discovered": 0, "errors": 1})[0] == "failed"
+
+
+def test_removed_assets_protects_immich_retired_and_local_deleted_pairs_but_not_healthy_source():
+    """Retired Immich rows and local delete marks must not be downloaded again."""
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute("create table immich_recycle(folder_name text, pair_index integer, remote_path text)")
+    connection.execute("insert into immich_recycle values ('site-folder', 3, 'data/sites/news/003__retired.jpg')")
+    connection.commit()
+
+    class _Db:
+        def list_deleted_pair_indices(self, top, source):
+            assert (top, source) == ("site:1:2", "site:1:2")
+            return {2}
+
+        @contextmanager
+        def read_connect(self):
+            yield connection
+
+    manager = SiteSyncManager.__new__(SiteSyncManager)
+    manager.db = _Db()
+    rows = [
+        {"id": 11, "pair_index": 1, "media_type": "image", "status": "ready", "rel_path": "data/sites/news/001__ok.jpg"},
+        {"id": 12, "pair_index": 2, "media_type": "image", "status": "ready", "rel_path": "data/sites/news/002__deleted.jpg"},
+        {"id": 13, "pair_index": 3, "media_type": "image", "status": "ready", "rel_path": "data/sites/news/003__retired.jpg"},
+    ]
+    assert manager._removed_assets("site-folder", "site:1:2", rows) == {12, 13}
+
+    class _HealthyDb(_Db):
+        def list_deleted_pair_indices(self, top, source):
+            return set()
+
+    manager.db = _HealthyDb()
+    connection.execute("delete from immich_recycle")
+    assert manager._removed_assets("site-folder", "site:1:2", rows) == set()
+    connection.close()
+
+
+def test_megamich_mjk_180px_recommendation_is_filtered_but_real_media_survives():
+    entry = "https://megamich.com/"
+    detail = "https://megamich.com/posts/mjk"
+    source = {**_source(), "entry_url": entry}
+    pages = {
+        entry: '<article><a href="/posts/mjk">MJK</a><p>Date: 2026-12-10</p></article>',
+        detail: (
+            '<article><h1>MJK</h1><p>Date: 2026-12-10</p>'
+            '<img src="/wp-content/plugins/c-tool/thumb.php?width=180&height=180">'
+            '<img src="/media/mjk-original.jpg">'
+            '</article>'
+        ),
+    }
+    post = SourceParser(_MappingFetcher(pages)).discover(source)[0]
+    assert [asset.url for asset in post.assets] == ["https://megamich.com/media/mjk-original.jpg"]

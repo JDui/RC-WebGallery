@@ -1,8 +1,13 @@
-# RC-WebGallery｜Docker 部署说明 v12.34
+# RC-WebGallery｜Docker 部署说明 v12.35
 
 RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图库。当前来源包括 B 站动态与 Live Photo、小红书本人点赞笔记，以及 RSS、Sitemap 或 HTML 列表页形式的通用站点；不同来源共用任务中心、索引、筛选和图库界面。
 
-## v12.34 镜像
+## v12.35 镜像
+
+- 站点同步跳过已移入回收站、已永久删除及本地标记删除的素材。未改变的贴文不再重复生成图库副本。过滤 MJK 推荐区域的 180 像素缩略图。
+- 新拉取的 B 站、站点和小红书贴文暂存在 data/Waiting，只生成一档 small 小图。已有贴文保留原路径和归档状态。请仅将 images、livephoto、sites 加入 Immich 外部库，若导入整个 data，请排除 `**/Waiting/**`。
+- 侧栏「最近更新」位于「全部项目」下方。点击「已阅」后，该卡片变灰，归档完成显示「已归档」。其他卡片可继续操作。待审内容尚未进入 Immich，删除时使用本地规则。
+- 启用 Immich 缩略图后，归档会清理待审小图，合并请求外部库扫描，并停用 ZZS 的「重复内容」模块。搜索移至智能相簿。
 
 - 实况优先复用原始封面。数据维护会清理已核对的旧倒放、冗余截帧和空目录，保留独立视频海报及仍存在的站点镜像。
 - 站点订阅优先读取文章发布日期，按上次全站同步时间续排，单站失败会在任务状态中体现。
@@ -47,11 +52,11 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 先按照[项目 README 的构建命令](../README.md#amd64-nas-构建与导入镜像)生成 AMD64 镜像包，再执行：
 
-1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.34_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
+1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.35_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
 2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用当前版本 Compose。
 3. 在仓库根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
 
-小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.34 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。下载或构建 tar 后，按前述步骤导入。
+小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.35 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。下载或构建 tar 后，按前述步骤导入。
 
 默认挂载说明：
 
@@ -62,8 +67,8 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在本机关闭 Docker 前，可以先生成关键页面截图：
 
-1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.34-amd64`
-2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.34-amd64`
+1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.35-amd64`
+2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.35-amd64`
 3. 截图会输出到 `docker_app/review/<时间戳>/screens`
 
 ## 功能

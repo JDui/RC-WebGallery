@@ -458,64 +458,65 @@ class XhsManager:
                                  (post['title'], post['pub_date'], now_iso(), post['id']))
                     conn.execute('update xhs_like_state set note_type=?,author_id=?,author_name=? where site_post_id=?',
                                  (post['note_type'], post['author_id'], post['author_name'], post['id']))
-                expected_keys = set()
-                live_errors = []
-                deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
-                post['_changed'] = set()
-                post['_motion'] = {a.ordinal for a in assets if a.kind == 'livephoto'}
-                post['_videos'] = {a.ordinal for a in assets if a.kind == 'video'}
-                for asset in assets:
-                    if cooperate:
-                        cooperate()
-                    stable_key = f"urn:xhs:{source['source_id']}:{post['note_id']}:{asset.ordinal}:{asset.kind}"
-                    expected_keys.add(stable_key)
-                    if asset.ordinal + 1 in deleted:
-                        continue
-                    row = self.db.upsert_site_asset(post['id'], {'url': stable_key, 'media_type': asset.kind,
-                        'filename': previous_assets.get(stable_key, {}).get('filename') or f'{asset.ordinal:03d}-{asset.kind}'})
-                    old_path = self.storage.resolve_storage_path(row.get('rel_path'))
-                    if row['status'] == 'duplicate' and asset.ordinal not in post['_motion']:
-                        continue
-                    if row['status'] == 'ready' and old_path and old_path.is_file() and old_path.stat().st_size:
-                        continue
-                    try:
-                        if asset.kind == 'livephoto' and asset.ordinal in missing_motion:
-                            raise WorkerError('LIVEPHOTO_STREAM_UNAVAILABLE', {'stage': 'resolve', 'ordinal': asset.ordinal})
-                        downloaded = self._download_asset(session_id, post, row, asset, source, quota, cooperate)
-                    except Exception as exc:
-                        # A video's cover image is optional: keep going so the video
-                        # itself can still be archived. _archive() generates a cover
-                        # from a video frame when no image asset was stored. 实况同理：
-                        # 取不到实况就保留静态图，别让整篇笔记连带失败。
-                        category = exc.category if isinstance(exc, WorkerError) else 'MEDIA_DOWNLOAD_FAILED'
-                        if category in {'CANCELLED', 'MEDIA_CANCELLED', 'MEDIA_QUOTA_EXCEEDED',
-                                        'NEEDS_REAUTH', 'RATE_LIMITED', 'NEEDS_MANUAL_VERIFICATION'}:
-                            raise
-                        optional = asset.kind == 'livephoto' or (
-                            post['note_type'] == 'video' and asset.kind == 'image')
-                        if optional:
-                            scope = 'livephoto' if asset.kind == 'livephoto' else 'cover'
-                            diagnostic = exc.diagnostic if isinstance(exc, WorkerError) else {
-                                'stage': scope, 'error': type(exc).__name__}
-                            diagnostics = stats.setdefault('resolution_diagnostics', [])
-                            if len(diagnostics) < 20:
-                                diagnostics.append({'note_id': post['note_id'], 'category': category,
-                                                    'scope': scope, **diagnostic})
-                            key = 'livephoto_errors' if scope == 'livephoto' else 'cover_errors'
-                            stats[key] = stats.get(key, 0) + 1
-                            if scope == 'livephoto':
-                                self.db.set_site_asset_result(row['id'], 'failed', error=category)
-                                live_errors.append(category)
+                with self.storage.download_guard(f"xhs_{source['source_id']}_{post['note_id']}"):
+                    expected_keys = set()
+                    live_errors = []
+                    deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+                    post['_changed'] = set()
+                    post['_motion'] = {a.ordinal for a in assets if a.kind == 'livephoto'}
+                    post['_videos'] = {a.ordinal for a in assets if a.kind == 'video'}
+                    for asset in assets:
+                        if cooperate:
+                            cooperate()
+                        stable_key = f"urn:xhs:{source['source_id']}:{post['note_id']}:{asset.ordinal}:{asset.kind}"
+                        expected_keys.add(stable_key)
+                        if asset.ordinal + 1 in deleted:
                             continue
-                        raise
-                    quota -= downloaded
-                    stats['downloaded'] += 1
-                with self.db.connect() as conn:
-                    for old in previous_assets.values():
-                        if old['url'] not in expected_keys:
-                            conn.execute('delete from site_assets where id=?', (old['id'],))
-                self.db.update_site_post_counts(post['id'])
-                folder = self._archive(source, post)
+                        row = self.db.upsert_site_asset(post['id'], {'url': stable_key, 'media_type': asset.kind,
+                            'filename': previous_assets.get(stable_key, {}).get('filename') or f'{asset.ordinal:03d}-{asset.kind}'})
+                        old_path = self.storage.resolve_storage_path(row.get('rel_path'))
+                        if row['status'] == 'duplicate' and asset.ordinal not in post['_motion']:
+                            continue
+                        if row['status'] == 'ready' and old_path and old_path.is_file() and old_path.stat().st_size:
+                            continue
+                        try:
+                            if asset.kind == 'livephoto' and asset.ordinal in missing_motion:
+                                raise WorkerError('LIVEPHOTO_STREAM_UNAVAILABLE', {'stage': 'resolve', 'ordinal': asset.ordinal})
+                            downloaded = self._download_asset(session_id, post, row, asset, source, quota, cooperate)
+                        except Exception as exc:
+                            # A video's cover image is optional: keep going so the video
+                            # itself can still be archived. _archive() generates a cover
+                            # from a video frame when no image asset was stored. 实况同理：
+                            # 取不到实况就保留静态图，别让整篇笔记连带失败。
+                            category = exc.category if isinstance(exc, WorkerError) else 'MEDIA_DOWNLOAD_FAILED'
+                            if category in {'CANCELLED', 'MEDIA_CANCELLED', 'MEDIA_QUOTA_EXCEEDED',
+                                            'NEEDS_REAUTH', 'RATE_LIMITED', 'NEEDS_MANUAL_VERIFICATION'}:
+                                raise
+                            optional = asset.kind == 'livephoto' or (
+                                post['note_type'] == 'video' and asset.kind == 'image')
+                            if optional:
+                                scope = 'livephoto' if asset.kind == 'livephoto' else 'cover'
+                                diagnostic = exc.diagnostic if isinstance(exc, WorkerError) else {
+                                    'stage': scope, 'error': type(exc).__name__}
+                                diagnostics = stats.setdefault('resolution_diagnostics', [])
+                                if len(diagnostics) < 20:
+                                    diagnostics.append({'note_id': post['note_id'], 'category': category,
+                                                        'scope': scope, **diagnostic})
+                                key = 'livephoto_errors' if scope == 'livephoto' else 'cover_errors'
+                                stats[key] = stats.get(key, 0) + 1
+                                if scope == 'livephoto':
+                                    self.db.set_site_asset_result(row['id'], 'failed', error=category)
+                                    live_errors.append(category)
+                                continue
+                            raise
+                        quota -= downloaded
+                        stats['downloaded'] += 1
+                    with self.db.connect() as conn:
+                        for old in previous_assets.values():
+                            if old['url'] not in expected_keys:
+                                conn.execute('delete from site_assets where id=?', (old['id'],))
+                    self.db.update_site_post_counts(post['id'])
+                    folder = self._archive(source, post)
                 self._note_result(post['id'], 'partial' if live_errors else 'ready',
                                   live_errors[0] if live_errors else None)
                 if live_errors:
@@ -565,7 +566,7 @@ class XhsManager:
 
     def _download_asset(self, session_id, post, row, asset, source, quota, cooperate):
         name = f"xhs_{source['source_id']}_{post['note_id']}"
-        self.storage.prepare_folder(name, f"xhs-{source['source_id']}", post.get('pub_date'))
+        self.storage.prepare_download(name, f"xhs-{source['source_id']}", post.get('pub_date'))
         folder = self.storage.image_folder(name) if asset.kind == 'image' else self.storage.livephoto_folder(name)
         if asset.kind == 'image' and post.get('note_type') == 'video':
             videos = post.get('_videos')

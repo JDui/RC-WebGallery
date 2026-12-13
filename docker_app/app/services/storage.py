@@ -123,13 +123,26 @@ class StorageService:
         self.priority = priority
         self.db = None
         self.immich_cache = None
+        self.waiting = None
+
+    def download_guard(self, folder):
+        from contextlib import nullcontext
+        return self.waiting.guard(folder) if self.waiting else nullcontext()
+
+    def is_waiting(self, folder):
+        return bool(self.waiting and self.waiting.status(folder)['state'] != 'archived')
+
+    def prepare_download(self, folder, source, date):
+        if self.waiting:
+            self.waiting.reserve(folder, source, date)
+        self.prepare_folder(folder, source, date)
 
     @property
     def uses_immich(self) -> bool:
         return bool(self.immich_cache and self.immich_cache.enabled)
 
     def preview_asset(self, asset):
-        if asset and self.uses_immich and asset.get("id"):
+        if asset and self.uses_immich and asset.get("id") and not str(asset.get("url")).startswith("/storage/data/Waiting/"):
             url = f"/api/gallery/immich/{asset['id']}"
             return {**asset, "small_thumb_url": url, "thumb_url": url, "cover_url": url}
         return asset
@@ -194,7 +207,7 @@ class StorageService:
     def livephoto_folder(self, folder_name: str) -> Path:
         return self._media_folder('livephoto', folder_name)
 
-    def site_post_folder(self, source_slug: str, pub_date: str | None, post_slug: str) -> Path:
+    def site_post_folder(self, source_slug: str, pub_date: str | None, post_slug: str, *, name=None) -> Path:
         folder = (
             self.config.data_dir
             / "sites"
@@ -202,6 +215,8 @@ class StorageService:
             / date_key(pub_date)
             / safe_slug(post_slug, "post")
         )
+        if name and self.waiting:
+            folder = self.waiting.reserve(name, source_slug, pub_date, site=folder)
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 

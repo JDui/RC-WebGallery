@@ -86,7 +86,25 @@
             <div class="sidebar-scroll">
             <section class="nav-section">
                 <div class="section-label" x-show="!sidebarCollapsed || compactViewport">资料库</div>
-                <template x-for="item in navItems" :key="item.key">
+                <template x-for="item in navItems.slice(0, 1)" :key="item.key">
+                    <button
+                        class="sidebar-link"
+                        :data-testid="`nav-${item.key}`"
+                        :class="{ active: currentView === 'gallery' && category === item.key }" :aria-current="(currentView === 'gallery' && category === item.key) ? 'page' : null"
+                        :title="item.label"
+                        @click="openGallery(item.key)"
+                    >
+                        <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + item.key"></use></svg></span>
+                        <span class="link-text" x-show="!sidebarCollapsed || compactViewport" x-text="item.label"></span>
+                        <span class="link-count" x-show="(!sidebarCollapsed || compactViewport) && sidebarCount(item.key) !== ''" x-text="sidebarCount(item.key)"></span>
+                    </button>
+                </template>
+                <button class="sidebar-link" data-testid="nav-recent-updates" :class="{ active: currentView === 'recent-updates' }" :aria-current="(currentView === 'recent-updates') ? 'page' : null" title="最近更新" @click="openRecentUpdates()">
+                    <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-recent-updates"></use></svg></span>
+                    <span class="link-text" x-show="!sidebarCollapsed || compactViewport">最近更新</span>
+                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="recentUpdates.total_items || 0"></span>
+                </button>
+                <template x-for="item in navItems.slice(2)" :key="item.key">
                     <button
                         class="sidebar-link"
                         :data-testid="`nav-${item.key}`"
@@ -131,12 +149,20 @@
 
             <section class="nav-section">
                 <div class="section-label" x-show="!sidebarCollapsed || compactViewport">智能相簿</div>
-                <button class="sidebar-link" data-testid="nav-recent-updates" :class="{ active: currentView === 'recent-updates' }" :aria-current="(currentView === 'recent-updates') ? 'page' : null" title="最近更新" @click="openRecentUpdates()">
-                    <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-recent-updates"></use></svg></span>
-                    <span class="link-text" x-show="!sidebarCollapsed || compactViewport">最近更新</span>
-                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="recentUpdates.total_items || 0"></span>
-                </button>
-                <button class="sidebar-link" data-testid="nav-duplicates" :class="{ active: currentView === 'duplicates' }" :aria-current="(currentView === 'duplicates') ? 'page' : null" title="重复内容" @click="openDuplicates()">
+                <template x-for="item in navItems.filter(n => n.key === 'search')" :key="item.key">
+                    <button
+                        class="sidebar-link"
+                        :data-testid="`nav-${item.key}`"
+                        :class="{ active: currentView === 'gallery' && category === item.key }" :aria-current="(currentView === 'gallery' && category === item.key) ? 'page' : null"
+                        :title="item.label"
+                        @click="openGallery(item.key)"
+                    >
+                        <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + item.key"></use></svg></span>
+                        <span class="link-text" x-show="!sidebarCollapsed || compactViewport" x-text="item.label"></span>
+                        <span class="link-count" x-show="(!sidebarCollapsed || compactViewport) && sidebarCount(item.key) !== ''" x-text="sidebarCount(item.key)"></span>
+                    </button>
+                </template>
+                <button class="sidebar-link" data-testid="nav-duplicates" x-cloak x-show="!immichCache.enabled" :class="{ active: currentView === 'duplicates' }" :aria-current="(currentView === 'duplicates') ? 'page' : null" title="重复内容" @click="openDuplicates()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-duplicates"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">重复内容</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('duplicates')"></span>
@@ -409,13 +435,13 @@
                                                         </div>
                                                         <div class="card-trash-zone" @click.stop>
                                                             <template x-if="!compactViewport && pendingTrashFolder !== item.folder_name">
-                                                                <button class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶'">
+                                                                <button class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !item?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'">
                                                                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
                                                                 </button>
                                                             </template>
                                                             <template x-if="pendingTrashFolder === item.folder_name">
                                                                 <div class="mini-confirm-row single-confirm">
-                                                                    <button class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name)" :title="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '整帖移入 Immich 回收站' : '移除整组动态并阻止再次采集，本地文件将被清理'" x-text="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : '确认移入'"></button>
+                                                                    <button class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name)" :title="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !item?.waiting) ? '整帖移入 Immich 回收站' : '移除整组动态并阻止再次采集，本地文件将被清理'" x-text="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : '确认移入'"></button>
                                                                 </div>
                                                             </template>
                                                         </div>
@@ -478,6 +504,7 @@
                 <div class="section-heading page-toolbar">
 
                     <div class="button-row">
+                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击已阅后在后台移入正式图库，启用 Immich 缩略图时会清理本地小图并请求扫描。旧帖已归档。">?</button>
                         <span class="inline-tag" x-show="recentUpdates.total_items" x-text="`${recentUpdates.total_items} 条动态 · ${recentUpdates.total_groups} 次更新`" x-cloak></span>
                         <button class="secondary-button" @click="refreshRecentUpdates()" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
                     </div>
@@ -510,7 +537,7 @@
                                     :data-recent-update-task-id="group.task_id"
                                 >
                                     <template x-for="(item, index) in group.items" :key="`${group.task_id}-${item.folder_name}`">
-                                        <article class="photo-card recent-update-card" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
+                                        <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
                                             <div class="photo-visual">
                                                 <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
                                                     <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
@@ -533,6 +560,8 @@
                                                 </div>
                                                 <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use href="#icon-photos"></use></svg>
                                                     <span x-text="recentUpdateImageText(item)"></span>
+                                                    <button class="review-action" type="button" x-show="item.archive_state === 'waiting'" @click.stop="archivePost(item)" :title="item.archive_error || '移入正式图库'" x-text="item.archive_error ? '重试' : '已阅'"></button>
+                                                    <span class="review-result" x-show="item.archive_state !== 'waiting'" x-text="item.archive_state === 'archiving' ? '归档中' : '已归档'"></span>
                                                 </div>
                                             </div>
                                         </article>
@@ -1006,7 +1035,7 @@
                         <textarea class="ui-field" id="ad-filter-keywords" rows="5" x-model="keywordText" aria-label="推广过滤关键词列表"></textarea>
                     </article>
 
-                    <article class="settings-card" x-show="settingsGroup === 'filter'" data-settings-group="filter">
+                    <article class="settings-card" x-show="settingsGroup === 'filter' && !immichCache.enabled" data-settings-group="filter">
                         <h4 class="heading-with-help">重复内容检测<button type="button" class="help-button" aria-label="重复内容检测说明" data-tooltip="默认 2 张。两条贴文达到这个相似图片数量后，会出现在“重复内容”中；修改后保存即可持久生效。">?</button></h4>
                         <label>触发所需相似图片数
                             <input class="ui-field" type="number" min="1" max="100" step="1" x-model.number="settings.duplicate_image_threshold">
@@ -2014,13 +2043,13 @@
                         <button type="button" class="secondary-button viewer-icon-button" :disabled="!canShowPreviousFolder()" @click="showPreviousFolder()" aria-label="上一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-previous"></use></svg></button>
                         <button type="button" class="secondary-button viewer-icon-button" :disabled="!canShowNextFolder()" @click="showNextFolder()" aria-label="下一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-next"></use></svg></button>
                         <template x-if="pendingTrashFolder !== detail.folder?.folder_name">
-                            <button type="button" class="secondary-button danger-button viewer-icon-button" data-testid="detail-compact-delete" @click="askTrashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶'" :data-tooltip="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶'">
+                            <button type="button" class="secondary-button danger-button viewer-icon-button" data-testid="detail-compact-delete" @click="askTrashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'" :data-tooltip="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'">
                                 <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
                             </button>
                         </template>
                         <template x-if="pendingTrashFolder === detail.folder?.folder_name">
                             <div class="detail-compact-delete-confirm">
-                                <button type="button" class="primary-button danger-confirm detail-compact-confirm" @click="trashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : immichCache.linked ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
+                                <button type="button" class="primary-button danger-confirm detail-compact-confirm" @click="trashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
                             </div>
                         </template>
                         <button type="button" class="secondary-button viewer-icon-button" data-modal-close @click="closeDetail()" aria-label="关闭动态详情"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
@@ -2055,13 +2084,13 @@
                             <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
                         </button>
                         <button class="secondary-button detail-source-button" @click="openReviewSource(detail.folder, $event)" data-tooltip="查看原始动态" aria-label="查看原始动态">原帖</button>
-                        <div class="detail-trash-slot" :title="immichCache.linked ? '整帖移入 Immich 回收站' : '移除整组动态、阻止再次采集并清理本地文件，垃圾桶仅保留记录'">
+                        <div class="detail-trash-slot" :title="(immichCache.linked && !detail.folder?.waiting) ? '整帖移入 Immich 回收站' : '移除整组动态、阻止再次采集并清理本地文件，垃圾桶仅保留记录'">
                             <template x-if="pendingTrashFolder !== detail.folder?.folder_name">
-                                <button class="secondary-button danger-button detail-trash-button" @click="askTrashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶'"></button>
+                                <button class="secondary-button danger-button detail-trash-button" @click="askTrashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'"></button>
                             </template>
                             <template x-if="pendingTrashFolder === detail.folder?.folder_name">
                                 <div class="button-row confirm-row detail-trash-confirm">
-                                    <button class="primary-button danger-confirm confirm-anchor" @click="trashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : immichCache.linked ? '确认整帖移入回收站' : '确认移除整组并阻止重采'"></button>
+                                    <button class="primary-button danger-confirm confirm-anchor" @click="trashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '确认整帖移入回收站' : '确认移除整组并阻止重采'"></button>
                                 </div>
                             </template>
                         </div>
@@ -2114,7 +2143,7 @@
                                 </template>
                                 <div class="card-trash-zone detail-card-trash" @click.stop>
                                     <template x-if="!pair.placeholder && !compactViewport && !pairDeletePending(detail.folder?.folder_name, pair.pair_index)">
-                                        <button class="mini-trash-button" @click="askDeletePair(detail.folder?.folder_name, pair.pair_index)" :aria-label="immichCache.linked ? `第 ${pair.pair_index} 组移入回收站` : `永久删除第 ${pair.pair_index} 组图片`">
+                                        <button class="mini-trash-button" @click="askDeletePair(detail.folder?.folder_name, pair.pair_index)" :aria-label="(immichCache.linked && !detail.folder?.waiting) ? `第 ${pair.pair_index} 组移入回收站` : `永久删除第 ${pair.pair_index} 组图片`">
                                             <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
                                         </button>
                                     </template>
@@ -2153,10 +2182,10 @@
                         <button type="button" class="secondary-button" @click="openReviewSource(videoNote.folder, $event)" :disabled="!reviewSourceUrl(videoNote.folder)">原贴</button>
                         <div class="video-delete-slot" x-show="!compactViewport || pendingTrashFolder === videoNote.folder?.folder_name">
                             <template x-if="!compactViewport && pendingTrashFolder !== videoNote.folder?.folder_name">
-                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : immichCache.linked ? '视频移入 Immich 回收站' : '删除视频（移入垃圾桶）'" :title="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶并清理本地文件'">删除</button>
+                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '视频移入 Immich 回收站' : '删除视频（移入垃圾桶）'" :title="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶并清理本地文件'">删除</button>
                             </template>
                             <template x-if="pendingTrashFolder === videoNote.folder?.folder_name">
-                                <button type="button" class="primary-button danger-button danger-confirm" data-testid="video-delete-confirm" @click="trashFolderCard(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '确认删除视频并取消点赞' : immichCache.linked ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
+                                <button type="button" class="primary-button danger-button danger-confirm" data-testid="video-delete-confirm" @click="trashFolderCard(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '确认删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
                             </template>
                         </div>
                         <button type="button" class="secondary-button" @click="toggleVideoNoteFullscreen()" :aria-label="videoNoteFullscreen ? '退出视频全屏' : '视频全屏（保留标题和序号）'" x-text="videoNoteFullscreen ? '退出全屏' : '全屏'"></button>
@@ -2229,11 +2258,11 @@
                     <div class="viewer-toolbar-actions">
                         <button type="button" class="secondary-button viewer-icon-button original-action" x-show="canRequestOriginal()" :disabled="viewerImageReady || viewerImageLoading" @click="requestViewerOriginal()" :aria-label="viewerImageReady ? '已载入原图' : '查看原图'" :data-tooltip="viewerImageReady ? '已载入原图' : '查看原图'" >原图</button>
                         <template x-if="deletePairConfirmStep < 1">
-                            <button type="button" class="secondary-button danger-button viewer-icon-button" @click="askDeleteViewerPair()" aria-label="删除当前图片" :data-tooltip="immichCache.linked ? '移入 Immich 回收站' : '永久删除当前图片，不可恢复'"><svg class="viewer-control-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></button>
+                            <button type="button" class="secondary-button danger-button viewer-icon-button" @click="askDeleteViewerPair()" aria-label="删除当前图片" :data-tooltip="(immichCache.linked && !viewer.folder?.waiting) ? '移入 Immich 回收站' : '永久删除当前图片，不可恢复'"><svg class="viewer-control-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></button>
                         </template>
                         <template x-if="deletePairConfirmStep >= 1">
                             <div class="button-row confirm-row viewer-action-row viewer-action-confirm">
-                                <button type="button" class="primary-button danger-confirm confirm-anchor" @click="confirmDeleteViewerPair()" x-text="immichCache.linked ? '确认移入回收站' : '确认删除'"></button>
+                                <button type="button" class="primary-button danger-confirm confirm-anchor" @click="confirmDeleteViewerPair()" x-text="(immichCache.linked && !viewer.folder?.waiting) ? '确认移入回收站' : '确认删除'"></button>
                             </div>
                         </template>
                         <span class="viewer-toolbar-spacer" aria-hidden="true"></span>
@@ -2306,7 +2335,7 @@
                 <small x-text="mediaContextMenu.pairIndex ? '图片操作' : '动态操作'"></small>
                 <button type="button" role="menuitem" x-ref="mediaContextDelete" data-testid="media-menu-delete" @click="chooseMediaContextDelete()">
                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-                    <span x-text="mediaContextMenu.pairIndex ? '删除这组图片' : mediaContextMenu.folderName?.startsWith('xhs_') ? '删除并取消点赞' : immichCache.linked ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
+                    <span x-text="mediaContextMenu.pairIndex ? '删除这组图片' : mediaContextMenu.folderName?.startsWith('xhs_') ? '删除并取消点赞' : linkedForFolder(mediaContextMenu.folderName) ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
                 </button>
             </div>
         </div>

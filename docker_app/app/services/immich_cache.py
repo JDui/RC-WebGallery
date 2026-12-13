@@ -387,7 +387,9 @@ class ImmichCache:
             if db.execute("pragma table_info(site_assets)").fetchone():
                 tables.append("site_assets")
             for table in tables:
-                condition = "where status='ready'" if table == "site_assets" else ""
+                condition = "where rel_path not like 'data/Waiting/%'"
+                if table == "site_assets":
+                    condition += " and status='ready'"
                 for order in ("asc", "desc"):
                     batches.append(db.execute(f"""select rel_path,media_type from {table} {condition}
                         order by id {order} limit 96""").fetchall())
@@ -507,7 +509,7 @@ class ImmichCache:
         with self.storage.db.read_connect() as db:
             conn.executemany("insert into local values(?,?,?,?,?,?,?,?)", db.execute(
                 """select id,folder_name,pair_index,media_type,rel_path,thumb_rel_path,
-                   small_thumb_rel_path,tiny_thumb_rel_path from assets"""))
+                   small_thumb_rel_path,tiny_thumb_rel_path from assets where rel_path not like 'data/Waiting/%'"""))
         conn.execute("create index local_pairs on local(folder,pair,kind)")
         total = conn.execute("select count(*) from local").fetchone()[0]
         if not total:

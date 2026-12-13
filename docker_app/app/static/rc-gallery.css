@@ -513,3 +513,53 @@ html[data-performance-mode=low] .shell :is(.sidebar,.topbar,.page-toolbar,.setti
 @media (forced-colors:active) {
     button[aria-current=page],button[aria-pressed=true] { outline:2px solid Highlight; outline-offset:-2px; }
 }
+
+/* Keep the footer and the card footprint stable while a post moves. */
+.shell .workspace .recent-update-card .photo-stats {
+    flex-wrap: nowrap;
+    padding-right: 0;
+    min-height: 32px;
+}
+.shell .workspace .recent-update-card .photo-stats > span:first-of-type {
+    min-width: 0;
+    padding-inline: 0;
+    text-overflow: ellipsis;
+}
+.shell .workspace .recent-update-card .photo-stats :is(.review-action, .review-result) {
+    position: relative;
+    z-index: 3;
+    display: inline-grid;
+    place-items: center;
+    margin-inline-start: auto;
+    flex: 0 0 4.4em;
+    height: 30px;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.shell .workspace .recent-update-card .review-action {
+    color: var(--accent, #57478a);
+    border: 1px solid currentColor;
+    border-radius: 10px;
+    background: color-mix(in srgb, currentColor 8%, transparent);
+    cursor: pointer;
+}
+.recent-update-card .review-action:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
+.recent-update-card .review-result { pointer-events: none; }
+.recent-update-card[aria-busy="true"] { pointer-events: none; }
+.recent-update-card[aria-busy="true"]::after {
+    content: "归档中";
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: grid;
+    place-items: center;
+    border-radius: inherit;
+    color: var(--rc-dim);
+    background: color-mix(in srgb, var(--rc-dim, #62687a) 15%, var(--rc-surface, #f3f4f7));
+    font-size: .85rem;
+}
+@media (pointer: coarse) {
+    .shell .workspace .recent-update-card .photo-stats :is(.review-action, .review-result) { height: 38px; }
+}

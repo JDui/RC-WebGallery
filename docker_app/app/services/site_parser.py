@@ -8,7 +8,7 @@ import re
 import json
 import tempfile
 from typing import Any, Iterator
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from xml.etree import ElementTree
 
 import requests
@@ -1167,6 +1167,12 @@ class SourceParser:
             if not url:
                 continue
             media_url = urljoin(base_url, url)
+            # The rotating recommendations on MJK share the article's main container.
+            target = urlparse(media_url)
+            if ((target.hostname or "").removeprefix("www.") == "megamich.com"
+                    and target.path == "/wp-content/plugins/c-tool/thumb.php"
+                    and parse_qs(target.query).get("width") == ["180"]):
+                continue
             media_type = "video" if node.name in {"video", "source"} or self._is_video_url(media_url) else "image"
             if media_type in {"image", "video"}:
                 assets.append(ParsedAsset(media_url, media_type))

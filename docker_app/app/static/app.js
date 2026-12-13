@@ -238,6 +238,9 @@ function galleryApp(initialSettings = {}) {
   const panelFetchControllers = new Map();
   const keyedIdleTasks = new Map();
   let recentUpdatesFetchController = null;
+  const archivePending = new Set();
+  let archiveTimer = 0;
+  let archivePolling = false;
   let recentUpdatesRequestKind = null;
   let metaFetchController = null;
   let metaRequestToken = 0;
@@ -856,6 +859,8 @@ function galleryApp(initialSettings = {}) {
     destroy() {
       if (appDestroyed) return;
       appDestroyed = true;
+      clearTimeout(archiveTimer);
+      archivePending.clear();
       duplicateRequestToken += 1;
       qrStatusRevision += 1;
       this.xhsLoginRevision += 1;
@@ -2811,10 +2816,17 @@ function galleryApp(initialSettings = {}) {
       }, 1200);
     },
 
-    async runFolderMutation(folderName, callback) {
+    linkedForFolder(name) {
+      if (!this.immichCache?.linked || !name) return false;
+      const card = [this.detail.folder, this.viewer.folder, this.videoNote?.folder,
+        this.detailCache[name]?.folder].find(item => item?.folder_name === name)
+        || this.gallery.items?.find(item => item.folder_name === name && !item.__deleted_placeholder);
+      return !card?.waiting;
+    },
+
+    async runFolderMutation(folderName, callback, linked = this.linkedForFolder(folderName)) {
       // The Immich index has one writer for all posts. Capture the confirmed
       // mode at click time so queued work can never switch to local deletion.
-      const linked = !!this.immichCache?.linked;
       const queue = linked ? linkedWrites : folderName;
       const previous = folderMutationQueues.get(queue) || Promise.resolve();
       const task = previous.catch(() => {}).then(() => callback(linked));
@@ -4428,6 +4440,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     openDuplicates() {
+      if (this.immichCache.enabled) return;
       this.closeGalleryLayers();
       this.currentView = "duplicates";
       this.closeSidebarDrawer();
@@ -7935,6 +7948,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async refreshDuplicates(force = false, offset = this.duplicateOffset) {
+      if (this.immichCache.enabled) return;
       if (appDestroyed || this.duplicateLoading) return;
       const token = ++duplicateRequestToken;
       const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -8386,6 +8400,60 @@ function galleryApp(initialSettings = {}) {
       this.recentUpdatesPendingRefresh = false;
     },
 
+    async archivePost(item) {
+      const name = item.folder_name;
+      if (item.archive_state !== "waiting" || archivePending.has(name)) return;
+      item.archive_state = "archiving";
+      try {
+        await this.api("/api/gallery/archive", {
+          method: "POST", body: JSON.stringify({ folder_name: name }), timeoutMs: 10000,
+        });
+      } catch (error) {
+        this.notify("error", "正在核对归档状态", error.message);
+      }
+      archivePending.add(name);
+      this.scheduleArchivePoll();
+    },
+
+    scheduleArchivePoll(delay = 350) {
+      if (appDestroyed || archivePolling || archiveTimer || !archivePending.size) return;
+      archiveTimer = setTimeout(async () => {
+        archiveTimer = 0;
+        archivePolling = true;
+        let retry = 500;
+        try {
+          const folders = Array.from(archivePending).slice(0, 32);
+          const result = await this.api("/api/gallery/archive/status", {
+            method: "POST", body: JSON.stringify({ folders }), timeoutMs: 10000,
+          });
+          for (const row of result.items) {
+            if (row.state === "archiving") continue;
+            const name = row.folder_name;
+            archivePending.delete(name);
+            this.invalidateDetailCache(name);
+            for (const group of this.recentUpdates.groups) {
+              for (const item of group.items) {
+                if (item.folder_name !== name) continue;
+                Object.assign(item, row.card || {}, { archive_state: row.state, archive_error: row.error });
+              }
+            }
+            if (row.error) this.notify("error", "归档失败", row.error);
+            if (row.card) {
+              for (const card of this.gallery.items || []) {
+                if (card.folder_name === name && !card.item_key) Object.assign(card, row.card);
+              }
+            }
+          }
+          if (result.items.some(row => row.card)) this.clearLocalGalleryCaches();
+        } catch {
+          retry = 3000;
+        } finally {
+          archivePolling = false;
+          this.scheduleArchivePoll(retry);
+        }
+      }, delay);
+    },
+
     async refreshRecentUpdates() {
       if (appDestroyed) return;
       const requestKind = ["all", "up", "site", "xhs"].includes(this.sourceKind) ? this.sourceKind : "all";
@@ -8419,6 +8487,13 @@ function galleryApp(initialSettings = {}) {
           total_groups: Number(payload?.total_groups) || groups.length,
           total_items: Number(payload?.total_items) || groups.reduce((total, group) => total + (group.items || []).length, 0),
         };
+        for (const group of groups) {
+          for (const item of group.items) {
+            if (item.archive_state === "archiving") archivePending.add(item.folder_name);
+            if (archivePending.has(item.folder_name)) item.archive_state = "archiving";
+          }
+        }
+        this.scheduleArchivePoll();
         this.lazyLoaded.recentUpdates = true;
         this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
       } catch (error) {
@@ -8452,6 +8527,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     recentUpdateTaskLabel(group) {
+      if (group?.task_type === "waiting") return "待审区";
       return group?.task_type === 'xhs-sync' ? '小红书同步' : group?.task_type === "site-sync" ? "站点同步" : "B站拉取";
     },
 
@@ -9207,7 +9283,7 @@ function galleryApp(initialSettings = {}) {
       if (this.deletePairConfirmStep === 0) {
         return "删除";
       }
-      return this.immichCache.linked ? "确认移入回收站" : "确认永久删除";
+      return this.linkedForFolder(this.viewer.folder?.folder_name) ? "确认移入回收站" : "确认永久删除";
     },
 
     askDeleteViewerPair() {
@@ -9257,6 +9333,7 @@ function galleryApp(initialSettings = {}) {
       if (!folderName || !pairIndex || this.deletePairConfirmKey !== key || this.deletePairConfirmStep < 1 || this.pairDeletingKeys[key] || this.isGalleryItemDeleted({ folder_name: folderName, pair_index: pairIndex })) {
         return;
       }
+      const useTrash = this.linkedForFolder(folderName);
       this.pairDeletingKeys[key] = true;
       this.beginGalleryDeletion(folderName, pairIndex);
       const galleryRequestId = this.galleryRequestId;
@@ -9313,7 +9390,7 @@ function galleryApp(initialSettings = {}) {
         const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/pairs/${pairIndex}/delete`, {
           method: "POST",
           body: JSON.stringify({ linked }),
-        }));
+        }), useTrash);
         this.clearLocalGalleryCaches();
         if (result.remove_empty_folder) {
           this.deletedFolders[folderName] = true;
@@ -10451,6 +10528,7 @@ function galleryApp(initialSettings = {}) {
       const recycled = this.immichCache.trash_revision !== next.trash_revision || this.immichCache.linked !== next.linked;
       if (this.immichCleanupPlan !== next.plan || !next.can_clean) this.immichCleanupPlan = null;
       this.immichCache = next;
+      if (next.enabled && this.currentView === "duplicates") this.openRecentUpdates();
       if (recycled) {
         this.immichLinkConfirmed = false;
         if (this.currentView === "immichTrash" && reloadTrash) this.loadImmichTrash().catch(() => {});
@@ -11235,6 +11313,7 @@ function galleryApp(initialSettings = {}) {
 
     async trashFolderCard(folderName) {
       if (!folderName || this.pendingTrashFolder !== folderName || this.deletedFolders[folderName]) return;
+      const useTrash = this.linkedForFolder(folderName);
       const previousGalleryItems = [...(this.gallery.items || [])];
       const galleryRequestId = this.galleryRequestId;
       const previousRecentUpdates = this.cloneRecentUpdates();
@@ -11252,7 +11331,7 @@ function galleryApp(initialSettings = {}) {
         const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/trash`, {
           method: "POST",
           body: JSON.stringify({ reason: "不喜欢", linked }),
-        }));
+        }), useTrash);
         this.clearLocalGalleryCaches();
         this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"], { trash: true, tasks: true });
       } catch (error) {
