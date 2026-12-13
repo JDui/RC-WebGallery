@@ -1,9 +1,4 @@
-# Reuse the unchanged browser and Immich streaming worker from v12.29.
-ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.29-amd64
-FROM rust:1.96-bookworm AS heap-manager
-COPY docker_app/rust/heap-manager/src/ /build/
-RUN rustc --edition=2021 --crate-type cdylib -C opt-level=3 -C panic=abort -C strip=symbols /build/lib.rs -o /build/libzzs_heap.so
-
+# UI-only patch. Reuse the browser and native workers from v12.30.
+ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.30-amd64
 FROM ${PATCH_BASE_IMAGE}
-COPY --from=heap-manager /build/libzzs_heap.so /opt/zzs/bin/libzzs_heap.so
 COPY docker_app /opt/zzs/docker_app

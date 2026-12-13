@@ -747,28 +747,33 @@ test('an old viewer exit preserves the source and sequence of a newer reopen tha
 });
 
 
-test('opening a post plays only its first visible motion and respects pause and navigation', () => {
-  let pending;
-  const state = app({window:{innerHeight:844, setTimeout(fn){pending=fn;return 1;},clearTimeout(){pending=null;}},
-    document:{hidden:false}});
-  const cards = [-550,30,350].map(top => ({
-    top, getBoundingClientRect:()=>({height:260,top,bottom:top+260}),
-    querySelector:()=>({dataset:{src:'motion.mp4'}}),
-  }));
-  state.detail={open:true,pairs:[{livephoto:{url:'motion.mp4'}}]};
-  state.$refs={detailShell:{getBoundingClientRect:()=>({top:0,bottom:844}),querySelectorAll:()=>cards}};
-  const played=[];
-  state.loadHoverPreview=card=>played.push(card.top);
-  state.playbackMode='once';
-  state.scheduleDetailAutoplay();
-  pending();
-  assert.deepEqual(played,[30]);
-  state.scheduleDetailAutoplay();
-  state.detailRequestId++;
-  pending();
-  assert.deepEqual(played,[30]);
-  pending=null;
-  state.playbackMode='pause';
-  state.scheduleDetailAutoplay();
-  assert.equal(pending,null);
+test('opening a post leaves Live Photo thumbnails still until deliberate hover', () => {
+  const timers = [];
+  const state = app({window:{setTimeout(fn){timers.push(fn);return timers.length;},clearTimeout(){}}});
+  state.detail = {open:true,pairs:[{livephoto:{url:'motion.mp4'}}]};
+  state.detailWindowSize = () => 12;
+  state.$nextTick = () => {};
+  state.resetDetailWindow();
+  const card = {};
+  state.startHoverPreview({pointerType:'touch',currentTarget:card});
+  assert.equal(timers.length,0);
+  const played = [];
+  state.loadHoverPreview = target => played.push(target);
+  state.startHoverPreview({pointerType:'mouse',currentTarget:card});
+  state.startHoverPreview({pointerType:'mouse',currentTarget:card});
+  assert.equal(timers.length,1);
+  timers[0]();
+  assert.deepEqual(played,[card]);
+});
+
+test('opening a large Live Photo schedules playback except in pause mode', () => {
+  const timers = [];
+  const state = app({window:{setTimeout(fn){timers.push(fn);return timers.length;},clearTimeout(){}}});
+  state.viewer = {open:true,pair:{image:{url:'still.jpg'},livephoto:{url:'motion.mp4'}}};
+  state.playbackMode = 'pause';
+  state.scheduleViewerPlaybackStart();
+  assert.equal(timers.length,0);
+  state.playbackMode = 'once';
+  state.scheduleViewerPlaybackStart();
+  assert.equal(timers.length,1);
 });

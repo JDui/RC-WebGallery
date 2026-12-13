@@ -221,7 +221,6 @@ function galleryApp(initialSettings = {}) {
   const viewerSequenceCursors = new WeakMap();
   const folderMutationQueues = new Map();
   const linkedWrites = Symbol("Immich trash writes");
-  let detailAutoPlayTimer = null;
   let webkitFullscreenVideo = null;
   let fullscreenOverlayExitPromise = null;
   let sourcePreviewRequestToken = 0;
@@ -3072,38 +3071,17 @@ function galleryApp(initialSettings = {}) {
       return height > 0 ? `height: ${height}px;` : "display: none;";
     },
 
-    stopDetailAutoplay() {
-      if (detailAutoPlayTimer !== null) window.clearTimeout(detailAutoPlayTimer);
-      detailAutoPlayTimer = null;
+    stopDetailPreview() {
+      if (this.hoverPreviewCard?.closest?.(".detail-card")) {
+        window.clearTimeout(this.hoverPreviewTimer);
+        this.hoverPreviewTimer = null;
+        this.hoverPreviewCard = null;
+      }
       const active = this.hoverPreviewLoadCard;
       if (active?.closest?.(".detail-card")) this.stopHoverPreviewByCard(active);
     },
 
-    scheduleDetailAutoplay() {
-      this.stopDetailAutoplay();
-      if (!this.detail.open || this.detailLoading || this.playbackMode === "pause"
-          || !this.detail.pairs?.some(pair => pair.livephoto?.url)) return;
-      const request = this.detailRequestId;
-      detailAutoPlayTimer = window.setTimeout(() => {
-        detailAutoPlayTimer = null;
-        if (appDestroyed || document.hidden || request !== this.detailRequestId || !this.detail.open
-            || this.viewer.open || this.detailClosing || this.playbackMode === "pause") return;
-        const shell = this.$refs?.detailShell;
-        if (!shell) return;
-        const bounds = shell.getBoundingClientRect();
-        for (const card of shell.querySelectorAll(".detail-card.live:not(.placeholder)")) {
-          const rect = card.getBoundingClientRect();
-          if (rect.height && Math.min(bounds.bottom, window.innerHeight, rect.bottom) - Math.max(bounds.top, rect.top) > rect.height * .4
-              && card.querySelector(".hover-preview-video")?.dataset.src) {
-            if (this.hoverPreviewLoadCard !== card) this.loadHoverPreview(card);
-            break;
-          }
-        }
-      }, 180);
-    },
-
     resetDetailWindow() {
-      this.scheduleDetailAutoplay();
       this.detailRenderStart = 0;
       this.detailRenderEnd = Math.min((this.detail.pairs || []).length, this.detailWindowSize());
       this.detailEstimatedRowHeight = 270;
@@ -5594,7 +5572,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async openViewerEntry(entry, preservePlayback = false, startImmediately = true, switchDirection = "", swipeDirection = 0) {
-      this.stopDetailAutoplay();
+      this.stopDetailPreview();
       if (!entry?.pair) return;
       this.cancelPendingViewerEntry();
       const requestId = this.viewerEntryRequestId;
@@ -5751,10 +5729,7 @@ function galleryApp(initialSettings = {}) {
       this.viewer = { open: true, pair, folder: entry.folder, showVideo: false };
       this.showViewerPositionHint();
       this.cancelDeleteViewerPair();
-      if (!preservePlayback) {
-        this.playbackMode = "once";
-        this.scheduleIdleWork(() => localStorage.setItem("livephoto_playback_mode", this.playbackMode), 500);
-      }
+      // playbackMode already defaults to once. Keep the user's loop/pause choice.
       this.resetViewerTransform();
       this.setInteracting(320);
       this.syncBodyLock();
@@ -5909,7 +5884,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     closeDetail(skipAnimation = false) {
-      this.stopDetailAutoplay();
+      this.stopDetailPreview();
       detailFetchController?.abort();
       detailFetchController = null;
       if (this.viewer.open || this.viewerPendingEntry || this.viewerClosing) {
@@ -6194,7 +6169,9 @@ function galleryApp(initialSettings = {}) {
     },
 
     startHoverPreview(event) {
-      if (!this.hoverPreviewEnabled) {
+      // A card appearing under a stationary cursor is not a preview request.
+      if (!this.hoverPreviewEnabled || event.pointerType !== "mouse"
+          || this.hoverPreviewCard === event.currentTarget || this.viewer.open || this.detailClosing) {
         return;
       }
       if (this.hoverPreviewTimer) {
