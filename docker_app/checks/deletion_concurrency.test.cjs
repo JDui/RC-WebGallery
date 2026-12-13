@@ -39,10 +39,88 @@ function setup() {
   state.detail = { open: true, folder, pairs, videos: [] };
   state.gallery = { items: pairs.map(pair => ({ ...pair, folder_name: 'post', item_key: `post::${pair.pair_index}` })), total: 3, page: 1, page_size: 24 };
   state.cacheDetailPayload('post', state.detail);
-  return { state, timers, storage };
+  return { state, timers, storage, context };
 }
 
 const liveKeys = state => Array.from(state.gallery.items.filter(item => !item.__deleted_placeholder), item => item.item_key);
+
+test('a linked delete and late health read do not reset the next open post or gallery page', async () => {
+  const { state } = setup();
+  const old = {enabled:true, linked:true, trash_revision:'a'};
+  state.immichCache = {...old};
+  state.currentView = 'gallery';
+  state.gallery.page = 6;
+  let resets = 0;
+  state.refreshGallery = async () => { resets++; };
+  state.cancelThumbnailRebuild = () => {};
+  const request = deferred();
+  state.api = () => request.promise;
+  const poll = state.refreshStatusNow();
+  const write = deferred();
+  const pending = state.runFolderMutation('other', () => write.promise);
+  state.applyImmichStatus({...old, trash_revision:'b'});
+  write.resolve({linked:true, previous_trash_revision:'a', trash_revision:'b', trash_count:5});
+  await pending;
+  request.resolve({immich_cache:old});
+  await poll;
+  assert.equal(state.immichCache.trash_revision, 'b');
+  assert.equal(state.immichCache.trash_count, 5);
+  state.applyImmichStatus({...old, trash_revision:'b'});
+  assert.equal(resets, 0);
+  assert.equal(state.gallery.page, 6);
+  assert.ok(state.detailCache.post);
+  await state.runFolderMutation('other', async () => ({previous_trash_revision:'external', trash_revision:'c'}));
+  state.applyImmichStatus({...old, trash_revision:'c'});
+  assert.equal(resets, 1);
+});
+
+test('collapse waits for unlock and anchors to the surviving card even without animation', () => {
+  const { state, timers, context } = setup();
+  state.currentView = 'gallery';
+  state.bodyLockTop = 820;
+  state.removePairFromGallery('post', 1, {placeholder:true});
+  timers.get(state.deletedGalleryTimer)();
+  assert.ok(state.gallery.items[0].__deleted_placeholder);
+  const classList = {add(){}, remove(){}, toggle(){}};
+  context.document.documentElement = {classList, style:{}};
+  context.document.body = {classList, style:{}};
+  context.window.scrollTo = (_, y) => { context.window.scrollY = y; };
+  state.detail.open = false;
+  state.syncBodyLock();
+  assert.equal(context.window.scrollY, 820);
+  assert.ok(timers.has(state.deletedGalleryTimer));
+  const card = {isConnected:true, classList:{contains:()=>false}, getAttribute:()=> 'post::2',
+    getBoundingClientRect:()=>({top:state.gallery.items.length === 3 ? 20 : -180, height:260})};
+  context.document.querySelectorAll = () => [card];
+  context.document.querySelector = () => card;
+  const moves = [];
+  Object.assign(context.window, {innerHeight:800, scrollY:820, scrollBy:move=>moves.push(move.top)});
+  state.resolvedPerformanceMode = 'low';
+  state.observeGalleryCards = () => {};
+  state.$nextTick = callback => callback();
+  timers.get(state.deletedGalleryTimer)();
+  assert.deepEqual(moves, [-200]);
+  assert.deepEqual(liveKeys(state), ['post::2','post::3']);
+});
+
+test('linked pair deletion updates only the affected folder cover and count', async () => {
+  const {state} = setup();
+  state.galleryViewMode = state.displayedGalleryViewMode = 'folder';
+  state.immichCache = {enabled:true, linked:true, trash_revision:'a'};
+  state.detail.pairs.forEach(pair => { pair.image.pair_index = pair.pair_index; });
+  state.cacheDetailPayload('post', state.detail);
+  const other = {folder_name:'other'};
+  const first = state.detail.pairs[0].image;
+  const card = {...state.detail.folder, preview_tiles:[first], random_cover:first};
+  state.gallery.items = [other, card];
+  state.api = async () => ({linked:true, previous_trash_revision:'a', trash_revision:'b', trash_count:1});
+  state.askDeletePair('post', 1);
+  await state.confirmDeletePair('post', 1);
+  assert.equal(state.gallery.items[0], other);
+  assert.equal(card.image_count, 2);
+  assert.equal(card.random_cover, null);
+  assert.deepEqual(Array.from(card.preview_tiles, tile => tile.pair_index), [2,3]);
+});
 const pairKeys = state => Array.from(state.detail.pairs, pair => pair.pair_index);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 

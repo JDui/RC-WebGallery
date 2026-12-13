@@ -1,4 +1,35 @@
-# UI-only patch. Reuse the browser and native workers from v12.30.
-ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.30-amd64
-FROM ${PATCH_BASE_IMAGE}
-COPY docker_app /opt/zzs/docker_app
+# Repack a compatible runtime after Python/JS-only updates. For changes to
+# dependencies or native workers, build Dockerfile first and pass that tag.
+ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.32-amd64
+ARG TOOLS_IMAGE=rust:1.96-bookworm
+FROM ${TOOLS_IMAGE} AS tools
+FROM ${PATCH_BASE_IMAGE} AS compact
+WORKDIR /opt/zzs
+# Keep imageio's Python API, but use the installed FFmpeg for both consumers.
+# A fresh final rootfs drops overwritten layers as well as removed files.
+RUN --mount=from=tools,source=/usr,target=/build-tools,ro \
+    set -eu; \
+    ffmpeg -version >/dev/null; ffprobe -version >/dev/null; \
+    rm -rf /opt/zzs/docker_app; \
+    cd /usr/local/lib/python3.12/site-packages; \
+    rm -f imageio_ffmpeg/binaries/ffmpeg-linux-*; \
+    find /usr/local/lib/python3.12 -type d -name __pycache__ -prune -exec rm -rf {} +; \
+    export LD_LIBRARY_PATH="/build-tools/lib/$(uname -m)-linux-gnu"; \
+    find . -type f -name '*.so' -exec /build-tools/bin/strip --strip-debug {} +
+FROM scratch
+COPY --from=compact / /
+ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/zzs/docker_app:/workspace:/workspace/LivePhoto \
+    APP_REPO_ROOT=/workspace APP_STORAGE_ROOT=/storage \
+    APP_MEDIA_WORKER_BIN=/opt/zzs/bin/media-worker \
+    APP_INDEXER_BIN=/opt/zzs/bin/indexer \
+    APP_DUPLICATE_INDEX_BIN=/opt/zzs/bin/duplicate-index-worker \
+    APP_THUMBNAIL_WORKERS=1 XHS_EMBEDDED=1 PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    IMAGEIO_FFMPEG_EXE=/usr/bin/ffmpeg
+WORKDIR /opt/zzs/docker_app
+COPY docker_app/app ./app
+COPY docker_app/xhs_worker ./xhs_worker
+COPY docker_app/config.example.json docker_app/requirements.txt ./
+EXPOSE 7860
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860"]

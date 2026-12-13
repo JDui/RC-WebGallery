@@ -509,8 +509,11 @@ class ImmichSync:
                 if pending:
                     self.next_check = 0
                     raise ImmichError("Immich 尚未确认移入，请同步回收站后再核对")
+                previous_revision = self.revision
                 self._apply(targets)
             return {"ok": True, "message": "已移入 Immich 回收站", "linked": True,
+                    "previous_trash_revision": previous_revision, "trash_revision": self.revision,
+                    "trash_count": self.count,
                     "remove_empty_folder": len(visible) == len(assets),
                     "sidebar_counts": self.db.get_sidebar_count_cache()}
 

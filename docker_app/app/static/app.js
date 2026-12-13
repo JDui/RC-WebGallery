@@ -221,6 +221,8 @@ function galleryApp(initialSettings = {}) {
   const viewerSequenceCursors = new WeakMap();
   const folderMutationQueues = new Map();
   const linkedWrites = Symbol("Immich trash writes");
+  let linkedWriteGeneration = 0;
+  let collapseAfterUnlock = false;
   let webkitFullscreenVideo = null;
   let fullscreenOverlayExitPromise = null;
   let sourcePreviewRequestToken = 0;
@@ -2818,7 +2820,17 @@ function galleryApp(initialSettings = {}) {
       const task = previous.catch(() => {}).then(() => callback(linked));
       folderMutationQueues.set(queue, task);
       try {
-        return await task;
+        const result = await task;
+        if (linked && result?.trash_revision) {
+          linkedWriteGeneration += 1;
+          // Only acknowledge the exact change already applied optimistically.
+          // A gap means another client changed the trash and needs reconciliation.
+          if (this.immichCache.linked && this.immichCache.trash_revision === result.previous_trash_revision) {
+            this.immichCache.trash_revision = result.trash_revision;
+            this.immichCache.trash_count = result.trash_count;
+          }
+        }
+        return result;
       } finally {
         if (folderMutationQueues.get(queue) === task) folderMutationQueues.delete(queue);
       }
@@ -2856,6 +2868,7 @@ function galleryApp(initialSettings = {}) {
         restored += 1;
       });
       this.gallery = { ...this.gallery, items, total: Number(this.gallery.total || 0) + restored };
+      this.$nextTick(() => this.observeGalleryCards());
     },
 
     restoreDeletedDetailPair(payload, pair, delta) {
@@ -6057,6 +6070,7 @@ function galleryApp(initialSettings = {}) {
         document.documentElement.scrollTop = scrollTop;
         document.body.scrollTop = scrollTop;
       }
+      if (collapseAfterUnlock || this.deletedGalleryTimer !== null) this.schedulePlaceholderCollapse();
       const removeInstantRestore = () => html.classList.remove("scroll-restore-instant");
       if (typeof window.requestAnimationFrame === "function") {
         window.requestAnimationFrame(removeInstantRestore);
@@ -9068,9 +9082,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     async loadImmichTrash() {
+      const generation = linkedWriteGeneration;
       return this.loadPanel("immichTrash", "/api/immich-trash", payload => {
         this.immichTrash = payload.items || [];
-        this.applyImmichStatus(payload.status, false);
+        this.applyImmichStatus(payload.status, false, generation);
       });
     },
 
@@ -9302,10 +9317,31 @@ function galleryApp(initialSettings = {}) {
         this.clearLocalGalleryCaches();
         if (result.remove_empty_folder) {
           this.deletedFolders[folderName] = true;
-          this.removeFolderFromGallery(folderName);
+          this.removeFolderFromGallery(folderName, { placeholder: this.galleryViewMode !== "pair" });
           this.invalidateDetailCache(folderName);
           if (this.detail.folder?.folder_name === folderName && !this.detail.pairs.length) {
             this.closeDetail();
+          }
+        } else if (result.linked && galleryRequestId === this.galleryRequestId && this.galleryViewMode === "folder") {
+          // Acknowledging our own trash revision skips the page reload. Keep
+          // the affected cover current without replacing unrelated cards.
+          const card = this.gallery.items.find(item => item.folder_name === folderName && !item.__deleted_placeholder);
+          if (card) {
+            const removed = tile => Number(tile?.pair_index) === Number(pairIndex);
+            const tiles = (card.preview_tiles || []).filter(tile => !removed(tile));
+            const pairs = previousCache?.pairs || (this.detail.folder?.folder_name === folderName ? nextDetailPairs : []);
+            for (const pair of pairs) {
+              if (tiles.length >= 4) break;
+              if (!pair.image || this.deletedPairs[this.pairDeleteKey(folderName, pair.pair_index)]
+                  || tiles.some(tile => tile.pair_index === pair.pair_index)) continue;
+              tiles.push(pair.image);
+            }
+            card.preview_tiles = tiles;
+            if (removed(card.random_cover)) card.random_cover = null;
+            card.image_count = Math.max(0, (card.image_count || 0) - delta.images);
+            card.asset_count = Math.max(0, (card.asset_count || 0) - delta.images);
+            card.livephoto_count = Math.max(0, (card.livephoto_count || 0) - delta.livephotos);
+            card.has_livephoto = card.livephoto_count > 0;
           }
         }
         this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"]);
@@ -9895,6 +9931,7 @@ function galleryApp(initialSettings = {}) {
       // Secondary maintenance statistics never hold the settings form hostage.
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       settingsAuxController = controller;
+      const writeGeneration = linkedWriteGeneration;
       const read = (url, apply) => this.api(url, { signal: controller?.signal }).then(payload => {
         if (token === settingsReadToken && !appDestroyed && this.currentView === "settings"
             && !controller?.signal.aborted) apply(payload);
@@ -9903,7 +9940,7 @@ function galleryApp(initialSettings = {}) {
         await Promise.allSettled([
           read("/api/health", health => {
             this.galleryIndexStatus = health.gallery_index || {};
-            this.applyImmichStatus(health.immich_cache);
+            this.applyImmichStatus(health.immich_cache, true, writeGeneration);
           }),
           read("/api/settings/storage-stats", result => { this.storageStats = result.stats || {}; }),
           read("/api/settings/theme", spec => { if (!this.settingsDirty()) this.applyThemeSpec(spec); }),
@@ -10407,8 +10444,9 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    applyImmichStatus(next, reloadTrash = true) {
+    applyImmichStatus(next, reloadTrash = true, generation = linkedWriteGeneration) {
       if (!next) return;
+      if (generation !== linkedWriteGeneration || folderMutationQueues.has(linkedWrites)) return;
       const changed = this.immichCache.enabled !== next.enabled;
       const recycled = this.immichCache.trash_revision !== next.trash_revision || this.immichCache.linked !== next.linked;
       if (this.immichCleanupPlan !== next.plan || !next.can_clean) this.immichCleanupPlan = null;
@@ -10924,12 +10962,13 @@ function galleryApp(initialSettings = {}) {
       const previousTaskId = this.lastTaskId;
       const previousSiteRunning = this.lastSiteRunning;
       const previousSiteTaskId = this.lastSiteTaskId;
+      const generation = linkedWriteGeneration;
       const health = await this.api("/api/health");
       if (appDestroyed) return;
       const submittedTask = submittedTaskStatusPending;
       submittedTaskStatusPending = false;
       this.pullStatus = health.status || {};
-      this.applyImmichStatus(health.immich_cache);
+      this.applyImmichStatus(health.immich_cache, true, generation);
       this.siteStatus = health.site_status || {};
       this.siteStats = health.site_stats || {};
       this.galleryIndexStatus = health.gallery_index || this.galleryIndexStatus || {};
@@ -11057,6 +11096,9 @@ function galleryApp(initialSettings = {}) {
           && !document.querySelector('.detail-shell')?.hasAttribute?.('data-layer-motion-active')
           : this.currentView === group && this.bodyLockTop === null);
       const movingAllowed = allowed();
+      const scrollTop = window.scrollY || 0;
+      const anchor = group === "gallery" && this.currentView === "gallery"
+        && this.bodyLockTop === null && scrollTop > 0 ? this.captureGalleryAnchor() : null;
       const usable = element => element.isConnected !== false && !element.classList.contains('deleted-placeholder-card');
       const before = new Map();
       if (movingAllowed) {
@@ -11069,10 +11111,20 @@ function galleryApp(initialSettings = {}) {
         if (record.group === group) record.release();
       }
       update();
-      if (!movingAllowed || !before.size) return;
+      if (group !== "gallery" && (!movingAllowed || !before.size)) return;
       this.$nextTick(() => {
-        if (cardLayoutGenerations[group] !== generation || this.currentView !== view || !allowed()
+        if (cardLayoutGenerations[group] !== generation || this.currentView !== view
             || request !== (group === 'detail' ? this.detailRequestId : this.galleryRenderToken)) return;
+        if (group === "gallery") {
+          this.observeGalleryCards();
+          // Compensate before measuring animation deltas, even with reduced motion.
+          if (anchor && this.bodyLockTop === null && Math.abs(window.scrollY - scrollTop) <= 1) {
+            const card = document.querySelector(`[data-gallery-key="${this.cssEscape(anchor.key)}"]`);
+            const delta = card && card.getBoundingClientRect().top - anchor.top;
+            if (Math.abs(delta) > 1) window.scrollBy({ top: delta, left: 0, behavior: "instant" });
+          }
+        }
+        if (!movingAllowed || !before.size || !allowed()) return;
         const moving = [];
         // Finish every geometry read before the first animation write.
         document.querySelectorAll(selector).forEach(element => {
@@ -11152,9 +11204,15 @@ function galleryApp(initialSettings = {}) {
 
     schedulePlaceholderCollapse() {
       window.clearTimeout(this.deletedGalleryTimer);
+      collapseAfterUnlock = false;
       this.deletedGalleryTimer = window.setTimeout(() => {
         this.deletedGalleryTimer = null;
-        if (this.pendingTrashFolder || this.deletePairConfirmKey || folderMutationQueues.size
+        // syncBodyLock resumes this after the last overlay finishes closing.
+        if (this.bodyLockTop !== null) {
+          collapseAfterUnlock = true;
+          return;
+        }
+        if (this.galleryScrollSettling || this.pendingTrashFolder || this.deletePairConfirmKey || folderMutationQueues.size
             || Object.keys(this.pairDeletingKeys).length) {
           this.schedulePlaceholderCollapse();
           return;
@@ -11162,7 +11220,11 @@ function galleryApp(initialSettings = {}) {
         if (!this.gallery.items?.some(item => item.__deleted_placeholder)) return;
         // One layout read and one reflow for the whole burst, after rollbacks.
         this.animateGalleryReflow(() => {
-          this.gallery = { ...this.gallery, items: this.gallery.items.filter(item => !item.__deleted_placeholder) };
+          const items = this.gallery.items.filter(item => !item.__deleted_placeholder);
+          const removedBefore = this.gallery.items.slice(0, this.galleryRenderStart).filter(item => item.__deleted_placeholder).length;
+          this.galleryRenderStart -= removedBefore;
+          this.galleryRenderEnd = Math.min(items.length, this.galleryRenderStart + this.galleryWindowSize());
+          this.gallery = { ...this.gallery, items };
         });
       }, 1500);
     },
@@ -11234,6 +11296,7 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
+        this.$nextTick(() => this.observeGalleryCards());
         this.schedulePlaceholderCollapse();
       }
     },
@@ -11262,6 +11325,7 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
+        this.$nextTick(() => this.observeGalleryCards());
         this.schedulePlaceholderCollapse();
       }
     },

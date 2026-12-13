@@ -274,7 +274,11 @@ def test_linked_pair_round_trip(sync_gallery):
     cache.submit("link", {"confirmed": True})
     pair = api.assets["ok.png"]["pair_index"]
     ids = [api.asset["id"]]
-    cache.sync.move("demo", {pair})
+    before = cache.sync.status()["trash_revision"]
+    result = cache.sync.move("demo", {pair})
+    assert result["previous_trash_revision"] == before
+    assert result["trash_revision"] == cache.sync.status()["trash_revision"] != before
+    assert result["trash_count"] == 1
     assert api.writes == [("DELETE", "/assets", {"ids": ids, "force": False})]
     assert cache.sync.items()[0]["origin"] == "ZZS"
     assert (api.album / "ok.png").is_file()
