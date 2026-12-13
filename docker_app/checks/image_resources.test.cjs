@@ -355,3 +355,28 @@ test('the actual video teardown directive cancels hover retirement and releases 
   const feed=html.match(/<video\b(?=[^>]*data-video-player)[^>]*>/)?.[0];
   assert.ok(feed?.includes('x-retire-video'),'feed players must use the tested teardown directive');
 });
+
+
+test('Immich small-tier fallback retries once visible after cooldown and stops on disposal', () => {
+  let now=0, queued=null, onReady;
+  const context = {
+    localStorage:{getItem:()=> 'sharp'}, navigator:{}, Date:{now:()=>now},
+    document:{hidden:false,addEventListener(){}},
+    window:{addEventListener(){},performance:{getEntriesByName:()=>[{serverTiming:[{name:'zzs-preview-fallback'}]}]}},
+    setTimeout(fn){queued=fn;return 1;},clearTimeout(){queued=null;},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../app/static/immich-images.js'),'utf8'),context);
+  const sources=[];
+  const img={classList:{contains:()=>false},dataset:{},style:{removeProperty(){}},
+    addEventListener(_, fn){onReady=fn;},removeEventListener(){},getAttribute:()=>sources.at(-1)};
+  const binding=context.window.immichImages.attach(img,{setSource:url=>sources.push(url)});
+  binding.setSource('/api/gallery/immich/8');
+  onReady();
+  assert.equal(sources.at(-1),'/api/gallery/immich/8?size=preview');
+  now=22000;
+  queued();
+  assert.equal(sources.at(-1),'/api/gallery/immich/8?size=preview&retry=1');
+  onReady();
+  binding.dispose();
+  assert.equal(queued,null);
+});

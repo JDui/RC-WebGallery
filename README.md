@@ -83,19 +83,19 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.30 新增 Rust 缩略图头部检查和订阅新增后自动请求 Immich 扫描，改进实况自动播放、瀑布流滚动、连续删除与预览图重试。v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
-docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.29-amd64 .
+docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:12.30-amd64 .
 mkdir -p dist
-docker save -o dist/zzs-bili-gallery_v12.29_amd64.tar zzs-bili-gallery:12.29-amd64
+docker save -o dist/zzs-bili-gallery_v12.30_amd64.tar zzs-bili-gallery:12.30-amd64
 ~~~
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.29_amd64.tar
-docker image inspect zzs-bili-gallery:12.29-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.30_amd64.tar
+docker image inspect zzs-bili-gallery:12.30-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -123,7 +123,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.29_amd64.tar
+docker load -i zzs-bili-gallery_v12.30_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -183,7 +183,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.29-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.30-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -193,7 +193,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.29"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.29-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.29_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.30"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.30-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.30_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -213,7 +213,7 @@ Immich 按路径收录文件。保留 `/zzs/sites`、`/zzs/images` 和实况目�
 
 1. 展开 **连接设置**，填写 ZZS 可访问的服务器地址（例如 `http://immich-server:2283`，可省略 `/api`）和外部库所有者的 API 密钥。缓存引用需要 `asset.read`、`asset.view`。
 2. 点击 **自动识别并保存**。ZZS 会从图库和站点原文件中抽样，通过 [Immich 的媒体搜索接口](https://github.com/immich-app/immich/blob/main/server/src/controllers/search.controller.ts) 核对相对路径、媒体类型和可用的文件大小，自动确定外部库及挂载路径。只有一个匹配位置时直接保存，有多个时点选对应位置。无需修改 Compose 或重启。
-3. 勾选“我确认项目图库已接入 Immich”，点击“检测并启用”。ZZS 会核对库、路径和媒体类型，识别普通站点硬链接、实况配对和小红书视频封面。至少匹配一项且试读成功才切换。查看匹配数和总数，未覆盖的图片暂时显示原图，视频可使用已有封面。首次全量匹配，之后约每 5 分钟按 Immich 的更新时间增量同步。新增文件要等 Immich 扫描入库。手动“重新检测”和卸载缩略图前仍会核对全库，设置页匹配数和可清理量以最近一次全量检测为准。
+3. 勾选“我确认项目图库已接入 Immich”，点击“检测并启用”。ZZS 会核对库、路径和媒体类型，识别普通站点硬链接、实况配对和小红书视频封面。至少匹配一项且试读成功才切换。查看匹配数和总数，未覆盖的图片暂时显示原图，视频可使用已有封面。首次全量匹配，之后约每 5 分钟按 Immich 的更新时间增量同步。订阅新增媒体时，ZZS 会合并请求[扫描已绑定的外部库](https://github.com/immich-app/immich/blob/main/server/src/controllers/library.controller.ts)。这一步需要管理员密钥具备 `library.update` 权限。扫描由 Immich 异步执行。ZZS 在提交后约 15、60、180 秒补查增量，随后沿用常规同步。未启用缓存或没有新增时不请求扫描。手动“重新检测”和卸载缩略图前仍会核对全库，设置页匹配数和可清理量以最近一次全量检测为准。
 4. 需要释放空间时，核对文件数和估算大小，点击“卸载本地缩略图”并再次确认。后台重新比对两边的索引，逐个下载并解码对应的 Immich 缩略图，只删除仍匹配、未变化的 ZZS `.thumbs` WebP 文件。无法读取、未匹配或受保护的文件保留。任务中断前已删除的文件不会自动恢复，可重新检测后继续。原图、视频、封面、实况配对、订阅图标和 Immich 资产均保留。
 
 如果识别失败，先确认 ZZS 有原文件且 Immich 已扫描这些文件，然后重试。也可在 **高级设置 → 手动指定图库** 中填写外部库 UUID 和挂载路径（Immich 容器中对应 ZZS `data` 的绝对路径）。手动列出外部库才需要[管理员的 `library.read` 权限](https://github.com/immich-app/immich/blob/main/server/src/controllers/library.controller.ts)。没有唯一匹配时，ZZS 会保留原配置。
@@ -260,6 +260,10 @@ Linux 镜像使用 Rust 管理主进程的空闲堆页和 Immich 下载缓冲区
 Immich 下载按单个缩略图最多 8 MiB、预览图最多 16 MiB 预留缓冲区。合计预算通常为 48 MiB，主进程匿名内存达到 160 MiB 时收紧至 24 MiB，低于 128 MiB 后恢复。正在下载的图片可以继续完成。预算仅覆盖下载中的压缩图片，进程和容器的总占用还包括其他数据。
 
 `/api/health` 的 `main_memory` 报告后端、主进程常驻内存、匿名内存、历史峰值、下载预算、最近回收方式和回收前后读数，容量单位为 KiB。可读取容器 cgroup 时还会分别报告容器总量、匿名内存和文件缓存。缺少原生库的本地开发环境沿用 Python 空闲回收。
+
+## 浏览性能
+
+浏览常规 JPEG、WebP 缩略图时，Rust 直接检查压缩数据的格式、尺寸和边界。其他格式和不支持的头部使用 Pillow。检测启用和清理前仍需完整解码。前端优先加载屏内图片，临时降级的预览图会在服务端冷却期结束后尝试恢复。贴文详情默认静音播放首个可见实况，播放模式设为“不播放”时跳过。
 
 ## 手机浏览
 

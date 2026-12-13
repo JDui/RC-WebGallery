@@ -434,6 +434,8 @@ class SiteSyncManager:
                 self.dedupe_post_images(post["id"])
                 self.db.update_site_post_counts(post["id"])
                 mirrored = self._mirror_post_to_gallery(source, self.db.get_site_post(post["id"]) or post, parsed)
+                if saved_files and mirrored and getattr(self.storage, "uses_immich", False):
+                    self.storage.immich_cache.sync.media_added()
                 self._record_added_item(
                     counters,
                     source,

@@ -43,7 +43,11 @@
       while (inflight < 6 && waiting.length) {
         // Gallery loading must not occupy the slot needed by an explicit open
         // or swipe. Keep the total decode budget at six, with five passive jobs.
-        const index = waiting.findIndex(job => job.priority || passiveInflight < 5);
+        let index = waiting.findIndex(job => job.priority);
+        if (index < 0 && passiveInflight < 5) {
+          index = waiting.findIndex(job => job.visible);
+          if (index < 0 && waiting.length) index = 0;
+        }
         if (index < 0) break;
         const [job] = waiting.splice(index, 1);
         if (!job.cancelled) job.start();
@@ -97,9 +101,15 @@
       jobs.add(job);
       if (priority) waiting.unshift(job); else waiting.push(job);
       pump();
-      return {promise, cancel: () => finish(false)};
+      return {promise, cancel: () => finish(false), setVisible(value) {
+        job.visible = value;
+        if (started && !settled && !priority) image.fetchPriority = value ? "high" : "auto";
+      }};
     }
     const controllers = new Map();
+    const viewport = env.IntersectionObserver ? new env.IntersectionObserver(entries => {
+      for (const entry of entries) controllers.get(entry.target)?.prioritize(entry.isIntersecting);
+    }) : null;
     const exposure = env.IntersectionObserver ? new env.IntersectionObserver(entries => {
       for (const entry of entries) controllers.get(entry.target)?.setVisible(entry.isIntersecting);
     }, {rootMargin: env.matchMedia?.("(max-width: 760px)").matches ? "60% 0px" : "100% 0px", threshold: 0}) : null;
@@ -107,7 +117,24 @@
       let latest = "", committed = "", failed = "", epoch = 0, disposed = false, suspended = false, committing = false;
       let loading = false, pending = null, old = null, animation = null, finishTimer = null;
       let decodeCancel = null;
-      let visible = true, pageHidden = false;
+      let visible = true, pageHidden = false, onScreen = false;
+      let retryTimer = null, attempts = 0;
+      function clearRetry() {
+        if (retryTimer !== null) env.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      function failedSource(url) {
+        failed = url;
+        if (url !== latest) { loadLatest(); return; }
+        if (!env.immichImages?.managed?.(url) || attempts >= 2 || suspended || disposed) return;
+        clearRetry();
+        retryTimer = env.setTimeout(() => {
+          retryTimer = null;
+          if (url !== latest || suspended || disposed) return;
+          failed = "";
+          loadLatest();
+        }, ++attempts === 1 ? 650 : 2500);
+      }
       image.setAttribute("data-progressive-image", "1");
       function decodeForCommit(target) {
         if (typeof target.decode !== "function") return Promise.resolve();
@@ -148,12 +175,13 @@
         const token = ++epoch;
         const url = latest;
         const task = pending = preload(url);
+        task.setVisible?.(onScreen);
         const candidate = await task.promise;
         if (pending === task) pending = null;
         if (disposed || token !== epoch || suspended) { if (candidate) retire(candidate); return; }
         if (!candidate) {
           loading = false;
-          failed = url;
+          failedSource(url);
           // A failed replacement must leave a usable previous image in place.
           if (!committed && env.CustomEvent) image.dispatchEvent(new env.CustomEvent("progressive-error"));
           return;
@@ -178,7 +206,7 @@
           try { await decodeForCommit(snapshot); }
           catch (_) {
             retire(snapshot); retire(candidate);
-            if (!disposed && token === epoch) { loading = false; failed = url; }
+            if (!disposed && token === epoch) { loading = false; failedSource(url); }
             return;
           }
         }
@@ -197,14 +225,15 @@
           retire(candidate);
           if (disposed || token !== epoch) return;
           if (previous) image.src = previous; else image.removeAttribute("src");
-          failed = url;
           loading = false;
+          failedSource(url);
           finishFade();
           return;
         }
         retire(candidate);
         if (disposed || token !== epoch || suspended) return;
         committed = url;
+        attempts = 0;
         loading = false;
         image.dataset.progressiveReady = "1";
         if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-ready"));
@@ -232,6 +261,7 @@
         setSource(value) {
           const url = String(value || "");
           if (disposed || latest === url) return;
+          clearRetry(); attempts = 0;
           latest = url;
           failed = "";
           if (!url || (!animation && !committing)) {
@@ -247,14 +277,23 @@
             } else loadLatest();
           }
         },
+        prioritize(value) {
+          onScreen = value;
+          pending?.setVisible?.(value);
+        },
         setVisible(value) {
           visible = value;
           controller.suspend(pageHidden, !visible);
         },
         suspend(value, release = !visible) {
           pageHidden = value;
+          const wasSuspended = suspended;
           suspended = value || !visible;
+          if (wasSuspended && !suspended && env.immichImages?.managed?.(failed)) {
+            failed = ""; attempts = 0;
+          }
           if (suspended) {
+            clearRetry();
             ++epoch;
             pending?.cancel(); pending = null; loading = false;
             decodeCancel?.();
@@ -274,6 +313,7 @@
         dispose() {
           if (disposed) return;
           disposed = true;
+          clearRetry();
           ++epoch;
           pending?.cancel(); pending = null;
           decodeCancel?.();
@@ -282,6 +322,7 @@
           clearImage(image);
           image.removeAttribute("data-progressive-image");
           delete image.dataset.progressiveReady;
+          viewport?.unobserve(image);
           exposure?.unobserve(image);
           controllers.delete(image);
           active.delete(controller);
@@ -291,6 +332,7 @@
       controllers.set(image, controller);
       if (exposure && (image.loading === "lazy" || image.closest?.(".gallery-item-card, .detail-card"))) {
         controller.setVisible(false);
+        viewport?.observe(image);
         exposure.observe(image);
       }
       return controller;
@@ -300,6 +342,7 @@
       for (const controller of active) controller.dispose();
       for (const job of [...jobs]) job.cancel();
       warmTasks.clear();
+      viewport?.disconnect();
       exposure?.disconnect();
       flush();
     }

@@ -1,5 +1,6 @@
 //! Main process only. Python retains ownership of managed objects. We control
 //! glibc's free pages and admission to compressed Immich download buffers.
+mod thumbnail;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;

@@ -28,6 +28,8 @@ class SchedulerService:
         self.scheduler.remove_all_jobs()
         cache = getattr(getattr(self.pull_manager, "storage", None), "immich_cache", None)
         if cache:
+            self.scheduler.add_job(cache.sync.scan_tick, IntervalTrigger(seconds=5),
+                                   id="immich-library-scan", replace_existing=True, max_instances=1, coalesce=True)
             self.scheduler.add_job(cache.sync.tick, IntervalTrigger(seconds=60),
                                    next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
                                    id="immich-delta", replace_existing=True, max_instances=1, coalesce=True)

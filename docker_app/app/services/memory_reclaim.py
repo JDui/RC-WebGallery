@@ -64,6 +64,10 @@ def _load_native():
         ):
             fn = getattr(lib, name)
             fn.argtypes, fn.restype = args, result
+        # Older installed libraries still provide heap management.
+        if hasattr(lib, "zzs_thumbnail_kind"):
+            lib.zzs_thumbnail_kind.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
+            lib.zzs_thumbnail_kind.restype = byte
         return lib
     except (OSError, AttributeError):
         log.info("Native heap manager unavailable, using idle-only reclaim")
@@ -113,6 +117,12 @@ class IdleReclaimer:
             with self._buffers:
                 native.zzs_release(kib)
                 self._buffers.notify_all()
+
+    def thumbnail_mime(self, data):
+        check = getattr(self._native, "zzs_thumbnail_kind", None)
+        if not check:
+            return None
+        return {1: "image/jpeg", 2: "image/webp"}.get(check(data, len(data)))
 
     def snapshot(self):
         if self._native is not None:

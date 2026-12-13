@@ -1656,10 +1656,13 @@ body[data-intranet-access="local"] .intranet-current-status { color: #167b61; }
     .workspace .gallery-sort-controls .random-refresh-button { min-height: 30px; padding: 4px 8px; font-size: 11px; white-space: nowrap; }
     .workspace .gallery-toolbar > .secondary-button { flex: 0 0 auto; width: auto; min-height: 30px; padding: 4px 8px; font-size: 11px; }
     .gallery-stage .gallery-page { gap: 8px; align-items: start; }
-    /* Keep normal rows until every card has a measured span, including appended cards.
-       This also provides a safe layout when ResizeObserver is unavailable. */
-    .gallery-stage .gallery-page:not(:has(> .gallery-item-card:not([data-masonry-measured]))) { grid-auto-rows: 4px; }
-    .gallery-stage .gallery-page:has(> .gallery-item-card:not([data-masonry-measured])) > .gallery-item-card { grid-row-end: auto !important; }
+    /* New cards must not invalidate the measured spans of the entire window.
+       Without ResizeObserver none get a measurement, so normal rows still work. */
+    .gallery-stage .gallery-page:has(> .gallery-item-card[data-masonry-measured]) { grid-auto-rows:4px; }
+    .gallery-stage .gallery-page:has(> .gallery-item-card[data-masonry-measured]) > .gallery-item-card:not([data-masonry-measured]) {
+        grid-row-end:span 26;
+    }
+    .gallery-stage .gallery-virtual-page { overflow-anchor:none; }
     .gallery-page .photo-card { content-visibility: visible; contain-intrinsic-size: none; border-radius: 10px; }
     .gallery-page .photo-visual:not(.asset-visual) { min-height: 0; aspect-ratio: auto; height: auto; }
     .gallery-page .photo-collage { padding: 0; gap: 0; height: auto; }

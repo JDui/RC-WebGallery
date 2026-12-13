@@ -194,13 +194,12 @@ test('placeholder collapse waits until the next delete confirmation has ended', 
   const { state, timers } = setup();
   state.beginGalleryDeletion('post', 1);
   state.removePairFromGallery('post', 1, { placeholder: true });
-  const key = state.pairPlaceholderKey('post', 1);
   state.askDeletePair('post', 2);
-  timers.get(state.deletedGalleryTimers[key])();
+  timers.get(state.deletedGalleryTimer)();
   assert.ok(state.gallery.items.some(item => item.__deleted_placeholder));
   state.cancelDeleteViewerPair();
   state.animateGalleryReflow = update => update();
-  timers.get(state.deletedGalleryTimers[key])();
+  timers.get(state.deletedGalleryTimer)();
   assert.equal(state.gallery.items.some(item => item.__deleted_placeholder), false);
 });
 
@@ -214,4 +213,20 @@ test('explicit navigation still finishes when an earlier deletion completes duri
   await refresh;
   assert.deepEqual(liveKeys(state), ['other']);
   assert.equal(state.galleryFetching, false);
+});
+
+
+test('linked deletes queue across posts and keep the confirmed recycle mode', async () => {
+  const {state} = setup();
+  state.immichCache = {linked:true};
+  let finish;
+  const events = [];
+  const first = state.runFolderMutation('a', () => new Promise(resolve => {finish = resolve;}));
+  const second = state.runFolderMutation('b', linked => events.push(linked));
+  state.immichCache.linked = false;
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(events, []);
+  finish();
+  await Promise.all([first, second]);
+  assert.deepEqual(events, [true]);
 });

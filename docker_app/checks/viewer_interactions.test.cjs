@@ -745,3 +745,30 @@ test('an old viewer exit preserves the source and sequence of a newer reopen tha
   assert.equal(state.viewerSource,'gallery');assert.equal(origins.length,1,'retain the actual click origin captured before decoding');
   assert.equal(entries.at(-1).origin.id,origins[0].id);
 });
+
+
+test('opening a post plays only its first visible motion and respects pause and navigation', () => {
+  let pending;
+  const state = app({window:{innerHeight:844, setTimeout(fn){pending=fn;return 1;},clearTimeout(){pending=null;}},
+    document:{hidden:false}});
+  const cards = [-550,30,350].map(top => ({
+    top, getBoundingClientRect:()=>({height:260,top,bottom:top+260}),
+    querySelector:()=>({dataset:{src:'motion.mp4'}}),
+  }));
+  state.detail={open:true,pairs:[{livephoto:{url:'motion.mp4'}}]};
+  state.$refs={detailShell:{getBoundingClientRect:()=>({top:0,bottom:844}),querySelectorAll:()=>cards}};
+  const played=[];
+  state.loadHoverPreview=card=>played.push(card.top);
+  state.playbackMode='once';
+  state.scheduleDetailAutoplay();
+  pending();
+  assert.deepEqual(played,[30]);
+  state.scheduleDetailAutoplay();
+  state.detailRequestId++;
+  pending();
+  assert.deepEqual(played,[30]);
+  pending=null;
+  state.playbackMode='pause';
+  state.scheduleDetailAutoplay();
+  assert.equal(pending,null);
+});

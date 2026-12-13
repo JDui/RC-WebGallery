@@ -8,7 +8,7 @@
     const value = localStorage.getItem(key);
     if (modes.includes(value)) mode = value;
   } catch {}
-  const managed = url => typeof url === "string" && /^\/api\/gallery\/immich\/[0-9]+(?:\?size=preview)?$/.test(url);
+  const managed = url => typeof url === "string" && /^\/api\/gallery\/immich\/[0-9]+(?:\?size=preview(?:&retry=[12])?)?$/.test(url);
   const small = url => managed(url) ? url.split("?")[0] : url;
   const large = url => managed(url) ? small(url) + "?size=preview" : url;
   const economical = () => mode === "save" || (mode === "auto" && navigator.connection?.saveData);
@@ -16,15 +16,21 @@
   const inView = new Set();
   let timer = 0;
   let moving = false;
+  let promotionTimer = 0;
   function settle() {
     moving = false;
+    clearTimeout(promotionTimer);
+    promotionTimer = 0;
     if (!document.hidden) for (const item of inView) item.update();
   }
   function scrolling() {
     if (!inView.size) return;
     moving = true;
     clearTimeout(timer);
-    timer = setTimeout(settle, 200);
+    timer = setTimeout(settle, 110);
+    // During long, slow scrolls the trailing timer never runs. Re-evaluate
+    // only tiles still visible after half a second, not each transient tile.
+    if (!promotionTimer) promotionTimer = setTimeout(settle, 500);
   }
   const exposure = typeof IntersectionObserver === "function" && new IntersectionObserver(entries => {
     for (const entry of entries) {
@@ -44,6 +50,7 @@
   });
   function attach(img, controller) {
     let base = "", current = "", thumbWidth = 0, thumbHeight = 0;
+    let retryAt = 0, retryTimer = 0, retries = 0;
     const detail = img.classList.contains("detail-preview-image");
     const item = { update };
     function update() {
@@ -56,7 +63,15 @@
           }
         } catch {} // Malformed or missing hashes never block the real image.
       }
-      if (moving || detail || current === large(base) || economical()) return;
+      if (moving || economical()) return;
+      // A successful HTTP response may be a temporary small fallback. Keep its
+      // pixels visible and try preview again only after the server cooldown.
+      if (retryAt && Date.now() >= retryAt && current === large(base)) {
+        retryAt = 0;
+        controller.setSource(current + "&retry=" + (++retries));
+        return;
+      }
+      if (detail || current === large(base)) return;
       const dpr = window.devicePixelRatio || 1;
       if (mode === "sharp" || mode === "original" || (thumbWidth && thumbHeight &&
           Math.max(img.clientWidth * dpr / thumbWidth, img.clientHeight * dpr / thumbHeight) > 1.08)) {
@@ -67,19 +82,31 @@
     function loaded() {
       if (!base) return;
       img.style.removeProperty("background-image");
-      if (img.getAttribute("src") === base) {
+      const src = img.getAttribute("src");
+      if (current === large(base) && src?.startsWith(current) && retries < 2) {
+        const entries = window.performance?.getEntriesByName?.(img.src, "resource") || [];
+        if (entries.at(-1)?.serverTiming?.some(metric => metric.name === "zzs-preview-fallback")) {
+          clearTimeout(retryTimer);
+          retryAt = Date.now() + 21000;
+          retryTimer = setTimeout(update, 21050);
+        }
+      }
+      if (src === base) {
         thumbWidth = img.naturalWidth;
         thumbHeight = img.naturalHeight;
         update();
       }
     }
     function start() {
+      clearTimeout(retryTimer);
+      retryAt = retries = 0;
       current = detail && !economical() ? large(base) : base;
       controller.setSource(current);
       update();
     }
     function detach() {
       if (!base) return;
+      clearTimeout(retryTimer);
       exposure?.unobserve?.(img);
       sizing?.unobserve?.(img);
       cards.delete(img);

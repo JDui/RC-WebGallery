@@ -1,5 +1,9 @@
-# UI-only patch. The v12.28 base supplies the browser and both Rust components.
-# docker save includes the base layers for standalone import.
-ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.28-amd64
+# Reuse the unchanged browser and Immich streaming worker from v12.29.
+ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.29-amd64
+FROM rust:1.96-bookworm AS heap-manager
+COPY docker_app/rust/heap-manager/src/ /build/
+RUN rustc --edition=2021 --crate-type cdylib -C opt-level=3 -C panic=abort -C strip=symbols /build/lib.rs -o /build/libzzs_heap.so
+
 FROM ${PATCH_BASE_IMAGE}
+COPY --from=heap-manager /build/libzzs_heap.so /opt/zzs/bin/libzzs_heap.so
 COPY docker_app /opt/zzs/docker_app

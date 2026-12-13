@@ -89,6 +89,7 @@ def test_preview_fallback_and_per_asset_cooldown(gallery):
         response = cache.thumbnail(1, size="preview")
         assert response.body == image
         assert response.headers["cache-control"] == "private, max-age=20"
+        assert response.headers["server-timing"] == "zzs-preview-fallback"
     for _ in range(2):
         assert cache.thumbnail(2, size="preview").headers["location"] == "/storage/data/images/demo/broken.png"
     assert [call.kwargs["params"]["size"] for call in client.get.call_args_list] == [
@@ -540,3 +541,49 @@ def test_active_trim_does_not_collect_python_objects(monkeypatch):
     native.zzs_plan.assert_called_once_with(180 * 1024, False)
     native.zzs_trim.assert_called_once_with(1)
     collect.assert_not_called()
+
+
+def test_scan_coalesces_restarts_and_follows_up_only_for_the_bound_library(gallery, monkeypatch):
+    from app.services.immich_sync import ImmichSync
+
+    cache, _, client, _ = gallery
+    cache.manager.data_upgrade = None
+    cache.sync.media_added()
+    assert not cache.sync.status()["scan_pending"]
+    cache.submit("enable", {"confirmed": True})
+    client.post.reset_mock()
+    cache.sync.media_added()
+    cache.sync.media_added()
+    cache.sync.scan_tick()
+    client.post.assert_not_called()
+    cache.sync = ImmichSync(cache)
+    cache.sync.scan_tick()
+    assert not cache.sync.status()["scan_pending"]
+    client.post.assert_called_once_with(f"{cache.base}/libraries/{cache.library}/scan",
+                                        timeout=(3, 8), allow_redirects=False)
+    delta = Mock()
+    monkeypatch.setattr(cache.sync, "_delta", delta)
+    cache.sync._followups[0] = (cache.source, 0)
+    cache.sync.scan_tick()
+    delta.assert_called_once()
+    client.post.assert_called_once()
+
+
+def test_scan_failure_is_pending_and_changed_library_is_never_scanned(gallery):
+    cache, _, client, _ = gallery
+    cache.manager.data_upgrade = None
+    cache.submit("enable", {"confirmed": True})
+    client.post.reset_mock()
+    client.post.return_value = nullcontext(Mock(status_code=403))
+    cache.sync.media_added()
+    cache.sync._scan_due = 0
+    cache.sync.scan_tick()
+    assert cache.sync.status()["scan_pending"]
+    assert "403" in cache.sync.scan_error
+    cache.sync.scan_tick()
+    client.post.assert_called_once()
+    cache.state["source"] = []
+    cache.sync._scan_due = 0
+    cache.sync.scan_tick()
+    client.post.assert_called_once()
+    assert not cache.sync.status()["scan_pending"]

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-12' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-13' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
@@ -1086,7 +1086,7 @@
                     </article>
 
                     <article class="settings-card immich-cache-card" x-show="settingsGroup === 'media'" data-settings-group="media">
-                        <h4 class="heading-with-help">引用 Immich 缓存<button type="button" class="help-button" aria-label="引用 Immich 缓存说明" data-tooltip="先将 ZZS 的 data 目录接入 Immich 外部库并完成扫描。只需填写服务器地址和 API 密钥，自动识别并保存后勾选确认。首次检测全量匹配，之后约每 5 分钟同步变更。开启回收站后约每分钟同步。重新检测和卸载前会核对全库。ZZS 停止生成图库缩略图，未命中时使用原图或已有视频封面。关闭后自动补建本地缩略图。">?</button>
+                        <h4 class="heading-with-help">引用 Immich 缓存<button type="button" class="help-button" aria-label="引用 Immich 缓存说明" data-tooltip="先将 ZZS 的 data 目录接入 Immich 外部库并完成扫描。只需填写服务器地址和 API 密钥，自动识别并保存后勾选确认。首次检测全量匹配，之后约每 5 分钟同步变更。订阅有新增时合并请求扫描已绑定的外部库，需要管理员密钥具备 library.update 权限。开启回收站后约每分钟同步。重新检测和卸载前会核对全库。ZZS 停止生成图库缩略图，未命中时使用原图或已有视频封面。关闭后自动补建本地缩略图。">?</button>
                             <span class="inline-tag" x-text="immichCache.enabled ? '已启用' : '未启用'"></span>
                         </h4>
                         <div class="immich-connection" :class="{ unconfigured: !immichCache.configured && !immichCache.enabled }">
@@ -1185,6 +1185,8 @@
                             <label class="toggle-row" x-show="!immichCache.linked"><input type="checkbox" x-model="immichLinkConfirmed" :disabled="!!immichTaskMessage()"> 我确认两端同步删除和恢复</label>
                             <div class="immich-results" aria-live="polite">
                                 <p x-show="immichCache.linked" x-text="`已联动 · 保留 ${immichCache.days || '—'} 天 · 回收站 ${immichCache.trash_count || 0} 组`"></p>
+                                <p x-show="immichCache.scan_pending || immichCache.scan_sent" x-text="immichCache.scan_pending ? '已排队刷新 Immich 外部库' : '最近已请求外部库扫描 ' + immichCache.scan_sent"></p>
+                                <p class="immich-error" role="alert" x-show="immichCache.scan_error" x-text="immichCache.scan_error"></p>
                                 <p x-show="immichCache.last_sync" x-text="`最近增量同步 ${immichCache.last_sync}`"></p>
                                 <p class="immich-error" x-show="immichCache.sync_error" x-text="immichCache.sync_error"></p>
                             </div>

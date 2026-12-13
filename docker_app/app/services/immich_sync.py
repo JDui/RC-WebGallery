@@ -5,6 +5,8 @@ from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import re
+import json
+import threading
 import sqlite3
 import time
 from uuid import UUID, uuid4
@@ -21,6 +23,103 @@ class ImmichSync:
         self.last = None
         self.revision = ""
         self.next_check = 0
+        self._scan_lock = threading.Lock()
+        self._scan_due = 0
+        self._followups = []
+        self._scan_started = None
+        self.scan_error = ""
+        self.scan_sent = None
+        self._scan_file = cache.path.with_name("immich-scan-pending.json")
+        self._pending = self._scan_file.is_file()
+
+    def media_added(self):
+        """Coalesce committed downloads, keeping a source-bound outbox across restarts."""
+        cache = self.cache
+        if not cache.enabled or cache.source != cache.state.get("source"):
+            return
+        with self._scan_lock:
+            now = time.monotonic()
+            if self._scan_started is None:
+                self._scan_started = now
+            self._scan_due = min(now + 4, self._scan_started + 60)
+            if self._pending and getattr(self, "_scan_source", None) == cache.source:
+                return
+            self._scan_source = cache.source
+            self._pending = True
+            try:
+                tmp = self._scan_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self._scan_source), encoding="utf8")
+                tmp.replace(self._scan_file)
+            except OSError:
+                self.scan_error = "扫描任务暂存失败，将在本次运行内重试"
+
+    def dispatch_scan(self):
+        cache = self.cache
+        if not self._pending or time.monotonic() < self._scan_due or not cache.enabled:
+            return
+        if getattr(getattr(cache.manager, "data_upgrade", None), "blocked", False):
+            return
+        if not cache.lock.acquire(blocking=False):
+            return
+        try:
+            with self._scan_lock:
+                if not self._pending or time.monotonic() < self._scan_due:
+                    return
+                source = getattr(self, "_scan_source", None)
+                if not source:
+                    source = json.loads(self._scan_file.read_text(encoding="utf8"))
+                if source != cache.source or source != cache.state.get("source"):
+                    self._scan_file.unlink(missing_ok=True)
+                    self._pending = False
+                    self._scan_started = None
+                    return
+                # A new download during the HTTP call must schedule another scan.
+                self._pending = False
+                self._scan_started = None
+            with cache._client() as client:
+                with client.post(f"{cache.base}/libraries/{UUID(cache.library)}/scan",
+                                 timeout=(3, 8), allow_redirects=False) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise ImmichError(f"Immich 外部库扫描失败（HTTP {response.status_code}），请检查管理员密钥和 library.update 权限")
+            with self._scan_lock:
+                if not self._pending:
+                    self._scan_file.unlink(missing_ok=True)
+                self.scan_sent = now_iso()
+                self.scan_error = ""
+                self._followups = [(source, time.monotonic() + delay) for delay in (15, 60, 180)]
+        except Exception as exc:
+            with self._scan_lock:
+                self._pending = True
+                self._scan_due = time.monotonic() + 120
+                self.scan_error = str(exc) if isinstance(exc, ImmichError) else "Immich 扫描请求未完成，将自动重试"
+        finally:
+            cache.lock.release()
+
+    def scan_tick(self):
+        if getattr(getattr(self.cache.manager, "data_upgrade", None), "blocked", False):
+            return
+        self.dispatch_scan()
+        # Immich acknowledges the queue, not completion. Read just the delta
+        # after import without repeatedly walking the entire recycle bin.
+        if not self._followups or time.monotonic() < self._followups[0][1]:
+            return
+        cache = self.cache
+        if not cache.lock.acquire(blocking=False):
+            return
+        try:
+            source, _ = self._followups.pop(0)
+            if not cache.enabled or source != cache.source or source != cache.state.get("source"):
+                self._followups.clear()
+                return
+            started = datetime.now(timezone.utc)
+            with closing(sqlite3.connect(cache.path)) as conn, cache._client() as client:
+                self._delta(conn, client, started)
+                cache._save(conn, {**cache.state, "cursor": started.isoformat()})
+            self.scan_error = ""
+        except Exception:
+            self.scan_error = "扫描已提交，增量索引暂未同步，将继续自动同步"
+        finally:
+            cache.lock.release()
 
     @property
     def db(self):
@@ -36,7 +135,8 @@ class ImmichSync:
                     or asset.get("visibility") in ("locked", "hidden"))
 
     def status(self):
-        return {"linked": self.enabled, "sync_error": self.error, "last_sync": self.last,
+        return {"scan_pending": self._pending, "scan_error": self.scan_error, "scan_sent": self.scan_sent,
+                "linked": self.enabled, "sync_error": self.error, "last_sync": self.last,
                 "trash_revision": self.revision, "trash_count": getattr(self, "count", 0)}
 
     def submit(self, action, payload):
@@ -324,7 +424,7 @@ class ImmichSync:
 
     @contextmanager
     def _mutation(self):
-        if not self.cache.lock.acquire(timeout=3):
+        if not self.cache.lock.acquire(timeout=30):
             raise ImmichError("正在处理 Immich 任务，请稍后重试")
         try:
             yield
@@ -350,7 +450,17 @@ class ImmichSync:
                 if {(a["id"], a["rel_path"]) for a in current} != {(a["id"], a["rel_path"]) for a in visible}:
                     raise ImmichError("操作期间贴文已变化，请刷新后重新确认")
                 self._request(client, "DELETE", "/assets", data={"ids": ids, "force": False})
-                if any(not self._asset(client, remote)["isTrashed"] for remote in ids):
+                # Never resubmit DELETE. Retry only the read of a not-yet-
+                # confirmed asset when Immich is still reflecting the move.
+                pending = ids
+                for delay in (0, 0.12, 0.35):
+                    if delay:
+                        time.sleep(delay)
+                    pending = [remote for remote in pending if not self._asset(client, remote)["isTrashed"]]
+                    if not pending:
+                        break
+                if pending:
+                    self.next_check = 0
                     raise ImmichError("Immich 尚未确认移入，请同步回收站后再核对")
                 self._apply(targets)
             return {"ok": True, "message": "已移入 Immich 回收站", "linked": True,

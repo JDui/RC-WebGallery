@@ -2567,6 +2567,8 @@ class PullManager:
                             reason=reason,
                         )
                         continue
+                    if saved_files and getattr(self.storage, "uses_immich", False):
+                        self.storage.immich_cache.sync.media_added()
                     stats["saved_files"] += saved_files
                     stats["downloaded_candidates"] += 1
                     self._record_added_item(stats, candidate, saved_files, existing_folder is None)

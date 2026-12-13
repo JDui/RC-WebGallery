@@ -220,6 +220,8 @@ function galleryApp(initialSettings = {}) {
   let videoFeedFetchController = null;
   const viewerSequenceCursors = new WeakMap();
   const folderMutationQueues = new Map();
+  const linkedWrites = Symbol("Immich trash writes");
+  let detailAutoPlayTimer = null;
   let webkitFullscreenVideo = null;
   let fullscreenOverlayExitPromise = null;
   let sourcePreviewRequestToken = 0;
@@ -330,6 +332,7 @@ function galleryApp(initialSettings = {}) {
     galleryRenderStart: 0,
     galleryRenderEnd: 0,
     galleryEstimatedPageHeight: 980,
+    galleryTopPixels: null,
     galleryWindowShiftRaf: null,
     galleryWindowShiftLock: false,
     galleryWindowPageCount: 3,
@@ -736,7 +739,7 @@ function galleryApp(initialSettings = {}) {
     bodyLockTop: null,
     bodyLockPaddingRight: "",
     bodyLockStyles: null,
-    deletedGalleryTimers: {},
+    deletedGalleryTimer: null,
     galleryReflowTimer: null,
     lazyLoaded: {
       duplicates: false,
@@ -887,8 +890,8 @@ function galleryApp(initialSettings = {}) {
         if (key.endsWith("Timer")) { window.clearTimeout(this[key]); this[key] = null; }
         if (key.endsWith("Raf")) { window.cancelAnimationFrame?.(this[key]); this[key] = null; }
       }
-      Object.values(this.deletedGalleryTimers).forEach(timer => window.clearTimeout(timer));
-      this.deletedGalleryTimers = {};
+      window.clearTimeout(this.deletedGalleryTimer);
+      this.deletedGalleryTimer = null;
     },
 
     async init() {
@@ -946,7 +949,7 @@ function galleryApp(initialSettings = {}) {
 
     setInteracting(duration = 320) {
       this.interactionActive = true;
-      document.documentElement.classList.add("is-interacting");
+      if (!this.interactionTimer) document.documentElement.classList.add("is-interacting");
       if (this.interactionTimer) {
         window.clearTimeout(this.interactionTimer);
       }
@@ -1168,7 +1171,8 @@ function galleryApp(initialSettings = {}) {
       const end = Math.min(items.length, Math.max(start, this.galleryRenderEnd || this.galleryWindowSize()));
       const pagesBefore = start / pageSize;
       const pagesAfter = Math.max(0, items.length - end) / pageSize;
-      const height = (position === "top" ? pagesBefore : pagesAfter) * Math.max(320, this.galleryEstimatedPageHeight || 980);
+      const estimate = Math.max(320, this.galleryEstimatedPageHeight || 980);
+      const height = position === "top" ? (start ? this.galleryTopPixels ?? pagesBefore * estimate : 0) : pagesAfter * estimate;
       return height > 0 ? `height: ${Math.round(height)}px;` : "display: none;";
     },
 
@@ -1274,12 +1278,25 @@ function galleryApp(initialSettings = {}) {
         && this.galleryRenderStart === nextStart && this.galleryRenderEnd === nextEnd;
       const release = () => { if (token === galleryWindowShiftToken) this.galleryWindowShiftLock = false; };
       this.galleryWindowShiftLock = true;
+      // Freeze the measured distance above the window. Scaling it by the
+      // newest page average causes increasingly large jumps deep in the feed.
+      const spacer = this.narrowViewport ? document.querySelector("[data-gallery-virtual-top]") : null;
+      const priorHeight = spacer?.getBoundingClientRect().height || 0;
+      if (spacer) {
+        this.galleryTopPixels = nextStart === 0 ? 0 : Math.max(0, viewportMissesWindow
+          ? nextStart / pageSize * this.galleryEstimatedPageHeight
+          : priorHeight + (nextStart - start) / pageSize * this.galleryEstimatedPageHeight);
+      }
       this.galleryRenderStart = nextStart;
       this.galleryRenderEnd = nextEnd;
       this.pruneGalleryWindowCaches();
       this.$nextTick(() => {
         if (!current()) { release(); return; }
         this.observeGalleryCards();
+        if (spacer && nextStart && anchorTop !== null && anchorElement.isConnected) {
+          const distance = (window.scrollY || 0) - scrollTop;
+          this.galleryTopPixels = Math.max(0, this.galleryTopPixels + anchorElement.getBoundingClientRect().top - anchorTop + distance);
+        }
         this.measureGalleryWindow();
         this.observeGalleryLoadSentinel();
         // Measuring updates spacer bindings. A nested callback alone is drained
@@ -1290,7 +1307,7 @@ function galleryApp(initialSettings = {}) {
           const nextAnchor = unchangedScroll && anchorKey
             ? document.querySelector(`[data-gallery-key="${this.cssEscape(anchorKey)}"]`)
             : null;
-          if (nextAnchor && anchorTop !== null) {
+          if (!spacer && nextAnchor && anchorTop !== null) {
             const delta = nextAnchor.getBoundingClientRect().top - anchorTop;
             if (Math.abs(delta) > 1) {
               window.scrollBy({ top: delta, left: 0, behavior: "instant" });
@@ -2081,6 +2098,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       document.querySelectorAll(".gallery-item-card").forEach((card) => this.stopHoverPreviewByCard(card));
+      this.galleryTopPixels = null;
       this.galleryRenderStart = 0;
       this.galleryRenderEnd = nextEnd;
       this.pruneGalleryWindowCaches();
@@ -2765,6 +2783,10 @@ function galleryApp(initialSettings = {}) {
       window.clearTimeout(this.postMutationRefreshTimer);
       this.postMutationRefreshTimer = window.setTimeout(() => {
         this.postMutationRefreshTimer = null;
+        if (folderMutationQueues.size) {
+          this.schedulePostMutationRefresh(null);
+          return;
+        }
         const extras = this.postMutationRefreshExtras;
         this.postMutationRefreshExtras = {};
         const tasks = [
@@ -2789,24 +2811,23 @@ function galleryApp(initialSettings = {}) {
     },
 
     async runFolderMutation(folderName, callback) {
-      // Accept clicks immediately; serialize only server writes to the same post
-      // so index rebuilds cannot overwrite each other's remaining assets.
-      const previous = folderMutationQueues.get(folderName) || Promise.resolve();
-      const task = previous.catch(() => {}).then(callback);
-      folderMutationQueues.set(folderName, task);
+      // The Immich index has one writer for all posts. Capture the confirmed
+      // mode at click time so queued work can never switch to local deletion.
+      const linked = !!this.immichCache?.linked;
+      const queue = linked ? linkedWrites : folderName;
+      const previous = folderMutationQueues.get(queue) || Promise.resolve();
+      const task = previous.catch(() => {}).then(() => callback(linked));
+      folderMutationQueues.set(queue, task);
       try {
         return await task;
       } finally {
-        if (folderMutationQueues.get(folderName) === task) folderMutationQueues.delete(folderName);
+        if (folderMutationQueues.get(queue) === task) folderMutationQueues.delete(queue);
       }
     },
 
     beginGalleryDeletion(folderName, pairIndex = null) {
       this.galleryHasLocalEdits = true;
-      for (const placeholderKey of Object.keys(this.deletedGalleryTimers)) {
-        window.clearTimeout(this.deletedGalleryTimers[placeholderKey]);
-        this.deletedGalleryTimers[placeholderKey] = window.setTimeout(() => this.removeDeletedPlaceholder(placeholderKey), 1500);
-      }
+      if (this.deletedGalleryTimer !== null) this.schedulePlaceholderCollapse();
       if (pairIndex === null) this.deletedFolders[folderName] = true;
       else this.deletedPairs[this.pairDeleteKey(folderName, pairIndex)] = true;
       this.clearLocalGalleryCaches();
@@ -3051,7 +3072,38 @@ function galleryApp(initialSettings = {}) {
       return height > 0 ? `height: ${height}px;` : "display: none;";
     },
 
+    stopDetailAutoplay() {
+      if (detailAutoPlayTimer !== null) window.clearTimeout(detailAutoPlayTimer);
+      detailAutoPlayTimer = null;
+      const active = this.hoverPreviewLoadCard;
+      if (active?.closest?.(".detail-card")) this.stopHoverPreviewByCard(active);
+    },
+
+    scheduleDetailAutoplay() {
+      this.stopDetailAutoplay();
+      if (!this.detail.open || this.detailLoading || this.playbackMode === "pause"
+          || !this.detail.pairs?.some(pair => pair.livephoto?.url)) return;
+      const request = this.detailRequestId;
+      detailAutoPlayTimer = window.setTimeout(() => {
+        detailAutoPlayTimer = null;
+        if (appDestroyed || document.hidden || request !== this.detailRequestId || !this.detail.open
+            || this.viewer.open || this.detailClosing || this.playbackMode === "pause") return;
+        const shell = this.$refs?.detailShell;
+        if (!shell) return;
+        const bounds = shell.getBoundingClientRect();
+        for (const card of shell.querySelectorAll(".detail-card.live:not(.placeholder)")) {
+          const rect = card.getBoundingClientRect();
+          if (rect.height && Math.min(bounds.bottom, window.innerHeight, rect.bottom) - Math.max(bounds.top, rect.top) > rect.height * .4
+              && card.querySelector(".hover-preview-video")?.dataset.src) {
+            if (this.hoverPreviewLoadCard !== card) this.loadHoverPreview(card);
+            break;
+          }
+        }
+      }, 180);
+    },
+
     resetDetailWindow() {
+      this.scheduleDetailAutoplay();
       this.detailRenderStart = 0;
       this.detailRenderEnd = Math.min((this.detail.pairs || []).length, this.detailWindowSize());
       this.detailEstimatedRowHeight = 270;
@@ -3191,7 +3243,7 @@ function galleryApp(initialSettings = {}) {
       const updates = this.galleryQualityUpdateQueue;
       this.galleryQualityUpdateQueue = {};
       if (Object.keys(updates).length) {
-        this.galleryCardQuality = { ...this.galleryCardQuality, ...updates };
+        for (const key of Object.keys(updates)) this.galleryCardQuality[key] = updates[key];
       }
     },
 
@@ -3981,15 +4033,17 @@ function galleryApp(initialSettings = {}) {
           return;
         }
         const batch = this.filterDeletedGalleryItems(this.galleryBatchQueue.splice(0, this.visibleGalleryBatchSize()));
+        const oldEnd = this.galleryRenderEnd;
         if (batch.length) {
           this.appendGalleryItems(batch);
           this.galleryRenderEnd = Math.min(this.gallery.items.length, this.galleryRenderStart + this.galleryWindowSize());
         }
-        this.$nextTick(() => {
+        if (this.galleryRenderEnd !== oldEnd || !masonryElements.size) this.$nextTick(() => {
           this.observeGalleryCards();
           this.measureGalleryWindow();
           this.observeGalleryLoadSentinel();
         });
+        else this.scheduleGalleryWindowShift();
         if (this.galleryBatchQueue.length) {
           this.galleryBatchTimer = window.setTimeout(flush, 70);
         } else {
@@ -4042,6 +4096,7 @@ function galleryApp(initialSettings = {}) {
       };
       if (direction !== "next") {
         this.displayedGalleryViewMode = this.galleryViewMode;
+        this.galleryTopPixels = null;
         this.galleryRenderStart = 0;
       }
       this.galleryRenderEnd = Math.min(initialItems.length, this.galleryRenderStart + this.galleryWindowSize());
@@ -4199,7 +4254,7 @@ function galleryApp(initialSettings = {}) {
           });
         }, { root: null, rootMargin: "100% 0px", threshold: 0 });
       }
-      const nextQuality = { ...this.galleryCardQuality };
+      const nextQuality = this.galleryCardQuality;
       const nextObserved = {};
       document.querySelectorAll(".gallery-item-card[data-gallery-key]").forEach((element) => {
         const key = element.getAttribute("data-gallery-key");
@@ -4226,7 +4281,6 @@ function galleryApp(initialSettings = {}) {
         this.gallerySmallObserver.unobserve(element);
       });
       this.galleryObservedCardElements = nextObserved;
-      this.galleryCardQuality = nextQuality;
       this.scheduleGallerySmallPromotion(160);
     },
 
@@ -4689,7 +4743,9 @@ function galleryApp(initialSettings = {}) {
         measure(entries.map(entry => entry.target).filter(card => card.isConnected !== false && masonryElements.has(card)));
       });
       const nextElements = new Set(cards);
-      measure(cards);
+      // Existing cards are already watched. Reading all their layout boxes on
+      // every append forced a synchronous layout even for an unchanged window.
+      measure(Array.from(cards).filter(card => !masonryElements.has(card)));
       cards.forEach(card => {
         if (!masonryElements.has(card)) masonryObserver.observe(card, { box: 'border-box' });
       });
@@ -5538,6 +5594,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async openViewerEntry(entry, preservePlayback = false, startImmediately = true, switchDirection = "", swipeDirection = 0) {
+      this.stopDetailAutoplay();
       if (!entry?.pair) return;
       this.cancelPendingViewerEntry();
       const requestId = this.viewerEntryRequestId;
@@ -5852,6 +5909,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     closeDetail(skipAnimation = false) {
+      this.stopDetailAutoplay();
       detailFetchController?.abort();
       detailFetchController = null;
       if (this.viewer.open || this.viewerPendingEntry || this.viewerClosing) {
@@ -6944,7 +7002,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.viewerSequence = sequence;
-      return this.openViewerEntry(sequence[currentIndex - 1], true, false, fromSwipe ? "" : "down", fromSwipe ? -1 : 0);
+      return this.openViewerEntry(sequence[currentIndex - 1], true, true, fromSwipe ? "" : "down", fromSwipe ? -1 : 0);
     },
 
     showNextPair(fromSwipe = false) {
@@ -6957,7 +7015,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.viewerSequence = sequence;
-      return this.openViewerEntry(sequence[currentIndex + 1], true, false, fromSwipe ? "" : "up", fromSwipe ? 1 : 0);
+      return this.openViewerEntry(sequence[currentIndex + 1], true, true, fromSwipe ? "" : "up", fromSwipe ? 1 : 0);
     },
 
     pauseCurrentViewerMedia(resetSource = false, preserveFrame = false) {
@@ -9258,11 +9316,11 @@ function galleryApp(initialSettings = {}) {
       } else if (this.viewer.open) {
         this.viewerSequence = nextSequence;
       }
-      this.notify("info", "已提交删除", "");
+      if (!folderMutationQueues.size) this.notify("info", "已提交删除", "");
       try {
-        const result = await this.runFolderMutation(folderName, () => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/pairs/${pairIndex}/delete`, {
+        const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/pairs/${pairIndex}/delete`, {
           method: "POST",
-          body: JSON.stringify({ linked: !!this.immichCache.linked }),
+          body: JSON.stringify({ linked }),
         }));
         this.clearLocalGalleryCaches();
         if (result.remove_empty_folder) {
@@ -9277,11 +9335,6 @@ function galleryApp(initialSettings = {}) {
       } catch (error) {
         delete this.deletedPairs[key];
         this.clearLocalGalleryCaches();
-        const placeholderKey = this.pairPlaceholderKey(folderName, pairIndex);
-        if (this.deletedGalleryTimers[placeholderKey]) {
-          window.clearTimeout(this.deletedGalleryTimers[placeholderKey]);
-          delete this.deletedGalleryTimers[placeholderKey];
-        }
         if (this.detail.folder?.folder_name === folderName) {
           this.detail = this.restoreDeletedDetailPair(this.detail, removedPair, delta);
         }
@@ -11120,26 +11173,21 @@ function galleryApp(initialSettings = {}) {
       };
     },
 
-    removeDeletedPlaceholder(placeholderKey) {
-      // Do not move the next delete button out from under the pointer while a
-      // confirmation or another write in the same burst is still active.
-      if (this.pendingTrashFolder || this.deletePairConfirmKey || folderMutationQueues.size || Object.keys(this.pairDeletingKeys).length) {
-        window.clearTimeout(this.deletedGalleryTimers[placeholderKey]);
-        this.deletedGalleryTimers[placeholderKey] = window.setTimeout(() => this.removeDeletedPlaceholder(placeholderKey), 1500);
-        return;
-      }
-      this.animateGalleryReflow(() => {
-        this.gallery = {
-          ...this.gallery,
-          items: (this.gallery.items || []).filter(
-            (item) => !(item.__deleted_placeholder && (item.__placeholder_key || item.folder_name) === placeholderKey),
-          ),
-        };
-      });
-      if (this.deletedGalleryTimers[placeholderKey]) {
-        window.clearTimeout(this.deletedGalleryTimers[placeholderKey]);
-        delete this.deletedGalleryTimers[placeholderKey];
-      }
+    schedulePlaceholderCollapse() {
+      window.clearTimeout(this.deletedGalleryTimer);
+      this.deletedGalleryTimer = window.setTimeout(() => {
+        this.deletedGalleryTimer = null;
+        if (this.pendingTrashFolder || this.deletePairConfirmKey || folderMutationQueues.size
+            || Object.keys(this.pairDeletingKeys).length) {
+          this.schedulePlaceholderCollapse();
+          return;
+        }
+        if (!this.gallery.items?.some(item => item.__deleted_placeholder)) return;
+        // One layout read and one reflow for the whole burst, after rollbacks.
+        this.animateGalleryReflow(() => {
+          this.gallery = { ...this.gallery, items: this.gallery.items.filter(item => !item.__deleted_placeholder) };
+        });
+      }, 1500);
     },
 
     async trashCurrentFolder() {
@@ -11160,19 +11208,17 @@ function galleryApp(initialSettings = {}) {
       if (this.detail.folder?.folder_name === folderName) this.closeDetail();
       this.removeFolderFromGallery(folderName, { placeholder: true });
       this.invalidateDetailCache(folderName);
-      this.notify("info", "已提交删除", "");
+      if (!folderMutationQueues.size) this.notify("info", "已提交删除", "");
       try {
-        const result = await this.runFolderMutation(folderName, () => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/trash`, {
+        const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/trash`, {
           method: "POST",
-          body: JSON.stringify({ reason: "不喜欢", linked: !!this.immichCache.linked }),
+          body: JSON.stringify({ reason: "不喜欢", linked }),
         }));
         this.clearLocalGalleryCaches();
         this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"], { trash: true, tasks: true });
       } catch (error) {
         delete this.deletedFolders[folderName];
         this.clearLocalGalleryCaches();
-        window.clearTimeout(this.deletedGalleryTimers[folderName]);
-        delete this.deletedGalleryTimers[folderName];
         this.restoreDeletedGalleryItems(previousGalleryItems, item => item.folder_name === folderName, galleryRequestId);
         if (recentRequestId === this.recentUpdatesRequestId) {
           const groups = [...(this.recentUpdates.groups || [])];
@@ -11211,10 +11257,7 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
-        if (this.deletedGalleryTimers[folderName]) {
-          window.clearTimeout(this.deletedGalleryTimers[folderName]);
-        }
-        this.deletedGalleryTimers[folderName] = window.setTimeout(() => this.removeDeletedPlaceholder(folderName), 1500);
+        this.schedulePlaceholderCollapse();
       }
     },
 
@@ -11242,10 +11285,7 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
-        if (this.deletedGalleryTimers[placeholderKey]) {
-          window.clearTimeout(this.deletedGalleryTimers[placeholderKey]);
-        }
-        this.deletedGalleryTimers[placeholderKey] = window.setTimeout(() => this.removeDeletedPlaceholder(placeholderKey), 1500);
+        this.schedulePlaceholderCollapse();
       }
     },
 

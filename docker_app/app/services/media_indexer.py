@@ -92,6 +92,10 @@ class MediaIndexer:
                 "metadata": {**(metadata or {}), "indexed_at": now_iso()},
             }
         )
+        notify = False
+        if (metadata or {}).get("source") == "xhs" and getattr(self.storage, "uses_immich", False):
+            previous = {row["rel_path"] for row in self.db.list_assets_for_folder(folder_name)}
+            notify = any(row["rel_path"] not in previous for row in image_assets + livephoto_assets)
         self.db.replace_folder_assets(folder_name, "image", image_assets)
         self.db.replace_folder_assets(folder_name, "livephoto", [] if standalone_video else livephoto_assets)
         if standalone_video:
@@ -99,6 +103,8 @@ class MediaIndexer:
         else:
             self.db.replace_folder_assets(folder_name, "video", [])
         self.refresh_gallery_index(folder_name)
+        if notify:
+            self.storage.immich_cache.sync.media_added()
 
     def reindex_library(
         self,

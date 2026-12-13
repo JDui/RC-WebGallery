@@ -49,6 +49,10 @@ def _read_thumbnail(client, base, remote, size, verify_pixels, limit):
             # getvalue shares the backing allocation in CPython. Keep the encoded
             # bytes for the response, never a second copy of the full pixel plane.
             data = buffer.getvalue()
+            if not verify_pixels:
+                mime = main_heap.thumbnail_mime(data)
+                if mime:
+                    return data, mime
             try:
                 with Image.open(buffer, formats=("JPEG", "PNG", "WEBP", "AVIF")) as image:
                     if image.width * image.height > 16000000:
@@ -284,6 +288,7 @@ class ImmichCache:
                     if result:
                         return Response(result[0], media_type=result[1], headers={
                             "Cache-Control": "private, max-age=20" if alternate else "private, max-age=300",
+                            **({"Server-Timing": "zzs-preview-fallback"} if alternate and size == "preview" else {}),
                             "X-Content-Type-Options": "nosniff"})
             except (ImmichError, sqlite3.Error, OSError, ValueError):
                 pass
