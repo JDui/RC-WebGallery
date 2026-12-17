@@ -514,6 +514,86 @@ html[data-performance-mode=low] .shell :is(.sidebar,.topbar,.page-toolbar,.setti
     button[aria-current=page],button[aria-pressed=true] { outline:2px solid Highlight; outline-offset:-2px; }
 }
 
+/* Keep media counts and actions on the same baseline, above the card opener. */
+.recent-update-card .recent-media-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: auto;
+    padding-top: 4px;
+    min-height: 29px;
+    gap: 4px;
+}
+.recent-update-card .recent-media-footer .photo-stats { margin: 0; padding: 0; min-width: 0; }
+.recent-update-card .recent-media-footer .photo-stats span { padding: 0; }
+.shell .workspace .photo-card.video .photo-footer .photo-stats {
+    flex-wrap: nowrap;
+    white-space: nowrap;
+}
+.photo-card.video .photo-footer .photo-stats svg { flex: none; }
+.recent-update-card .recent-media-footer .card-trash-zone {
+    position: relative;
+    inset: auto;
+    max-width: 100%;
+    flex: none;
+}
+.shell .workspace .photo-card .photo-footer:has(.mini-confirm-row) .photo-stats { display: none; }
+.shell .workspace .photo-card .photo-footer .card-trash-zone:has(.mini-confirm-row) {
+    margin-inline-start: auto;
+    max-width: 100%;
+}
+.photo-card .photo-footer .mini-confirm-row {
+    max-width: 100%;
+    gap: 2px;
+    padding: 0;
+    box-shadow: none;
+    background: none;
+}
+.photo-card .photo-footer .mini-confirm-row button { padding-inline: 4px; min-width: 0; }
+.photo-card .photo-footer .mini-confirm-row .cancel-card-trash { flex: none; }
+.xhs-video-head .xhs-video-head-actions { flex-wrap: nowrap; gap: 6px; }
+.xhs-video-head-actions .video-delete-slot { flex: none; width: auto; }
+.xhs-video-head-actions .video-delete-slot > button {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    color: #fff;
+}
+.xhs-video-head-actions.confirming-trash > button:not([data-modal-close]) { display: none; }
+.xhs-video-head-actions .video-trash-confirm { display: flex; align-items: center; gap: 6px; }
+.xhs-video-head-actions .video-trash-confirm .danger-confirm {
+    color: #fff;
+    border-color: #ffc1c966;
+    background: #9c3047;
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .shell .workspace .photo-card .photo-footer .card-trash-zone button {
+        min-height: 44px;
+        min-width: 44px;
+    }
+    .shell .workspace .photo-card .photo-footer .mini-confirm-row .mini-confirm-button {
+        white-space: normal;
+        line-height: 1.25;
+    }
+    .xhs-video-backdrop .xhs-video-head-actions button {
+        min-width: 44px;
+        min-height: 44px;
+        padding-inline: 6px;
+        white-space: nowrap;
+    }
+}
+@media (max-width: 380px) {
+    .recent-updates-timeline { --timeline-inset: 18px; }
+    .recent-update-group-main { padding-inline: 8px; }
+    .recent-update-grid { column-gap: 6px; }
+    .shell .workspace .recent-update-card .photo-meta { padding-inline: 8px; }
+    .shell .workspace .photo-card.video .photo-footer { gap: 2px; }
+    .shell .workspace .photo-card.video .photo-stats { gap: 3px; font-size: 11px; }
+    .recent-update-card.video .card-trash-zone { margin-inline-end: -4px; }
+}
+
 /* Group actions stay below the grid even when its disclosure is hidden. */
 .recent-update-footer {
     display: flex;

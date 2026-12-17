@@ -1,7 +1,22 @@
+{% macro card_trash_actions() -%}
+<div class="card-trash-zone" @click.stop @keydown.escape.stop="cancelTrashCurrentFolder()">
+    <template x-if="(!compactViewport || isStandaloneVideoFolder(item)) && pendingTrashFolder !== item.folder_name">
+        <button type="button" class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="folderTrashLabel(item)" :title="folderTrashLabel(item)">
+            <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+        </button>
+    </template>
+    <template x-if="pendingTrashFolder === item.folder_name">
+        <div class="mini-confirm-row single-confirm">
+            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item)" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)" x-text="item.folder_name?.startsWith('xhs_') ? '删除并撤赞' : '确认移入'"></button>
+            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelTrashCurrentFolder()" aria-label="取消删除" title="取消删除"><svg class="trash-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        </div>
+    </template>
+</div>
+{%- endmacro %}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-14' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-15' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
@@ -428,23 +443,12 @@
                                                         </span>
                                                     </div>
                                                     <div class="photo-footer">
-                                                        <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use href="#icon-photos"></use></svg>
+                                                        <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
                                                             <span x-show="item.image_count > 0 && !item.video_count" x-text="`${item.image_count} 张照片`"></span>
                                                             <span x-show="item.video_count > 0" x-text="`${item.video_count} 条视频`"></span>
                                                             <span x-show="item.livephoto_count > 0" x-text="`${item.livephoto_count} 条 Live Photo`"></span>
                                                         </div>
-                                                        <div class="card-trash-zone" @click.stop>
-                                                            <template x-if="!compactViewport && pendingTrashFolder !== item.folder_name">
-                                                                <button class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !item?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'">
-                                                                    <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-                                                                </button>
-                                                            </template>
-                                                            <template x-if="pendingTrashFolder === item.folder_name">
-                                                                <div class="mini-confirm-row single-confirm">
-                                                                    <button class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name)" :title="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !item?.waiting) ? '整帖移入 Immich 回收站' : '移除整组动态并阻止再次采集，本地文件将被清理'" x-text="item.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : '确认移入'"></button>
-                                                                </div>
-                                                            </template>
-                                                        </div>
+                                                        {{ card_trash_actions() }}
                                                     </div>
                                                 </div>
                                                     </div>
@@ -537,7 +541,7 @@
                                     :data-recent-update-task-id="group.task_id"
                                 >
                                     <template x-for="(item, index) in group.items" :key="`${group.task_id}-${item.folder_name}`">
-                                        <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
+                                        <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="isStandaloneVideoFolder(item) ? item.folder_name : null" @click="openFolder(item.folder_name, item, $event)">
                                             <div class="photo-visual">
                                                 <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
                                                     <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
@@ -558,8 +562,14 @@
                                                         </template>
                                                     </span>
                                                 </div>
-                                                <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use href="#icon-photos"></use></svg>
-                                                    <span x-text="recentUpdateImageText(item)"></span>
+                                                <div class="photo-footer recent-media-footer">
+                                                    <div class="photo-stats">
+                                                        <svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
+                                                        <span x-text="recentUpdateImageText(item)"></span>
+                                                    </div>
+                                                    <template x-if="isStandaloneVideoFolder(item)">
+                                                        {{ card_trash_actions() }}
+                                                    </template>
                                                 </div>
                                             </div>
                                         </article>
@@ -2199,17 +2209,22 @@
                     <div><h3 x-text="videoNote.folder?.title || '视频笔记'"></h3>
                         <p class="viewer-kicker"><span x-text="displayDate(videoNote.folder?.pub_time)"></span><span> - </span><a class="creator-link" x-show="creatorProfileUrl(videoNote.folder)" :href="creatorProfileUrl(videoNote.folder) || null" target="_blank" rel="noopener noreferrer" x-text="creatorName(videoNote.folder)"></a><span x-show="!creatorProfileUrl(videoNote.folder)" x-text="creatorName(videoNote.folder)"></span></p>
                     </div>
-                    <div class="xhs-video-head-actions">
+                    <div class="xhs-video-head-actions" :class="{ 'confirming-trash': videoNote.folder && pendingTrashFolder === videoNote.folder.folder_name }">
                         <button type="button" class="secondary-button video-note-favorite" data-testid="video-favorite" :class="{ active: videoNote.folder?.is_favorite }" :aria-pressed="!!videoNote.folder?.is_favorite" :aria-label="videoNote.folder?.is_favorite ? '取消收藏视频' : '收藏视频'" :disabled="!!(videoNote.loading || videoFeed.busy || !videoNote.folder || favoritePending[videoNote.folder?.folder_name])" @click="toggleFavorite(videoNote.folder, $event)">
                             <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
                         </button>
                         <button type="button" class="secondary-button" @click="openReviewSource(videoNote.folder, $event)" :disabled="!reviewSourceUrl(videoNote.folder)">原贴</button>
-                        <div class="video-delete-slot" x-show="!compactViewport || pendingTrashFolder === videoNote.folder?.folder_name">
-                            <template x-if="!compactViewport && pendingTrashFolder !== videoNote.folder?.folder_name">
-                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '视频移入 Immich 回收站' : '删除视频（移入垃圾桶）'" :title="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶并清理本地文件'">删除</button>
+                        <div class="video-delete-slot" @keydown.escape.stop="cancelTrashCurrentFolder()">
+                            <template x-if="pendingTrashFolder !== videoNote.folder?.folder_name">
+                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :disabled="!videoNote.folder || videoNote.loading || videoFeed.busy || videoFeedAnimating" :aria-label="folderTrashLabel(videoNote.folder)" :title="folderTrashLabel(videoNote.folder)">
+                                    <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+                                </button>
                             </template>
-                            <template x-if="pendingTrashFolder === videoNote.folder?.folder_name">
-                                <button type="button" class="primary-button danger-button danger-confirm" data-testid="video-delete-confirm" @click="trashFolderCard(videoNote.folder?.folder_name)" :aria-label="videoNote.folder?.folder_name?.startsWith('xhs_') ? '确认删除视频并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
+                            <template x-if="videoNote.folder && pendingTrashFolder === videoNote.folder.folder_name">
+                                <div class="video-trash-confirm">
+                                    <button type="button" class="secondary-button" data-testid="video-delete-cancel" @click="cancelTrashCurrentFolder()">取消</button>
+                                    <button type="button" class="primary-button danger-confirm" data-testid="video-delete-confirm" :disabled="videoNote.loading || videoFeed.busy || videoFeedAnimating" @click="trashFolderCard(videoNote.folder.folder_name, videoNote.folder)" :aria-label="folderTrashLabel(videoNote.folder, true)" x-text="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除整帖并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '整帖移入回收站' : '整帖移入垃圾桶'"></button>
+                                </div>
                             </template>
                         </div>
                         <button type="button" class="secondary-button" @click="toggleVideoNoteFullscreen()" :aria-label="videoNoteFullscreen ? '退出视频全屏' : '视频全屏（保留标题和序号）'" x-text="videoNoteFullscreen ? '退出全屏' : '全屏'"></button>

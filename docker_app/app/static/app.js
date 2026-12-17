@@ -2352,6 +2352,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     handleEscape() {
+      if (this.pendingTrashFolder && !this.mediaContextMenu.open) {
+        this.cancelTrashCurrentFolder();
+        return;
+      }
       if (this.currentFullscreenElement()) {
         this.exitCurrentFullscreen();
         return;
@@ -5172,6 +5176,7 @@ function galleryApp(initialSettings = {}) {
 
     async openFolder(folderName, previewOverride = null, trigger = null) {
       if (this.deletedFolders[folderName]) return;
+      this.cancelTrashCurrentFolder();
       const openingDetail = !this.detail.open;
       if (openingDetail) this.rememberFolderMotionOrigin("detail", folderName, trigger);
       this.rememberFolderMotionOrigin("video", folderName, trigger);
@@ -8424,6 +8429,7 @@ function galleryApp(initialSettings = {}) {
         .map(item => item.folder_name));
       const folders = [...targets].filter(name => !archivePending.has(name) && !archiveSubmitting.has(name));
       if (!folders.length) return;
+      if (targets.has(this.pendingTrashFolder)) this.cancelTrashCurrentFolder();
       for (const name of folders) archiveSubmitting.add(name);
       for (const batch of this.recentUpdates.groups) {
         for (const item of batch.items) {
@@ -8651,7 +8657,16 @@ function galleryApp(initialSettings = {}) {
       if (changed) this.recentUpdateColumns = nextColumns;
     },
 
+    cardMediaIcon(item) {
+      if (this.isStandaloneVideoFolder(item)) return "#icon-video";
+      return item?.livephoto_count > 0 ? "#icon-livephoto" : "#icon-photos";
+    },
+
     recentUpdateImageText(item) {
+      // A standalone video can also have a still poster indexed as an image.
+      if (this.isStandaloneVideoFolder(item)) {
+        return `${Number(item.video_count || item.videos.length)} 条视频`;
+      }
       const imageCount = Number(item?.image_count || item?.asset_count || 0);
       const livephotoCount = Number(item?.livephoto_count || 0);
       if (imageCount && livephotoCount) {
@@ -11218,6 +11233,17 @@ function galleryApp(initialSettings = {}) {
       this.pendingTrashFolder = folderName || null;
     },
 
+    cardUsesImmichTrash(item) {
+      return !!this.immichCache.linked && !item?.waiting && item?.archive_state !== "waiting";
+    },
+
+    folderTrashLabel(item, confirm = false) {
+      const action = item?.folder_name?.startsWith("xhs_") ? "删除整帖并取消点赞"
+        : this.cardUsesImmichTrash(item)
+          ? "整帖移入 Immich 回收站" : "整帖移入垃圾桶并清理本地文件";
+      return (confirm ? "确认" : "") + action;
+    },
+
     cancelTrashCurrentFolder() {
       this.pendingTrashFolder = null;
     },
@@ -11400,9 +11426,10 @@ function galleryApp(initialSettings = {}) {
       return this.trashFolderCard(this.detail.folder?.folder_name);
     },
 
-    async trashFolderCard(folderName) {
+    async trashFolderCard(folderName, card = null) {
       if (!folderName || this.pendingTrashFolder !== folderName || this.deletedFolders[folderName]) return;
-      const useTrash = this.linkedForFolder(folderName);
+      if (card && (card.folder_name !== folderName || card.archive_state === "archiving")) return;
+      const useTrash = card ? this.cardUsesImmichTrash(card) : this.linkedForFolder(folderName);
       const previousGalleryItems = [...(this.gallery.items || [])];
       const galleryRequestId = this.galleryRequestId;
       const previousRecentUpdates = this.cloneRecentUpdates();
