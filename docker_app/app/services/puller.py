@@ -155,6 +155,7 @@ class PullManager:
         self.priority = priority
         self._lock = threading.Lock()
         self._queue_lock = threading.RLock()
+        self._unsubscribe_lock = threading.Lock()
         self._queue: deque[QueuedTask] = deque()
         self._next_queue_id = 1
         self._active_task_key: str | None = None
@@ -365,7 +366,11 @@ class PullManager:
             self._queue_or_start("file-cleanup", "清理已删除文件", self._run_file_cleanup, internal=True)
         return not self._queue_or_start("startup", "启动后整理图库", self._run_startup_sync)
 
-    def start_pull(self) -> dict[str, Any]:
+    def start_pull(self, *, reload_all: bool = False) -> dict[str, Any]:
+        if not self.db.list_subscriptions(include_paused=False):
+            raise RuntimeError("当前没有启用中的订阅")
+        if reload_all:
+            self.db.save_settings({"reload_all_once": True})
         settings = self.db.get_settings()
         force_reload = bool(settings.get("reload_all_once"))
         label = "全量重载当前动态" if force_reload else "拉取动态"
@@ -374,8 +379,7 @@ class PullManager:
         return {"ok": True, "message": message, "queued": queued, "sidebar_counts": self.db.refresh_sidebar_count_cache(["tasks"])}
 
     def start_reload_all(self) -> dict[str, Any]:
-        self.db.save_settings({"reload_all_once": True})
-        return self.start_pull()
+        return self.start_pull(reload_all=True)
 
     def start_subscription_reload(self, uid: str) -> dict[str, Any]:
         subscription = self.db.get_subscription(uid)
@@ -410,11 +414,21 @@ class PullManager:
         if cache and cache.sync.enabled is True:
             raise RuntimeError("此操作会直接清理原文件。请使用图库回收站，或先关闭 Immich 回收站联动")
 
+    def unsubscribe_only(self, uid: str) -> bool:
+        # A queued destructive request must not outlive a successful keep-content response.
+        with self._unsubscribe_lock:
+            key = self._task_key("unsubscribe", (str(uid),))
+            with self._queue_lock:
+                if self._active_task_key == key or any(task.key == key for task in self._queue):
+                    raise RuntimeError("该订阅已有删除内容任务，请先在任务队列中查看或取消")
+            return self.db.delete_subscription(uid)
+
     def unsubscribe_and_delete(self, uid: str) -> dict[str, Any]:
         self._guard_local_delete()
-        if not self.db.get_subscription(uid):
-            raise RuntimeError("订阅不存在")
-        queued = self._queue_or_start("unsubscribe", "退订并删除相关内容", self._run_unsubscribe, str(uid), queue_rank=10)
+        with self._unsubscribe_lock:
+            if not self.db.get_subscription(uid):
+                raise RuntimeError("订阅不存在")
+            queued = self._queue_or_start("unsubscribe", "退订并删除相关内容", self._run_unsubscribe, str(uid), queue_rank=10)
         return {"ok": True, "queued": queued, "message": "退订和相关内容清理已加入任务队列"}
 
     def _run_unsubscribe(self, uid: str) -> None:
@@ -1554,22 +1568,10 @@ class PullManager:
             return {"error": str(exc)}
 
     def _active_subscriptions(self, target_uids: list[str] | None = None) -> list[dict[str, Any]]:
-        subscriptions = self.db.list_subscriptions(include_paused=True)
-        if target_uids is not None:
-            wanted = {str(uid) for uid in target_uids}
-            subscriptions = [item for item in subscriptions if str(item["uid"]) in wanted]
-        else:
-            if subscriptions:
-                subscriptions = [item for item in subscriptions if item.get("status") != "paused"]
-            else:
-                settings = self.db.get_settings()
-                default_uid = str(settings["host_mid"])
-                return [self.db.upsert_subscription(default_uid)]
-        if subscriptions:
-            return subscriptions
-        if target_uids is not None:
-            return []
-        raise RuntimeError("当前没有启用中的订阅")
+        if target_uids is None:
+            return self.db.list_subscriptions(include_paused=False)
+        wanted = {str(uid) for uid in target_uids}
+        return [item for item in self.db.list_subscriptions(include_paused=True) if str(item["uid"]) in wanted]
 
     def _subscription_name(self, uid: str) -> str:
         subscription = self.db.get_subscription(uid)
@@ -1883,12 +1885,14 @@ class PullManager:
         self._sleep_request_jitter(base, spread=spread)
 
     def _iter_feed_pages(self, host_uid: str, cookie: str):
+        if not self.db.get_subscription(host_uid):
+            return
         session = self._new_feed_session(host_uid, cookie)
         self._prime_feed_session(session, host_uid, strong=True)
         offset = ""
         page = 0
         seen_offsets: set[str] = set()
-        while True:
+        while self.db.get_subscription(host_uid):
             page += 1
             try:
                 data = self._request_feed_page(session, host_uid, offset, cookie)
@@ -2388,12 +2392,15 @@ class PullManager:
             if folder["folder_name"] in recycled:
                 stats["skipped"] += 1
                 continue
+            subscription_uid = str(folder.get("subscription_uid") or settings["host_mid"])
+            subscription = self.db.get_subscription(subscription_uid)
+            if subscription_uid.isdigit() and not subscription:
+                stats["skipped"] += 1
+                continue
             stats["deduped_files"] += self._dedupe_folder_files(folder["folder_name"])
             if not cookie_state.cookie:
                 stats["skipped"] += 1
                 continue
-            subscription_uid = str(folder.get("subscription_uid") or settings["host_mid"])
-            subscription = self.db.get_subscription(subscription_uid)
             options = self._subscription_options(settings, subscription_uid, subscription)
             candidate = candidate_maps.get(subscription_uid, {}).get((str(folder["top_dynamic_id"]), str(folder["source_dynamic_id"])))
             if candidate is None:
@@ -2526,6 +2533,9 @@ class PullManager:
                         continue
                     if cutoff_ts and candidate.pub_ts and candidate.pub_ts <= cutoff_ts and existing_folder and not needs_sync:
                         continue
+                    # The user may have unsubscribed while a previous post was downloading.
+                    if not self.db.get_subscription(host_uid):
+                        return
                     stats["matched"] += 1
                     decision = self.db.get_review_status(candidate.top_dynamic_id, candidate.source_dynamic_id)
                     preview_folder_name = self._folder_preview_name(candidate.pub_ts, candidate.text)

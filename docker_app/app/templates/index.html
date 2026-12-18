@@ -16,7 +16,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-15' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-16' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
@@ -1661,7 +1661,7 @@
                                     <span>包含转发动态</span>
                                 </label>
                             </div>
-                            <div class="panel-card-actions subscription-card-actions">
+                            <div class="panel-card-actions subscription-card-actions" x-show="subscriptionDeleteConfirmUid !== String(item.uid)">
                                 <button class="secondary-button" @click="refreshSubscriptionProfile(item.uid)">刷新昵称</button>
                                 <button type="button" class="secondary-button" x-show="!String(item.uid).startsWith('site:')" @click.stop.prevent="refreshSubscriptionIcon(item.uid)" :disabled="subscriptionIconRefreshingUid === String(item.uid)" x-text="subscriptionIconRefreshingUid === String(item.uid) ? '刷新中' : '刷新头像'"></button>
                                 <button class="secondary-button" @click="jumpToSubscriptionSpace(item.uid)">传送</button>
@@ -1676,16 +1676,18 @@
                                         <button class="primary-button confirm-anchor" @click="confirmSubscriptionReload(item.uid)">确认全量校验拉取</button>
                                     </div>
                                 </template>
-                                <template x-if="subscriptionDeleteConfirmUid !== item.uid || subscriptionDeleteConfirmStep < 3">
-                                    <div class="button-row confirm-row">
-                                        <button class="secondary-button danger-button confirm-anchor" @click="askSubscriptionDelete(item.uid)" x-text="subscriptionDeleteLabel(item.uid)"></button>
-                                    </div>
+                                <button type="button" class="secondary-button" :disabled="!!unsubscribingUid" @click="askSubscriptionDelete(item.uid)" :aria-expanded="subscriptionDeleteConfirmUid === String(item.uid)">退订</button>
+                            </div>
+                            <div class="panel-card-actions heading-with-help" x-show="subscriptionDeleteConfirmUid === String(item.uid)" x-cloak @keydown.escape="!unsubscribingUid && cancelSubscriptionDelete()">
+                                <button type="button" class="secondary-button" :disabled="!!unsubscribingUid" @click="cancelSubscriptionDelete()">取消</button>
+                                <button type="button" class="primary-button" x-show="subscriptionDeleteConfirmStep === 1" :disabled="!!unsubscribingUid" @click="confirmUnsubscribe(item.uid)" x-text="unsubscribingUid ? '退订中…' : '确认退订并保留内容'"></button>
+                                <template x-if="!immichCache.linked && subscriptionDeleteConfirmStep < 3">
+                                    <button type="button" class="secondary-button danger-button" :disabled="!!unsubscribingUid" @click="askSubscriptionDelete(item.uid)" x-text="subscriptionDeleteConfirmStep === 1 ? '退订并删除内容…' : '继续删除原文件'"></button>
                                 </template>
-                                <template x-if="subscriptionDeleteConfirmUid === item.uid && subscriptionDeleteConfirmStep >= 3">
-                                    <div class="button-row confirm-row">
-                                        <button class="primary-button danger-confirm confirm-anchor" @click="confirmSubscriptionDelete(item.uid)">确认退订并删除</button>
-                                    </div>
+                                <template x-if="!immichCache.linked && subscriptionDeleteConfirmStep === 3">
+                                    <button type="button" class="primary-button danger-confirm" :disabled="!!unsubscribingUid" @click="confirmSubscriptionDelete(item.uid)">确认退订并永久删除</button>
                                 </template>
+                                <button type="button" class="help-button" aria-label="退订与内容保留说明" data-tooltip="退订后停止后续拉取，已下载、收藏和待审内容仍然保留。开启 Immich 回收站联动时，如需删除内容，请在图库中移入回收站。">?</button>
                             </div>
                         </div>
                     </article>

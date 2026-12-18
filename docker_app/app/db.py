@@ -653,7 +653,6 @@ class Database:
             self._ensure_default_settings(conn)
             self._ensure_default_site_rules(conn)
             conn.execute("insert or ignore into auth_state(id, qr_status) values (1, 'idle')")
-            self._ensure_default_subscription(conn)
             self._migrate_subscription_policies(conn)
             self._migrate_image_threshold_defaults(conn)
             self._backfill_folder_subscriptions(conn)
@@ -862,6 +861,8 @@ class Database:
         migrated = loads_json(marker_row["value"], False) if marker_row else False
         if migrated:
             return
+        # Seed the legacy host only on initial migration. An empty list is valid.
+        self._ensure_default_subscription(conn)
         defaults = self._subscription_defaults(conn)
         conn.execute(
             """
@@ -1727,15 +1728,19 @@ class Database:
         )
         payload = {
             "uid": str(uid),
-            "uname": current.get("uname"),
-            "avatar_url": current.get("avatar_url"),
-            "status": current.get("status", "active"),
             "pull_images": bool(updates.get("pull_images", current.get("pull_images"))) and normalized_threshold >= 0,
             "image_min_count": normalized_threshold,
             "pull_livephoto": bool(updates.get("pull_livephoto", current.get("pull_livephoto"))),
             "include_forwarded": bool(updates.get("include_forwarded", current.get("include_forwarded"))),
         }
-        return self.upsert_subscription(**payload)
+        with self.control_connect() as conn:
+            conn.execute(
+                """update subscriptions set pull_images = :pull_images, image_min_count = :image_min_count,
+                   pull_livephoto = :pull_livephoto, include_forwarded = :include_forwarded,
+                   updated_at = :updated_at where uid = :uid""",
+                {**payload, "updated_at": now_iso()},
+            )
+        return self.get_subscription(uid)
 
     def _normalize_image_threshold(self, value: Any, fallback: int) -> int:
         try:
@@ -1744,14 +1749,15 @@ class Database:
             number = int(fallback)
         return max(-1, min(12, number))
 
-    def set_subscription_icon(self, uid: str, avatar_url: str | None, avatar_tiny_url: str | None = None) -> dict[str, Any] | None:
-        current = self.get_subscription(uid)
-        if not current:
-            return None
-        with self.connect() as conn:
+    def set_subscription_icon(
+        self, uid: str, avatar_url: str | None, avatar_tiny_url: str | None = None, *, uname: str | None = None,
+    ) -> dict[str, Any] | None:
+        # Profile requests may finish after an unsubscribe. Never recreate a row.
+        with self.control_connect() as conn:
             conn.execute(
-                "update subscriptions set avatar_url = ?, avatar_tiny_url = ?, updated_at = ? where uid = ?",
-                (avatar_url or None, avatar_tiny_url or None, now_iso(), str(uid)),
+                """update subscriptions set uname = coalesce(?, uname), avatar_url = ?,
+                   avatar_tiny_url = ?, updated_at = ? where uid = ?""",
+                (uname, avatar_url or None, avatar_tiny_url or None, now_iso(), str(uid)),
             )
         return self.get_subscription(uid)
 
@@ -1765,9 +1771,9 @@ class Database:
             )
         return self.get_site_source(source_id)
 
-    def delete_subscription(self, uid: str) -> None:
-        with self.connect() as conn:
-            conn.execute("delete from subscriptions where uid = ?", (str(uid),))
+    def delete_subscription(self, uid: str) -> bool:
+        with self.control_connect() as conn:
+            return conn.execute("delete from subscriptions where uid = ?", (str(uid),)).rowcount > 0
 
     def upsert_folder(self, folder: dict[str, Any]) -> None:
         payload = {

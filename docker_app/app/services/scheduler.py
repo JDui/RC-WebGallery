@@ -89,7 +89,8 @@ class SchedulerService:
         )
 
     def start_scheduled_pull(self) -> None:
-        self.pull_manager.start_pull()
+        if self.db.list_subscriptions(include_paused=False):
+            self.pull_manager.start_pull()
 
     def start_scheduled_site_sync(self) -> None:
         self.site_syncer.start_sync()

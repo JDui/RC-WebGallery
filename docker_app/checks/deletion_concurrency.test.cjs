@@ -294,6 +294,27 @@ test('explicit navigation still finishes when an earlier deletion completes duri
 });
 
 
+test('unsubscribing a Bilibili creator with linked trash only posts an unsubscribe request', async () => {
+  const { state } = setup();
+  const uid = '31968078';
+  state.immichCache = { enabled: true, linked: true };
+  state.subscriptions = [{ uid, uname: '测试 UP' }];
+  state.selectedSubscriptionUids = [uid];
+  state.loadSubscriptions = state.refreshMeta = state.refreshGalleryAfterTask = async () => {};
+  const requests = [];
+  state.api = async (url, { method }) => {
+    requests.push([url, method]);
+    return { ok: true };
+  };
+
+  state.askSubscriptionDelete(uid);
+  await state.confirmUnsubscribe(uid);
+
+  assert.deepEqual(requests, [[`/api/subscriptions/${uid}/unsubscribe`, 'POST']]);
+  assert.equal(state.subscriptions.length, 0);
+  assert.equal(state.selectedSubscriptionUids.length, 0);
+});
+
 test('linked deletes queue across posts and keep the confirmed recycle mode', async () => {
   const {state} = setup();
   state.immichCache = {linked:true};

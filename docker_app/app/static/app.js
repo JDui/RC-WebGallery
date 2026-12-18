@@ -713,6 +713,7 @@ function galleryApp(initialSettings = {}) {
     subscriptionReloadConfirmStep: 0,
     subscriptionDeleteConfirmUid: null,
     subscriptionDeleteConfirmStep: 0,
+    unsubscribingUid: null,
     subscriptionIconRefreshingUid: null,
     subscriptionExpanded: {},
     iconLoadFailures: {},
@@ -3498,6 +3499,7 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.subscriptionPanel = panel;
+      if (!this.unsubscribingUid) this.cancelSubscriptionDelete();
       this.xhsResetSteps = {};
       localStorage.setItem("subscription_panel", panel);
       this.scrollViewTop();
@@ -3746,6 +3748,7 @@ function galleryApp(initialSettings = {}) {
 
     toggleSubscriptionExpanded(uid) {
       const key = String(uid);
+      if (this.subscriptionDeleteConfirmUid === key && !this.unsubscribingUid) this.cancelSubscriptionDelete();
       this.subscriptionExpanded = {
         ...this.subscriptionExpanded,
         [key]: !this.subscriptionExpanded[key],
@@ -9752,13 +9755,17 @@ function galleryApp(initialSettings = {}) {
     },
 
     askSubscriptionDelete(uid) {
+      if (this.unsubscribingUid) return;
       const normalized = String(uid);
       if (this.subscriptionDeleteConfirmUid !== normalized) {
+        this.cancelSubscriptionReload();
         this.subscriptionDeleteConfirmUid = normalized;
         this.subscriptionDeleteConfirmStep = 1;
         return;
       }
-      this.subscriptionDeleteConfirmStep = Math.min(this.subscriptionDeleteConfirmStep + 1, 3);
+      if (!this.immichCache.linked) {
+        this.subscriptionDeleteConfirmStep = Math.min(this.subscriptionDeleteConfirmStep + 1, 3);
+      }
     },
 
     cancelSubscriptionDelete() {
@@ -9766,10 +9773,29 @@ function galleryApp(initialSettings = {}) {
       this.subscriptionDeleteConfirmStep = 0;
     },
 
+    async confirmUnsubscribe(uid) {
+      const key = String(uid);
+      if (this.unsubscribingUid || this.subscriptionDeleteConfirmUid !== key || this.subscriptionDeleteConfirmStep !== 1) return;
+      this.unsubscribingUid = key;
+      try {
+        const result = await this.api(`/api/subscriptions/${encodeURIComponent(key)}/unsubscribe`, { method: "POST" });
+        this.cancelSubscriptionDelete();
+        this.subscriptions = this.subscriptions.filter((item) => String(item.uid) !== key);
+        this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((item) => String(item) !== key);
+        this.notify("success", "已退订", result.message);
+        await Promise.allSettled([this.loadSubscriptions(), this.refreshMeta()]);
+      } catch (error) {
+        this.notify("error", "退订失败", error.message || "请稍后重试。");
+      } finally {
+        this.unsubscribingUid = null;
+      }
+    },
+
     async confirmSubscriptionDelete(uid) {
-      if (this.subscriptionDeleteConfirmUid !== String(uid) || this.subscriptionDeleteConfirmStep < 3) {
+      if (this.immichCache.linked || this.unsubscribingUid || this.subscriptionDeleteConfirmUid !== String(uid) || this.subscriptionDeleteConfirmStep < 3) {
         return;
       }
+      this.unsubscribingUid = String(uid);
       this.cancelSubscriptionDelete();
       this.notify("info", "正在提交退订任务", "");
       try {
@@ -9785,6 +9811,8 @@ function galleryApp(initialSettings = {}) {
         }
       } catch (error) {
         this.notify("error", "退订提交失败", error.message || "请稍后重试。");
+      } finally {
+        this.unsubscribingUid = null;
       }
     },
 
@@ -9793,13 +9821,6 @@ function galleryApp(initialSettings = {}) {
         return "全量校验拉取";
       }
       return "再次确认";
-    },
-
-    subscriptionDeleteLabel(uid) {
-      if (this.subscriptionDeleteConfirmUid !== String(uid)) {
-        return "退订并删除相关内容";
-      }
-      return this.subscriptionDeleteConfirmStep === 1 ? "再次确认" : "最后确认";
     },
 
     async toggleSubscriptionStatus(uid) {

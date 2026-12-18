@@ -899,32 +899,14 @@ def _refresh_subscription_icon_item(current: dict[str, Any], cookie: str | None)
     avatar_url = profile.get("face") or None
     if avatar_url:
         avatar_url, avatar_tiny_url = _cache_subscription_avatar(uid, avatar_url, cookie)
-        item = db.upsert_subscription(
-            uid=uid,
-            uname=profile.get("uname") or current.get("uname") or f"UID {uid}",
-            avatar_url=avatar_url,
-            avatar_tiny_url=avatar_tiny_url,
-            status=current.get("status", "active"),
-            pull_images=bool(current.get("pull_images")),
-            image_min_count=int(current.get("image_min_count", 1) or 1),
-            pull_livephoto=bool(current.get("pull_livephoto")),
-            include_forwarded=bool(current.get("include_forwarded")),
+        item = db.set_subscription_icon(
+            uid, avatar_url, avatar_tiny_url, uname=profile.get("uname") or current.get("uname") or f"UID {uid}",
         )
+        if not item:
+            return current, False, "订阅不存在"
         return item, True, None
 
-    if profile.get("uname"):
-        db.upsert_subscription(
-            uid=uid,
-            uname=profile.get("uname") or current.get("uname") or f"UID {uid}",
-            avatar_url=current.get("avatar_url"),
-            avatar_tiny_url=current.get("avatar_tiny_url"),
-            status=current.get("status", "active"),
-            pull_images=bool(current.get("pull_images")),
-            image_min_count=int(current.get("image_min_count", 1) or 1),
-            pull_livephoto=bool(current.get("pull_livephoto")),
-            include_forwarded=bool(current.get("include_forwarded")),
-        )
-    item = db.set_subscription_icon(uid, None) or db.get_subscription(uid) or current
+    item = db.set_subscription_icon(uid, None, uname=profile.get("uname") or None) or current
     return item, False, "未能获取 UP 主头像"
 
 
@@ -1116,17 +1098,12 @@ def refresh_subscription_profile(uid: str) -> dict[str, Any]:
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     avatar_url, avatar_tiny_url = _cache_subscription_avatar(uid, profile.get("face"), cookie)
-    item = db.upsert_subscription(
-        uid=uid,
+    item = db.set_subscription_icon(
+        uid, avatar_url or current.get("avatar_url"), avatar_tiny_url or current.get("avatar_tiny_url"),
         uname=profile.get("uname") or current.get("uname") or f"UID {uid}",
-        avatar_url=avatar_url or current.get("avatar_url"),
-        avatar_tiny_url=avatar_tiny_url or current.get("avatar_tiny_url"),
-        status=current.get("status", "active"),
-        pull_images=bool(current.get("pull_images")),
-        image_min_count=int(current.get("image_min_count", 1) or 1),
-        pull_livephoto=bool(current.get("pull_livephoto")),
-        include_forwarded=bool(current.get("include_forwarded")),
     )
+    if not item:
+        raise HTTPException(status_code=404, detail="订阅不存在")
     return {"ok": True, "message": "昵称已刷新", "item": item}
 
 
@@ -1173,6 +1150,22 @@ def pull_subscription(uid: str) -> dict[str, Any]:
         return pull_manager.start_subscription_pull(uid)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/subscriptions/{uid}/unsubscribe")
+def unsubscribe_subscription(uid: str) -> dict[str, Any]:
+    if not uid.isdigit():
+        raise HTTPException(status_code=400, detail="请输入有效的 UID")
+    try:
+        removed = pull_manager.unsubscribe_only(uid)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="订阅不存在")
+    return {
+        "ok": True, "message": "已下载、收藏和待审内容均已保留",
+        "sidebar_counts": db.refresh_sidebar_count_cache(["subscriptions"]),
+    }
 
 
 @app.delete("/api/subscriptions/{uid}")
