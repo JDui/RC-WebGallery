@@ -1153,27 +1153,19 @@ def pull_subscription(uid: str) -> dict[str, Any]:
 
 
 @app.post("/api/subscriptions/{uid}/unsubscribe")
-def unsubscribe_subscription(uid: str) -> dict[str, Any]:
-    if not uid.isdigit():
-        raise HTTPException(status_code=400, detail="请输入有效的 UID")
-    try:
-        removed = pull_manager.unsubscribe_only(uid)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if not removed:
-        raise HTTPException(status_code=404, detail="订阅不存在")
-    return {
-        "ok": True, "message": "已下载、收藏和待审内容均已保留",
-        "sidebar_counts": db.refresh_sidebar_count_cache(["subscriptions"]),
-    }
+def unsubscribe_subscription(uid: str) -> None:
+    # A cached 12.39 client confirmed keeping the files. Never reinterpret that as deletion.
+    raise HTTPException(status_code=409, detail="退订将同时删除相关内容，请刷新页面后重新确认")
 
 
 @app.delete("/api/subscriptions/{uid}")
-def delete_subscription(uid: str) -> dict[str, Any]:
+def delete_subscription(uid: str, linked: bool = False) -> dict[str, Any]:
+    if not uid.isdigit():
+        raise HTTPException(status_code=400, detail="请输入有效的 UID")
     try:
-        return pull_manager.unsubscribe_and_delete(uid)
+        return pull_manager.unsubscribe_and_delete(uid, linked)
     except RuntimeError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/pull/run")

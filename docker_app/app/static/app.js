@@ -713,6 +713,7 @@ function galleryApp(initialSettings = {}) {
     subscriptionReloadConfirmStep: 0,
     subscriptionDeleteConfirmUid: null,
     subscriptionDeleteConfirmStep: 0,
+    subscriptionDeleteLinked: false,
     unsubscribingUid: null,
     subscriptionIconRefreshingUid: null,
     subscriptionExpanded: {},
@@ -865,7 +866,7 @@ function galleryApp(initialSettings = {}) {
     destroy() {
       if (appDestroyed) return;
       appDestroyed = true;
-      clearTimeout(archiveTimer);
+      window.clearTimeout(archiveTimer);
       archivePending.clear();
       archiveSubmitting.clear();
       duplicateRequestToken += 1;
@@ -3464,6 +3465,12 @@ function galleryApp(initialSettings = {}) {
         const pending = pendingSubscriptionUids.size
           ? this.subscriptions.filter((item) => item.pendingUid && !saved.some((row) => String(row.uid) === item.pendingUid))
           : [];
+        const removed = new Set(this.subscriptions.filter((item) => !item.is_site).map((item) => String(item.uid)));
+        for (const item of saved) removed.delete(String(item.uid));
+        if (removed.size) {
+          this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((uid) => !removed.has(String(uid)));
+          if (removed.has(this.subscriptionDeleteConfirmUid)) this.cancelSubscriptionDelete();
+        }
         this.subscriptions = [...pending, ...saved];
         this.sidebarCounts = { ...this.sidebarCounts, subscriptions: saved.length };
         this.subscriptionExpanded = Object.fromEntries(
@@ -9756,59 +9763,37 @@ function galleryApp(initialSettings = {}) {
 
     askSubscriptionDelete(uid) {
       if (this.unsubscribingUid) return;
-      const normalized = String(uid);
-      if (this.subscriptionDeleteConfirmUid !== normalized) {
+      const key = String(uid);
+      if (this.subscriptionDeleteConfirmUid !== key) {
         this.cancelSubscriptionReload();
-        this.subscriptionDeleteConfirmUid = normalized;
+        this.subscriptionDeleteConfirmUid = key;
+        this.subscriptionDeleteLinked = !!this.immichCache.linked;
         this.subscriptionDeleteConfirmStep = 1;
         return;
       }
-      if (!this.immichCache.linked) {
-        this.subscriptionDeleteConfirmStep = Math.min(this.subscriptionDeleteConfirmStep + 1, 3);
-      }
+      this.subscriptionDeleteConfirmStep = 2;
     },
 
     cancelSubscriptionDelete() {
       this.subscriptionDeleteConfirmUid = null;
       this.subscriptionDeleteConfirmStep = 0;
-    },
-
-    async confirmUnsubscribe(uid) {
-      const key = String(uid);
-      if (this.unsubscribingUid || this.subscriptionDeleteConfirmUid !== key || this.subscriptionDeleteConfirmStep !== 1) return;
-      this.unsubscribingUid = key;
-      try {
-        const result = await this.api(`/api/subscriptions/${encodeURIComponent(key)}/unsubscribe`, { method: "POST" });
-        this.cancelSubscriptionDelete();
-        this.subscriptions = this.subscriptions.filter((item) => String(item.uid) !== key);
-        this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((item) => String(item) !== key);
-        this.notify("success", "已退订", result.message);
-        await Promise.allSettled([this.loadSubscriptions(), this.refreshMeta()]);
-      } catch (error) {
-        this.notify("error", "退订失败", error.message || "请稍后重试。");
-      } finally {
-        this.unsubscribingUid = null;
-      }
+      this.subscriptionDeleteLinked = false;
     },
 
     async confirmSubscriptionDelete(uid) {
-      if (this.immichCache.linked || this.unsubscribingUid || this.subscriptionDeleteConfirmUid !== String(uid) || this.subscriptionDeleteConfirmStep < 3) {
+      const key = String(uid);
+      if (this.unsubscribingUid || this.subscriptionDeleteConfirmUid !== key || this.subscriptionDeleteConfirmStep < 2) return;
+      const linked = this.subscriptionDeleteLinked;
+      this.cancelSubscriptionDelete();
+      if (linked !== !!this.immichCache.linked) {
+        this.notify("error", "联动状态已变化", "请重新确认退订和删除方式。");
         return;
       }
-      this.unsubscribingUid = String(uid);
-      this.cancelSubscriptionDelete();
-      this.notify("info", "正在提交退订任务", "");
+      this.unsubscribingUid = key;
       try {
-        const result = await this.api(`/api/subscriptions/${encodeURIComponent(uid)}`, { method: "DELETE" });
-        if (this.taskWasSubmitted(result)) {
-          this.applyQueuedTaskFeedback(result);
-          this.notify("info", "退订任务已提交", result.message || "完成后更新订阅列表，可在任务页面查看进度。");
-        } else {
-          this.selectedSubscriptionUids = this.selectedSubscriptionUids.filter((item) => item !== String(uid));
-          this.subscriptions = (this.subscriptions || []).filter((item) => String(item.uid) !== String(uid));
-          await Promise.allSettled([this.loadSubscriptions(), this.refreshMeta(), this.refreshGalleryAfterTask()]);
-          this.notify("success", "已退订", result.message);
-        }
+        const result = await this.api(`/api/subscriptions/${encodeURIComponent(key)}?linked=${linked}`, { method: "DELETE" });
+        this.applyQueuedTaskFeedback(result);
+        this.notify("info", "退订任务已提交", result.message || "完成后更新订阅列表，可在任务页面查看进度。");
       } catch (error) {
         this.notify("error", "退订提交失败", error.message || "请稍后重试。");
       } finally {

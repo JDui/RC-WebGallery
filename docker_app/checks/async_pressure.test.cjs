@@ -244,16 +244,23 @@ test('queued maintenance acceptance keeps displayed data and does not claim comp
   app.notify = (_tone, title) => notices.push(title);
   app.applyQueuedTaskFeedback = () => feedback++;
   app.clearLocalGalleryCaches = () => {};
-  app.api = async () => ({ ok: true, queued, stats: { image_files: 42 } });
+  const subscriptionRequests = [];
+  app.api = async (url, options) => {
+    if (url.startsWith('/api/subscriptions/')) subscriptionRequests.push([url, options?.method]);
+    return { ok: true, queued, stats: { image_files: 42 } };
+  };
   app.gallery = { items: [{ folder_name: 'existing' }], total: 1 };
   app.clearDataConfirmStep = 3;
   await app.confirmClearAllData();
   assert.equal(app.gallery.items[0].folder_name, 'existing');
   assert.equal(app.clearDataSubmitting, false);
   app.subscriptions = [{ uid: 'A' }]; app.selectedSubscriptionUids = ['A'];
-  app.subscriptionDeleteConfirmUid = 'A'; app.subscriptionDeleteConfirmStep = 3;
+  app.askSubscriptionDelete('A');
+  app.askSubscriptionDelete('A');
   await app.confirmSubscriptionDelete('A');
+  assert.deepEqual(subscriptionRequests, [['/api/subscriptions/A?linked=false', 'DELETE']]);
   assert.equal(app.subscriptions.length, 1);
+  assert.equal(app.selectedSubscriptionUids[0], 'A');
   await app.refreshStorageStats(true);
   assert.equal(app.storageStats.image_files, 42); assert.equal(app.storageStatsQueued, true);
   assert.equal(feedback, 3);

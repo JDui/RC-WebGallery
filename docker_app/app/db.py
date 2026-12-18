@@ -2757,8 +2757,31 @@ class Database:
                     where 'xhs_'||source_id||'_'||note_id=?)""", (item['folder_name'],))
             conn.execute("update trash_items set restored_at = ? where id = ?", (now_iso(), item_id))
 
-    def delete_folder(self, folder_name: str) -> None:
+    def delete_folder(self, folder_name: str, *, unsubscribe_uid: str | None = None, discard_waiting: bool = False) -> None:
         with self.connect() as conn:
+            if unsubscribe_uid is not None:
+                row = conn.execute(
+                    "select top_dynamic_id, source_dynamic_id from folders where folder_name=? and subscription_uid=?",
+                    (folder_name, unsubscribe_uid),
+                ).fetchone()
+                if not row:
+                    raise RuntimeError("贴文归属已变化，请重新确认退订")
+                if conn.execute(
+                    "select 1 from livephoto_pairs where folder_name=? and transaction_json is not null limit 1",
+                    (folder_name,),
+                ).fetchone():
+                    raise RuntimeError("Live Photo 正在处理，请完成后重试")
+                # Pair rows have no cascading FK and otherwise keep the files protected.
+                conn.execute("delete from livephoto_pairs where folder_name=?", (folder_name,))
+                conn.execute("delete from deleted_pair_marks where top_dynamic_id=? and source_dynamic_id=?", tuple(row))
+            if discard_waiting:
+                # An interrupted archive may still need its journal to restore files.
+                removed = conn.execute(
+                    "delete from waiting_posts where folder_name=? and state='waiting' and journal is null",
+                    (folder_name,),
+                )
+                if not removed.rowcount:
+                    raise RuntimeError("待审条目仍有归档操作未完成，请完成归档后重试")
             self._release_xhs_media(conn, folder_name)
             conn.execute("delete from folders where folder_name = ?", (folder_name,))
             conn.execute("delete from folder_index where folder_name = ?", (folder_name,))

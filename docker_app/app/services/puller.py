@@ -155,7 +155,6 @@ class PullManager:
         self.priority = priority
         self._lock = threading.Lock()
         self._queue_lock = threading.RLock()
-        self._unsubscribe_lock = threading.Lock()
         self._queue: deque[QueuedTask] = deque()
         self._next_queue_id = 1
         self._active_task_key: str | None = None
@@ -414,44 +413,100 @@ class PullManager:
         if cache and cache.sync.enabled is True:
             raise RuntimeError("此操作会直接清理原文件。请使用图库回收站，或先关闭 Immich 回收站联动")
 
-    def unsubscribe_only(self, uid: str) -> bool:
-        # A queued destructive request must not outlive a successful keep-content response.
-        with self._unsubscribe_lock:
-            key = self._task_key("unsubscribe", (str(uid),))
-            with self._queue_lock:
-                if self._active_task_key == key or any(task.key == key for task in self._queue):
-                    raise RuntimeError("该订阅已有删除内容任务，请先在任务队列中查看或取消")
-            return self.db.delete_subscription(uid)
+    def _check_unsubscribe_mode(self, linked: bool) -> None:
+        cache = self.storage.immich_cache
+        if bool(cache and cache.sync.enabled) != linked:
+            raise RuntimeError("Immich 回收站联动状态已变化，请刷新后重新确认退订")
 
-    def unsubscribe_and_delete(self, uid: str) -> dict[str, Any]:
-        self._guard_local_delete()
-        with self._unsubscribe_lock:
-            if not self.db.get_subscription(uid):
-                raise RuntimeError("订阅不存在")
-            queued = self._queue_or_start("unsubscribe", "退订并删除相关内容", self._run_unsubscribe, str(uid), queue_rank=10)
-        return {"ok": True, "queued": queued, "message": "退订和相关内容清理已加入任务队列"}
+    def unsubscribe_and_delete(self, uid: str, linked: bool = False) -> dict[str, Any]:
+        self._check_unsubscribe_mode(linked)
+        if not uid.isdigit() or not self.db.get_subscription(uid):
+            raise RuntimeError("订阅不存在")
+        queued = self._queue_or_start(
+            "unsubscribe", "退订并删除相关内容", self._run_unsubscribe, uid, linked, queue_rank=10,
+        )
+        return {"ok": True, "queued": queued, "message": "正在排队，完成后更新订阅列表" if queued else "正在清理该 UP 主的内容"}
 
-    def _run_unsubscribe(self, uid: str) -> None:
+    def _unsubscribe_folder(self, uid: str, name: str, linked: bool) -> str:
+        # Serialize with archive moves and individual deletions, but never hold the
+        # database writer while waiting for Immich to confirm a remote move.
+        with self.storage.download_guard(name):
+            self._check_unsubscribe_mode(linked)
+            folder = self.db.get_folder(name)
+            if not folder:
+                return "skipped"
+            if str(folder.get("subscription_uid")) != uid or name.startswith(("xhs_", "site_")):
+                raise RuntimeError("贴文归属已变化，请重新确认退订")
+            pool = self.storage.waiting
+            state = pool.status(name)["state"] if pool else "archived"
+            if state not in ("waiting", "archived"):
+                raise RuntimeError("贴文正在归档，请在归档完成后重试")
+            if linked and state == "archived":
+                assets = self.db.list_assets_for_folder(name)
+                if assets and not self.db.visible_assets(assets):
+                    return "skipped"
+                self.storage.immich_cache.sync.move(name)
+                return "recycled"
+
+            # Persist the cleanup job before removing its last database reference.
+            # The cleanup worker rechecks references and skips any surviving folder.
+            with self.db._write_lock:
+                if pool and pool.status(name)["state"] != state:
+                    raise RuntimeError("贴文归档状态已变化，请重试")
+                if state == "waiting":
+                    root = pool.root.resolve()
+                    dirs = (self.storage.image_folder(name), self.storage.livephoto_folder(name))
+                    if pool.root.is_symlink() or any(
+                        path.name != name or not path.resolve().is_relative_to(root) for path in dirs
+                    ):
+                        raise RuntimeError("待审文件路径与归档状态不一致，已停止删除")
+                self._check_unsubscribe_mode(linked)
+                self._run_background_cleanup(self._remove_folder_files, name)
+                self.db.delete_folder(name, unsubscribe_uid=uid, discard_waiting=state == "waiting")
+            return "removed"
+
+    def _run_unsubscribe(self, uid: str, linked: bool) -> None:
         task_id = self.db.create_task_run("unsubscribe", "running", "退订并删除相关内容")
-        removed_folders = 0
+        stats = {"uid": uid, "linked": linked, "removed": 0, "recycled": 0, "skipped": 0}
+        processed = 0
+        message = "退订未完成"
         try:
-            self._guard_local_delete()
+            self._check_unsubscribe_mode(linked)
+            subscription = self.db.get_subscription(uid)
+            if not subscription:
+                raise RuntimeError("订阅不存在")
+            # A partial run must not pull deleted Waiting posts back in before a retry.
+            self.db.update_subscription_status(uid, "paused")
+            total = self.db.folder_count([uid])
             for folder in self.db.iter_folders(subscription_uids=[uid]):
                 self._cooperate()
-                self.db.clear_deleted_pair_marks(folder["top_dynamic_id"], folder["source_dynamic_id"])
-                self.db.delete_folder(folder["folder_name"])
-                self._run_background_cleanup(self._remove_folder_files, folder["folder_name"])
-                removed_folders += 1
+                self._set_progress(
+                    "unsubscribe", f"正在清理第 {processed + 1}/{total} 条贴文",
+                    processed=processed, total=total, current=subscription.get("uname") or uid,
+                    target="退订并删除相关内容", next_step="清理完成后移除订阅", stats=stats,
+                )
+                outcome = self._unsubscribe_folder(uid, folder["folder_name"], linked)
+                stats[outcome] += 1
+                processed += 1
+            self._check_unsubscribe_mode(linked)
             self.db.delete_subscription(uid)
-            self.db.finish_task_run(task_id, "success", "已退订，文件清理将继续执行", {"removed_folders": removed_folders})
-            self._status = {"running": False, "message": "已退订，文件清理将继续执行", "mode": "idle"}
+            message = "已退订"
+            if stats["recycled"]:
+                message += f"，{stats['recycled']} 条贴文已移入 Immich 回收站"
+            if stats["removed"]:
+                message += f"，{stats['removed']} 条本地贴文已移除，文件清理将在后台继续"
+            self.db.finish_task_run(task_id, "success", message, stats)
         except Exception as exc:
-            self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", str(exc),
-                                    {"removed_folders": removed_folders, "error": str(exc)})
-            self._status = {"running": False, "message": str(exc), "mode": "idle"}
+            message = f"退订未完成，已处理 {processed} 条。{exc}"
+            self.db.finish_task_run(task_id, "cancelled" if self._cancel_requested else "failed", message,
+                                    {**stats, "error": str(exc)})
         finally:
-            self._release()
-            self._run_next_queued_task()
+            self._status = {"running": False, "message": message, "mode": "idle"}
+            try:
+                self.db.refresh_sidebar_count_cache(["all", "favorites", "livephoto", "video", "tasks", "subscriptions"])
+            finally:
+                self._release()
+                self._run_next_queued_task()
 
     def start_review_approval(self, item_id: int) -> dict[str, Any]:
         # Reserve the short metadata write before touching the queue lock. A
