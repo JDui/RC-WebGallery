@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import http.client
 import ipaddress
 import shutil
@@ -51,7 +52,7 @@ class PinnedConnection(http.client.HTTPSConnection):
 
 
 def download_public_media(url: str, target: Path, *, max_bytes: int = 512 * 1024 * 1024,
-                          cancelled=None, timeout: float = 300.0) -> dict:
+                          cancelled=None, timeout: float = 300.0, expected_kind: str | None = None) -> dict:
     part = target.with_suffix('.part')
     target.parent.mkdir(parents=True, exist_ok=True)
     response = connection = None
@@ -109,7 +110,9 @@ def download_public_media(url: str, target: Path, *, max_bytes: int = 512 * 1024
             raise MediaRejected('MEDIA_REDIRECT_LIMIT')
         stage = 'validate'
         mime = response.getheader('Content-Type', '').split(';')[0].lower()
-        if mime not in {'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'video/mp4'}:
+        binary_video = (expected_kind in ('video', 'livephoto')
+                        and mime.strip() in ('application/octet-stream', 'binary/octet-stream'))
+        if not binary_video and mime not in {'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'video/mp4'}:
             raise MediaRejected('MEDIA_TYPE_REJECTED', {'mime': mime[:64], 'host': host})
         length = int(response.getheader('Content-Length', '0'))
         if length > max_bytes or shutil.disk_usage(target.parent).free < max(length, 8 * 1024 * 1024) + 128 * 1024 * 1024:
@@ -142,22 +145,46 @@ def download_public_media(url: str, target: Path, *, max_bytes: int = 512 * 1024
             stage = 'verify'
             with part.open('rb') as media_file:
                 header = media_file.read(32)
+            if binary_video and header[4:8] != b'ftyp':
+                raise MediaRejected('MEDIA_MAGIC_REJECTED')
             if b'ftyp' not in header:
                 raise MediaRejected('MEDIA_MAGIC_REJECTED')
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise MediaRejected('MEDIA_TIME_LIMIT', {'stage': stage})
             stage = 'probe'
+            if binary_video:
+                # A generic CDN response is untrusted. Require a real video
+                # stream, not an audio file with cover art or a playlist.
+                try:
+                    result = subprocess.run([
+                        'ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
+                        '-select_streams', 'V:0', '-show_entries', 'stream=codec_type,width,height',
+                        '-of', 'json', str(part)], capture_output=True, check=True, timeout=min(15, remaining))
+                    stream = json.loads(result.stdout)['streams'][0]
+                    if (stream.get('codec_type') != 'video' or not stream.get('width')
+                            or not stream.get('height') or stream['width'] * stream['height'] > 100000000):
+                        raise MediaRejected('MEDIA_DECODE_REJECTED')
+                except subprocess.TimeoutExpired:
+                    raise MediaRejected('MEDIA_TIME_LIMIT', {'stage': stage}) from None
+                except (OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError):
+                    raise MediaRejected('MEDIA_DECODE_REJECTED') from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MediaRejected('MEDIA_TIME_LIMIT', {'stage': stage})
             try:
                 import imageio_ffmpeg
                 executable = imageio_ffmpeg.get_ffmpeg_exe()
             except (ImportError, OSError, RuntimeError):
-                executable = None
+                executable = shutil.which("ffmpeg")
             probe = None
             if executable:
                 try:
-                    probe = subprocess.run([executable, '-hide_banner', '-i', str(part),
-                                            '-frames:v', '1', '-f', 'null', '-'], capture_output=True,
+                    options = ['-xerror', '-abort_on', 'empty_output', '-protocol_whitelist', 'file',
+                               '-f', 'mov'] if binary_video else []
+                    mapping = ['-map', '0:V:0'] if binary_video else []
+                    probe = subprocess.run([executable, '-hide_banner', *options, '-i', str(part),
+                                            *mapping, '-frames:v', '1', '-f', 'null', '-'], capture_output=True,
                                            timeout=max(1.0, min(60.0, remaining)))
                 except subprocess.TimeoutExpired:
                     raise MediaRejected('MEDIA_TIME_LIMIT', {'stage': stage}) from None
@@ -166,6 +193,10 @@ def download_public_media(url: str, target: Path, *, max_bytes: int = 512 * 1024
                     # The ftyp magic and Content-Length already passed, so keep
                     # the video with empty metadata instead of failing the note.
                     probe = None
+            if binary_video:
+                if probe is None:
+                    raise MediaRejected('MEDIA_DECODE_REJECTED')
+                mime = 'video/mp4'
             if probe is not None and probe.returncode:
                 raise MediaRejected('MEDIA_DECODE_REJECTED', {'returncode': probe.returncode})
             if probe is not None:

@@ -22,6 +22,14 @@ from app.services.xhs.sync import XhsConflict, XhsSyncService, update_note_web_u
 from app.services.xhs.worker_client import WorkerError, XhsWorkerClient
 
 
+# A normal scan can resolve only notes observed in this session. Explicit
+# media repair has its own discovery pass and bypasses the retry cooldown.
+_PENDING_SQL = """d.status not in ('ready','blocked') and (
+    ? is null or d.status='approved' or (d.last_scan_id=? and (
+        d.status not in ('failed','partial') or julianday(d.updated_at)<=julianday('now','-1 day')
+    )))"""
+
+
 class XhsManager:
     # 这些失败状态可能只是一次性风控/页面抖动（explore 侧栏未及时渲染、验证码、限流），
     # profile 里的 cookie 往往仍然有效：允许节流式静默复检自动恢复，而不是一律逼用户重新扫码。
@@ -350,12 +358,14 @@ class XhsManager:
                 else:
                     with self.db.connect() as conn:
                         wanted = {row[0] for row in conn.execute('''select l.note_id from xhs_like_state l
-                            join xhs_note_downloads d on d.post_id=l.site_post_id where l.source_id=? and d.status!='ready' ''', (source['source_id'],))}
-                    for index, page in enumerate(self.worker.pages(session_id, cooperate)):
+                            join xhs_note_downloads d on d.post_id=l.site_post_id where l.source_id=? and d.status not in ('ready','blocked') ''', (source['source_id'],))}
+                    pages = self.worker.pages(session_id, cooperate) if wanted else ()
+                    for index, page in enumerate(pages):
                         wanted.difference_update(note.note_id for note in page.notes)
                         if not wanted or page.end_of_feed or index >= 99:
                             break
-                self._download_pending(source, session_id, stats, cooperate, progress)
+                scan_id = None if job['media_only'] else stats['discovery']['scan_id']
+                self._download_pending(source, session_id, stats, cooperate, progress, scan_id=scan_id)
             if stats['errors']:
                 state = 'partial'
         except Exception as exc:
@@ -367,7 +377,10 @@ class XhsManager:
         stats['error_category'] = category
         with self.db.connect() as conn:
             conn.execute('update xhs_jobs set state=?, finished_at=?, error_category=? where job_id=?', (state, now_iso(), category, job_id))
-        self.db.finish_task_run(job['task_id'], state, {'success': '小红书同步完成', 'partial': '小红书同步部分完成，可重试媒体',
+        success = '小红书媒体补拉完成' if job['media_only'] else '小红书同步完成'
+        if stats.get('retry_errors'):
+            success += f"，历史媒体仍有 {stats['retry_errors']} 条待补拉"
+        self.db.finish_task_run(job['task_id'], state, {'success': success, 'partial': '小红书同步部分完成，可重试媒体',
                                                      'cancelled': '小红书同步已取消', 'failed': '小红书同步失败，请检查登录或重试'}[state], stats)
         self.db.refresh_sidebar_count_cache(['all', 'livephoto', 'tasks', 'subscriptions', 'sites'])
         return {'state': state, **stats}
@@ -393,17 +406,19 @@ class XhsManager:
             if thread:
                 thread.join(timeout=2)
 
-    def _download_pending(self, source, session_id, stats, cooperate, progress):
+    def _download_pending(self, source, session_id, stats, cooperate, progress, *, scan_id=None):
         with self.db.connect() as conn:
-            total, last_id = conn.execute('''select count(*),coalesce(max(p.id),0)
+            total, last_id = conn.execute(f'''select count(*),coalesce(max(p.id),0)
                 from xhs_note_downloads d join site_posts p on p.id=d.post_id join xhs_like_state l on l.site_post_id=p.id
-                where p.source_id=? and d.status != 'ready' ''', (source['source_id'],)).fetchone()
+                where p.source_id=? and {_PENDING_SQL}''', (source['source_id'], scan_id, scan_id)).fetchone()
         quota = source['media_quota_mb'] * 1024 * 1024
-        for index, post in enumerate(self._pending_posts(source['source_id'], int(last_id))):
+        for index, post in enumerate(self._pending_posts(source['source_id'], int(last_id), scan_id=scan_id)):
             if cooperate:
                 cooperate()
             if progress:
                 progress(index, int(total))
+            historical = scan_id is not None and post['download_status'] in ('failed', 'partial')
+            error_key = 'retry_errors' if historical else 'errors'
             dynamic_id = f"site:{source['source_id']}:{post['id']}"
             if (post['is_blocked'] or self.db.is_blacklisted(dynamic_id, dynamic_id)
                     or self.db.is_site_post_in_active_trash(source['source_id'], post['url'])):
@@ -411,7 +426,10 @@ class XhsManager:
                 self._note_result(post['id'], 'blocked', 'MANUAL_EXCLUDED')
                 continue
             try:
-                resolved = self.worker.request('POST', f'/sessions/{session_id}/resolve', {'note_id': post['note_id']})
+                payload = {'note_id': post['note_id']}
+                if scan_id is None or post['download_status'] == 'approved':
+                    payload['saved_url'] = post['url']
+                resolved = self.worker.request('POST', f'/sessions/{session_id}/resolve', payload)
                 raw_assets = resolved.get('assets')
                 # 一张图最多「静态图 + 实况」两条，上限按配对后的条数放宽。
                 if not isinstance(raw_assets, list) or not raw_assets or len(raw_assets) > 200:
@@ -520,14 +538,14 @@ class XhsManager:
                 self._note_result(post['id'], 'partial' if live_errors else 'ready',
                                   live_errors[0] if live_errors else None)
                 if live_errors:
-                    stats['errors'] += 1
+                    stats[error_key] = stats.get(error_key, 0) + 1
                 stored_assets = [item for item in self.db.list_site_assets(post['id']) if item['status'] == 'ready']
                 stats['added_items'].append({'folder_name': folder, 'top_dynamic_id': dynamic_id, 'source_dynamic_id': dynamic_id,
                                              'title': post['title'], 'new_post': True, 'saved_files': len(stored_assets),
                                              'image_count': sum(1 for item in stored_assets if item['media_type'] == 'image'),
                                              'livephoto_count': sum(1 for item in stored_assets if item['media_type'] == 'livephoto')})
             except Exception as exc:
-                stats['errors'] += 1
+                stats[error_key] = stats.get(error_key, 0) + 1
                 if isinstance(exc, WorkerError):
                     category, diagnostic = exc.category, exc.diagnostic
                 elif isinstance(exc, LivePhotoError):
@@ -543,15 +561,15 @@ class XhsManager:
                                 'CANCELLED', 'MEDIA_CANCELLED'}:
                     raise
 
-    def _pending_posts(self, source_id, last_id, *, batch_size=100):
+    def _pending_posts(self, source_id, last_id, *, scan_id=None, batch_size=100):
         after = 0
         while after < last_id:
             with self.db.connect() as conn:
-                page = [dict(row) for row in conn.execute('''select p.*,l.note_id,l.note_type,l.author_id,l.author_name,
+                page = [dict(row) for row in conn.execute(f'''select p.*,l.note_id,l.note_type,l.author_id,l.author_name,
                     d.status as download_status,d.media_revision from xhs_note_downloads d
                     join site_posts p on p.id=d.post_id join xhs_like_state l on l.site_post_id=p.id
-                    where p.source_id=? and d.status != 'ready' and p.id>? and p.id<=?
-                    order by p.id limit ?''', (source_id, after, last_id, batch_size))]
+                    where p.source_id=? and {_PENDING_SQL} and p.id>? and p.id<=?
+                    order by p.id limit ?''', (source_id, scan_id, scan_id, after, last_id, batch_size))]
             if not page:
                 return
             after = int(page[-1]['id'])

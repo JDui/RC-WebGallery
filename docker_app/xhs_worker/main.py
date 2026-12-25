@@ -103,7 +103,8 @@ def create_app(runtime=None, token: str | None = None):
             return await perform(app.state.runtime.unlike, session_id, identifier(payload.get('note_id')))
         if action == 'resolve':
             payload = await request.json()
-            return await perform(app.state.runtime.resolve, session_id, identifier(payload.get('note_id')))
+            return await perform(app.state.runtime.resolve, session_id, identifier(payload.get('note_id')),
+                                 payload.get('saved_url'))
         raise HTTPException(404)
 
     @app.get('/sessions/{session_id}/assets/{note_id}/{ordinal}/{kind}')

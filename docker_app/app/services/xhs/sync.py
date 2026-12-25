@@ -194,7 +194,7 @@ class XhsSyncService:
                        where l.source_id = ? and a.status not in ('ready','duplicate','excluded')""", (source_id,),
                 ).fetchone()[0]
                 item['pending_notes'] = conn.execute('''select count(*) from xhs_note_downloads d join site_posts p on p.id=d.post_id
-                    where p.source_id=? and d.status!='ready' ''', (source_id,)).fetchone()[0]
+                    where p.source_id=? and d.status not in ('ready','blocked') ''', (source_id,)).fetchone()[0]
                 item['last_full_at'] = conn.execute("select max(finished_at) from xhs_sync_runs where source_id=? and complete_snapshot=1", (source_id,)).fetchone()[0]
                 item['last_incremental_at'] = conn.execute("select max(finished_at) from xhs_sync_runs where source_id=? and result='SUCCESS_INCREMENTAL'", (source_id,)).fetchone()[0]
                 items.append(item)

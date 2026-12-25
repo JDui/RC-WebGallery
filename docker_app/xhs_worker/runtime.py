@@ -794,13 +794,21 @@ class BrowserRuntime:
             self.state = 'STRUCTURE_CHANGED'
             raise BrowserFault(self.state)
 
-    async def resolve(self, session_id, note_id):
+    async def resolve(self, session_id, note_id, saved_url=None):
         async with self.lock:
             self._require_session(session_id)
             note_id = identifier(note_id)
             if note_id not in self.seen:
                 raise BrowserFault('NOTE_NOT_OBSERVED')
-            if note_id not in self.note_links:
+            if note_id not in self.note_links and saved_url:
+                # Fresh list links take priority. Never navigate to an arbitrary
+                # stored URL, or make a saved link available for unlike actions.
+                try:
+                    saved_url = note_url(saved_url, note_id)
+                except ValueError:
+                    raise BrowserFault('NOTE_LINK_UNAVAILABLE') from None
+            detail_url = self.note_links.get(note_id) or saved_url
+            if not detail_url:
                 raise BrowserFault('NOTE_LINK_UNAVAILABLE')
             detail = await self.context.new_page()
             player_responses = []
@@ -814,7 +822,7 @@ class BrowserRuntime:
             try:
                 self._detail_note_id = note_id
                 self.detail_payload.pop(note_id, None)
-                await detail.goto(self.note_links[note_id], wait_until='domcontentloaded')
+                await detail.goto(detail_url, wait_until='domcontentloaded')
                 await asyncio.sleep(human_interval())
                 if urlsplit(getattr(detail, 'url', '')).path.rstrip('/') == '/login':
                     raise BrowserFault('NOTE_DETAIL_LOGIN_REQUIRED')
@@ -915,7 +923,7 @@ class BrowserRuntime:
                         'livephoto_seen': sum(1 for image in images if live_photo_seen(image)),
                         'livephoto_assets': motion_count})
                 from dataclasses import asdict
-                note['url'] = self.note_links[note_id]
+                note['url'] = detail_url
                 parsed_note = XhsNote.parse(note)
                 safe_note = asdict(parsed_note)
                 safe_note['assets'] = [asdict(asset) for asset in parsed_note.assets]
@@ -1022,7 +1030,7 @@ class BrowserRuntime:
                     break
                 try:
                     metadata = await asyncio.to_thread(
-                        download_public_media, candidate, target, cancelled=cancelled,
+                        download_public_media, candidate, target, cancelled=cancelled, expected_kind=key[2],
                         timeout=remaining if cap is None else min(cap, remaining),
                     )
                     return target, metadata
