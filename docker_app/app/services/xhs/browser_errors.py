@@ -8,7 +8,7 @@ BROWSER_ERRORS = {
     'BROWSER_MISSING_DEPENDENCIES': ('当前镜像缺少浏览器运行库', '请使用完整的本版本主应用镜像，不要只替换应用代码。'),
     'BROWSER_UNSUPPORTED_CPU': ('当前处理器无法运行内置 Chromium', '请确认 NAS 的处理器架构与镜像一致，并检查处理器指令集兼容性。'),
     'BROWSER_OUT_OF_MEMORY': ('启动浏览器时内存不足', '请增加主容器内存上限，并使用默认配置中的共享内存设置。'),
-    'PROFILE_BUSY': ('浏览器配置目录被其他进程占用', '请停止使用相同配置目录的旧应用实例后重试，不要删除登录数据。'),
+    'PROFILE_BUSY': ('浏览器配置正在使用或无法确认旧锁已失效', '请检查是否有其他实例使用同一配置目录，稍后重试。无需删除登录数据。'),
     'BROWSER_UNAVAILABLE': ('内置 Chromium 启动失败', '请使用本版本默认 Compose 重建主容器；如仍失败，请查看页面的浏览器启动诊断。'),
 }
 
@@ -26,6 +26,10 @@ def launch_diagnostic(error) -> dict:
         ('BROWSER_OUT_OF_MEMORY', ('out of memory', 'cannot allocate memory', 'oom-kill')),
     ]
     category = next((key for key, patterns in groups if any(pattern in message for pattern in patterns)), 'BROWSER_UNAVAILABLE')
+    return browser_diagnostic(category)
+
+
+def browser_diagnostic(category: str) -> dict:
     title, action = BROWSER_ERRORS[category]
     return {'category': category, 'message': title, 'action': action, 'sandbox_enabled': True}
 

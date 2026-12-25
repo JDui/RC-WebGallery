@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
-import fcntl
 import hashlib
 import hmac
 import math
@@ -20,8 +19,9 @@ from uuid import uuid4
 
 from app.services.utils import human_interval
 from app.services.xhs.models import MAX_ASSETS, MAX_NOTES, XhsNote, identifier, note_url
-from app.services.xhs.browser_errors import launch_diagnostic
+from app.services.xhs.browser_errors import browser_diagnostic, launch_diagnostic
 from xhs_worker.media import MediaRejected, download_public_media
+from xhs_worker.profile_lock import ProfileBusy, acquire_profile_lock, recover_idle_profile
 from xhs_worker.parser import extract_detail_note, normalize_note, response_page, media_url, extract_video_candidates, extract_live_candidates, live_photo_seen, video_diagnostic
 
 
@@ -84,8 +84,11 @@ class BrowserRuntime:
                 if stale.is_file() and not stale.is_symlink():
                     stale.unlink(missing_ok=True)
         self.profile = root / 'chromium-profile'
+        recover_idle_profile(root)
         self.lock = asyncio.Lock()
         self.profile_lock = None
+        self._browser_closed = False
+        self._lifecycle_changed = asyncio.Event()
         self.playwright = self.context = self.page = None
         self.state, self.owner_key = 'LOGIN_REQUIRED', None
         self.profile_url = None
@@ -93,6 +96,7 @@ class BrowserRuntime:
         self.session_id = None
         self.session_deadline = 0.0
         self.queue = deque(maxlen=12)
+        self._likes_ready = asyncio.Event()
         self.assets = {}
         self.asset_candidates = {}
         self.observed_motion = {}
@@ -118,13 +122,12 @@ class BrowserRuntime:
         if self.context:
             return
         self._closing = False
-        handle = (self.root / '.profile.lock').open('a')
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()
-            raise BrowserFault('PROFILE_BUSY') from None
-        self.profile_lock = handle
+            self.profile_lock = acquire_profile_lock(self.root)
+        except ProfileBusy:
+            self.state = 'PROFILE_BUSY'
+            self.last_launch_error = browser_diagnostic(self.state)
+            raise BrowserFault(self.state, self.last_launch_error) from None
         try:
             self.playwright = await async_playwright().start()
             environment = {key: value for key, value in os.environ.items() if 'proxy' not in key.lower()}
@@ -136,12 +139,18 @@ class BrowserRuntime:
             self.context.set_default_timeout(20000)
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
             self.context.on('response', self._on_response)
+            self.context.on('close', self._on_browser_closed)
             self.last_launch_error = None
         except Exception as exc:
             self.last_launch_error = launch_diagnostic(exc)
             await self._close()
             self.state = self.last_launch_error['category']
             raise BrowserFault(self.state) from None
+
+    def _on_browser_closed(self, context):
+        if context is self.context and not self._closing:
+            self._browser_closed = True
+            self._lifecycle_changed.set()
 
     async def _close(self):
         # Detach before cancelling: context.close() itself emits responses.
@@ -166,12 +175,15 @@ class BrowserRuntime:
             except Exception:
                 pass
         self.context = self.playwright = self.page = None
+        self._browser_closed = False
         if self.profile_lock:
-            fcntl.flock(self.profile_lock, fcntl.LOCK_UN)
             self.profile_lock.close()
             self.profile_lock = None
+            recover_idle_profile(self.root)
         for path in self.work.glob('vnc-*'):
             path.unlink(missing_ok=True)
+        if self.login_deadline or self.session_deadline:
+            self._lifecycle_changed.set()
         self.login_deadline = 0
         self.login_frames.clear()
         self.capture_tasks.clear()
@@ -207,6 +219,12 @@ class BrowserRuntime:
             self.queue.clear()
             return
         task = asyncio.create_task(self._capture(response, self._capture_epoch))
+        if '/note/like/page' in path:
+            epoch = self._capture_epoch
+            def on_list_done(_):
+                if epoch == self._capture_epoch and (self.queue or self.state != 'RUNNING'):
+                    self._likes_ready.set()
+            task.add_done_callback(on_list_done)
         self.capture_tasks.add(task)
         task.add_done_callback(self.capture_tasks.discard)
 
@@ -330,6 +348,7 @@ class BrowserRuntime:
                 await self.page.goto('https://www.xiaohongshu.com/explore', wait_until='domcontentloaded')
                 self.state = 'LOGIN_IN_PROGRESS'
                 self.login_deadline = time.monotonic() + 600
+                self._lifecycle_changed.set()
                 self.qr_misses = self.qr_reloads = self.qr_login_clicks = 0
                 return {'state': self.state, 'viewer_password': password, 'expires_in': 600}
             except BrowserFault as exc:
@@ -618,6 +637,43 @@ class BrowserRuntime:
                 await self._close()
             return {'state': self.state, 'owner_key': self.owner_key, 'avatar_url': self.avatar_url}
 
+    async def _open_likes(self):
+        from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+        # Only the owner's profile navigation may be clicked. A note card
+        # can contain exactly the same text and would toggle a real like.
+        tab = self.page.locator(
+            '.xhs-user-page-primary-tabs .reds-tab-item:visible, '
+            '.user-page .reds-tabs-list .reds-tab-item:visible, '
+            '[role="tablist"] [role="tab"]:visible'
+        ).filter(has_text=re.compile(r'^\s*(?:赞过|点赞)\s*$')).first
+        try:
+            await tab.wait_for(state='visible', timeout=12000)
+        except PlaywrightTimeout:
+            if await self._challenge_box():
+                raise BrowserFault('NEEDS_MANUAL_VERIFICATION') from None
+            raise BrowserFault('LIKES_NOT_VISIBLE') from None
+        await asyncio.sleep(human_interval())
+        expected, current = urlsplit(self.profile_url), urlsplit(self.page.url)
+        if (current.scheme != 'https' or current.netloc != 'www.xiaohongshu.com'
+                or current.path.rstrip('/') != expected.path.rstrip('/')):
+            raise BrowserFault('NEEDS_REBIND')
+        if await self._challenge_box():
+            raise BrowserFault('NEEDS_MANUAL_VERIFICATION')
+        self._likes_ready.clear()
+        self.state = 'RUNNING'
+        await tab.click(timeout=8000)
+        # Wait for a parsed list before scrolling. Never mask a first-page
+        # failure by resetting the worker state after the click.
+        try:
+            await asyncio.wait_for(self._likes_ready.wait(), timeout=15)
+        except asyncio.TimeoutError:
+            if await self._challenge_box():
+                raise BrowserFault('NEEDS_MANUAL_VERIFICATION') from None
+            raise BrowserFault('STRUCTURE_CHANGED') from None
+        if self.state != 'RUNNING':
+            raise BrowserFault(self.state)
+
     async def session_start(self, owner_key, allowed_notes=()):
         async with self.lock:
             if self.session_id or self.login_deadline:
@@ -634,20 +690,10 @@ class BrowserRuntime:
                     raise BrowserFault('NEEDS_REBIND')
                 self.owner_key = actual
                 await self.page.goto(self.profile_url, wait_until='domcontentloaded')
-                likes = self.page.get_by_text('点赞', exact=True)
-                visible_like = None
-                for index in range(await likes.count()):
-                    if await likes.nth(index).is_visible():
-                        visible_like = likes.nth(index)
-                        break
-                if visible_like is None:
-                    raise BrowserFault('LIKES_NOT_VISIBLE')
-                await asyncio.sleep(human_interval())
-                await visible_like.click()
-                await asyncio.sleep(human_interval())
+                await self._open_likes()
                 self.session_id = uuid4().hex
                 self.session_deadline = time.monotonic() + 1800
-                self.state = 'RUNNING'
+                self._lifecycle_changed.set()
                 return {'session_id': self.session_id, 'owner_key': actual}
             except Exception as exc:
                 await self._close()
@@ -1013,14 +1059,17 @@ class BrowserRuntime:
     async def session_close(self, session_id):
         async with self.lock:
             self._require_session(session_id)
-            await self._close()
-            self.session_id = None
-            self.session_deadline = 0
-            if self.state == 'RUNNING':
-                self.state = 'READY'
-            for path in self.work.glob('*.media'):
-                path.unlink(missing_ok=True)
+            await self._finish_session()
             return {'state': self.state}
+
+    async def _finish_session(self):
+        await self._close()
+        self.session_id = None
+        self.session_deadline = 0
+        if self.state == 'RUNNING':
+            self.state = 'READY'
+        for path in self.work.glob('*.media'):
+            path.unlink(missing_ok=True)
 
     async def revoke(self):
         async with self.lock:
@@ -1033,10 +1082,30 @@ class BrowserRuntime:
 
     async def reap(self):
         while True:
-            await asyncio.sleep(5)
-            if self.login_deadline and time.monotonic() > self.login_deadline:
-                async with self.lock:
+            async with self.lock:
+                # A close notification or timer may belong to an older context.
+                # Recheck after taking the same lock as login and sync operations.
+                self._lifecycle_changed.clear()
+                now = time.monotonic()
+                if self._browser_closed:
+                    await self._finish_session()
+                    self.state = 'WORKER_ERROR'
+                    continue
+                if self.login_deadline and now >= self.login_deadline:
                     await self._close()
                     self.state = 'LOGIN_REQUIRED'
-            if self.session_id and time.monotonic() > self.session_deadline:
-                await self.session_close(self.session_id)
+                    continue
+                if self.session_id and now >= self.session_deadline:
+                    await self._finish_session()
+                    continue
+                deadline = self.login_deadline or self.session_deadline
+
+            # Idle workers have no timer. Activity only extends a sync deadline,
+            # so its original wake-up can safely recheck the new expiry.
+            if not deadline:
+                await self._lifecycle_changed.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._lifecycle_changed.wait(), deadline - now)
+                except asyncio.TimeoutError:
+                    pass
