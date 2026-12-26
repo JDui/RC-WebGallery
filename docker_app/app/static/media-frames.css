@@ -152,9 +152,14 @@
     font-variant-numeric: tabular-nums;
 }
 .shell .workspace .photo-card .photo-badge-corner { left: 9px; bottom: 9px; top: auto; }
-.shell .workspace .photo-card .photo-badge-corner svg { width: 15px; height: 15px; color: var(--media-accent); }
+.shell .workspace .photo-card .photo-badge-corner svg,
+.detail-shell .detail-card .photo-badge.live svg { width: 15px; height: 15px; color: var(--media-accent); }
 .shell .workspace .photo-card .photo-count-badge svg { width: 13px; height: 13px; }
-.detail-shell .detail-card .photo-badge.live { color: var(--media-accent); }
+.detail-shell .detail-card .photo-badge-corner {
+    inset: 9px auto auto 9px;
+    pointer-events: none;
+    user-select: none;
+}
 .shell .workspace .photo-card .favorite-button {
     display: grid;
     place-items: center;
@@ -231,6 +236,13 @@
     .shell .workspace .photo-card .photo-count-badge { height: 21px; padding: 0 6px; gap: 3px; font-size: .655rem; bottom: 7px; }
     .shell .workspace .photo-card .photo-badge-corner { left: 7px; }
     .shell .workspace .photo-card .photo-count-badge { right: 7px; }
+    .detail-shell .detail-card .photo-badge.live {
+        inset: 7px auto auto 7px;
+        height: 21px;
+        padding: 0 6px;
+        gap: 3px;
+        font-size: .655rem;
+    }
 }
 html[data-performance-mode="low"] .shell .workspace .photo-card { box-shadow: none; }
 @media (prefers-reduced-motion: reduce) {

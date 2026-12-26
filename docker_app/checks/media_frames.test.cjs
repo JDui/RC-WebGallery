@@ -104,3 +104,19 @@ test('gallery, recent updates, duplicates and detail use media flags independent
     assert.equal(Boolean(classes.live),Boolean(livephoto));
   }
 });
+
+test('detail shows the Live Photo badge only on the corresponding loaded tiles', () => {
+  const thumb = html.split('<div class="detail-thumb">')[1].split('<div class="card-trash-zone')[0];
+  const condition = thumb.match(/<template x-if="([^"]+)">\s*\{\{ live_photo_marker\(\) \}\}/)?.[1];
+  assert.ok(condition, 'detail thumbnail needs its own Live Photo marker');
+  const label = thumb.match(/:aria-label="([^"]+)"/)[1];
+  const motion = {url:'forward.mp4'};
+  for (const [livephoto, placeholder, expected] of [
+    [motion, false, true], [null, false, false], [motion, true, false], [null, true, false],
+  ]) {
+    const context = {pair:{pair_index:2, livephoto, placeholder}};
+    assert.equal(Boolean(vm.runInNewContext(condition, context)), expected);
+    if (!placeholder) assert.equal(vm.runInNewContext(label, context).includes('实况照片'), expected);
+  }
+  assert.match(ruleFor('.detail-shell .detail-card .photo-badge-corner'), /pointer-events:\s*none/);
+});

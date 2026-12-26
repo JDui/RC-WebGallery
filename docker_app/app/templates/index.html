@@ -14,14 +14,17 @@
     </template>
 </div>
 {%- endmacro %}
-{% macro media_marker() -%}
+{% macro live_photo_marker() -%}
 <span class="photo-badge live photo-badge-corner"><svg class="nav-icon" aria-hidden="true"><use href="#icon-livephoto"></use></svg>Live Photo</span>
+{%- endmacro %}
+{% macro media_marker() -%}
+{{ live_photo_marker() }}
 <span class="photo-badge video photo-badge-corner"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 3.1a1 1 0 0 1 1.5-.86l8 4.9a1 1 0 0 1 0 1.72l-8 4.9A1 1 0 0 1 4 12.9Z"/></svg>视频</span>
 {%- endmacro %}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17-fast-gallery-3-anchors-2-deletions-1' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17-fast-gallery-3-anchors-2-deletions-1-detail-live-1' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
@@ -2189,7 +2192,7 @@
                             @touchcancel="pair.livephoto ? cancelScheduledHoverPreview($event) : null"
                         >
                             <div class="detail-thumb">
-                                <button type="button" class="card-open-button" :disabled="!!pair.placeholder" :aria-label="`查看第 ${pair.pair_index} 组图片`" @click.stop="openPair(pair.pair_index)"></button>
+                                <button type="button" class="card-open-button" :disabled="!!pair.placeholder" :aria-label="`查看第 ${pair.pair_index} 组${pair.livephoto ? '实况照片' : '图片'}`" @click.stop="openPair(pair.pair_index)"></button>
                                 <template x-if="!pair.placeholder">
                                     <img class="hover-preview-image detail-preview-image" decoding="async" loading="lazy" :data-thumbhash="pair.image?.thumbhash || pair.livephoto?.thumbhash || null" x-progressive-src="detailPairPreviewUrl(pair)" :alt="`第 ${pair.pair_index} 组`">
                                 </template>
@@ -2205,6 +2208,9 @@
                                         :poster="videoPoster(detailPairPreviewUrl(pair))"
                                         :data-src="pair.livephoto?.url"
                                     ></video>
+                                </template>
+                                <template x-if="pair.livephoto && !pair.placeholder">
+                                    {{ live_photo_marker() }}
                                 </template>
                                 <div class="card-trash-zone detail-card-trash" @click.stop>
                                     <template x-if="!pair.placeholder && !compactViewport && !pairDeletePending(detail.folder?.folder_name, pair.pair_index)">
