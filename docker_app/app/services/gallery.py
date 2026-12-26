@@ -6,6 +6,7 @@ from math import ceil
 from app.db import Database
 from app.services.storage import StorageService
 from app.services.creators import attach_creators
+from app.services.immich_settings import ImmichError
 from app.services.random_browse import normalize_seed, page_keys
 from app.services.thumb_chain import INDEX_THUMB_LEVELS, SMALL_LEVELS, pick_thumb_url
 from app.services.utils import dumps_json, loads_json
@@ -38,15 +39,35 @@ class GalleryService:
         page: int = 1,
         page_size: int = 24,
         view_mode: str = "folder",
-        sort_order: str = "desc",
+        sort_order: str | None = None,
         random_seed: str | None = None,
+        search_mode: str = "hybrid",
     ) -> dict:
         if sort_order == "random":
             random_seed = normalize_seed(random_seed, page)
         if category == "video":
             view_mode = "folder"
         source_kind = self._normalize_source_kind(source_kind)
-        cacheable = sort_order != "random" and not getattr(self.storage, "uses_immich", False)
+        search_query = (search_query or "").strip()
+        immich = getattr(self.storage, "immich_cache", None)
+        smart_status = smart_keys = None
+        covers = {}
+        if search_query and search_mode in ("hybrid", "smart") and immich and immich.configured:
+            try:
+                pairs, limited = immich.smart_search.lookup(search_query)
+                for folder, pair in pairs:
+                    covers.setdefault(folder, pair)
+                smart_keys = ([f"{folder}::{pair}" for folder, pair in pairs if pair is not None]
+                              if view_mode == "pair" else list(covers))
+                if search_mode == "smart":
+                    search_query = ""
+                message = f"画面匹配取 Immich 前 {immich.smart_search.LIMIT} 项" if limited else ""
+                smart_status = {"status": "ok", "message": message}
+            except ImmichError as exc:
+                smart_status = {"status": "fallback", "message": f"{exc}，仅显示文字匹配"}
+        if not sort_order or (sort_order == "relevance" and smart_keys is None):
+            sort_order = "relevance" if smart_keys is not None else "desc"
+        cacheable = smart_status is None and sort_order != "random" and not getattr(self.storage, "uses_immich", False)
         cache_signature = self.db.gallery_page_cache_signature() if cacheable else ""
         cache_key = self._gallery_cache_key(
             category=category,
@@ -72,67 +93,64 @@ class GalleryService:
                     if not self.db.shards_enabled:
                         attach_creators(self.db, payload.get("items", []))
                     return payload
+        options = dict(category=category, year=year, month=month, start_month=start_month, end_month=end_month,
+                       subscription_uids=subscription_uids, source_kind=source_kind, search_query=search_query,
+                       page=page, page_size=page_size, sort_order=sort_order, random_seed=random_seed,
+                       smart_keys=smart_keys)
         if not self.db.gallery_index_ready():
-            payload = self._fallback_gallery_items(
-                category=category,
-                year=year,
-                month=month,
-                start_month=start_month,
-                end_month=end_month,
-                subscription_uids=subscription_uids,
-                source_kind=source_kind,
-                search_query=search_query,
-                page=page,
-                page_size=page_size,
-                view_mode=view_mode,
-                sort_order=sort_order,
-                random_seed=random_seed,
-            )
-            return self._cache_gallery_payload(cacheable, cache_key, cache_signature, payload)
-        if view_mode == "pair":
-            result = self.db.query_pair_index(
-                category=category,
-                year=year,
-                month=month,
-                start_month=start_month,
-                end_month=end_month,
-                subscription_uids=subscription_uids,
-                source_kind=source_kind,
-                search_query=search_query,
-                page=page,
-                page_size=page_size,
-                sort_order=sort_order,
-                random_seed=random_seed,
-            )
-            items = [self._pair_card(item) for item in result["items"]]
+            payload = self._fallback_gallery_items(**options, view_mode=view_mode)
         else:
-            result = self.db.query_folder_index(
-                category=category,
-                year=year,
-                month=month,
-                start_month=start_month,
-                end_month=end_month,
-                subscription_uids=subscription_uids,
-                source_kind=source_kind,
-                search_query=search_query,
-                page=page,
-                page_size=page_size,
-                sort_order=sort_order,
-                random_seed=random_seed,
-            )
-            items = [self._folder_card_from_index(item) for item in result["items"]]
-        total = int(result["total"])
-        payload = {
-            "items": items,
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "total_pages": ceil(total / page_size) if total else 1,
-            "view_mode": view_mode,
-            "sort_order": sort_order,
-            "random_seed": random_seed,
-        }
+            if view_mode == "pair":
+                result = self.db.query_pair_index(**options)
+                items = [self._pair_card(item) for item in result["items"]]
+            else:
+                result = self.db.query_folder_index(**options)
+                items = [self._folder_card_from_index(item) for item in result["items"]]
+            total = int(result["total"])
+            payload = {
+                "items": items,
+                "page": page,
+                "page_size": page_size,
+                "total": total,
+                "total_pages": ceil(total / page_size) if total else 1,
+                "view_mode": view_mode,
+                "sort_order": sort_order,
+                "random_seed": random_seed,
+            }
+        if smart_status:
+            payload["smart_search"] = smart_status
+            if covers and view_mode != "pair":
+                self._show_matched_covers(payload["items"], covers)
         return self._cache_gallery_payload(cacheable, cache_key, cache_signature, payload)
+
+    def _show_matched_covers(self, items, covers):
+        # The browse index usually stores only the first four pictures. Load
+        # just this page's missing covers, without changing the post itself.
+        cards = {item["folder_name"]: item for item in items if covers.get(item["folder_name"]) is not None}
+        missing = {}
+        for name, card in cards.items():
+            tiles = card["preview_tiles"]
+            hit = next((tile for tile in tiles if tile.get("pair_index") == covers[name]), None)
+            if hit:
+                tiles.remove(hit)
+                tiles.insert(0, hit)
+                card["random_cover"] = hit
+            else:
+                missing[name] = covers[name]
+        if not missing:
+            return
+        with self.db.read_connect() as conn:
+            rows = conn.execute("""
+                select * from assets a where media_type='image'
+                  and (folder_name,pair_index) in (select key,value from json_each(?))
+                  and not exists (select 1 from main.immich_recycle r
+                                  where r.folder_name=a.folder_name and r.pair_index=a.pair_index)
+                """, (dumps_json(missing),))
+            for row in rows:
+                card = cards[row["folder_name"]]
+                hit = self._asset_json(dict(row))
+                card["preview_tiles"] = [hit, *card["preview_tiles"][:3]]
+                card["random_cover"] = hit
 
     def _gallery_cache_key(
         self,
@@ -521,6 +539,7 @@ class GalleryService:
         view_mode: str,
         sort_order: str,
         random_seed: str | None = None,
+        smart_keys: list[str] | None = None,
     ) -> dict:
         # Paginate rows in SQL before loading any media. A missing index row
         # must never turn a 24-card request into thousands of folder queries.
@@ -528,7 +547,7 @@ class GalleryService:
         where_sql, params = self.db._gallery_index_where(
             category=category, year=year, month=month, start_month=start_month, end_month=end_month,
             subscription_uids=subscription_uids, source_kind=source_kind, search_query=search_query,
-            table_alias='folders', pair_mode=pair_mode)
+            table_alias='folders', pair_mode=pair_mode, smart_keys=smart_keys)
         where_sql = where_sql.replace('folders.year_key', 'substr(folders.pub_time,1,4)').replace('folders.month_key', 'substr(folders.pub_time,1,7)')
         where_sql = where_sql.replace('folders.source_kind', "(select case shard when 'xiaohongshu' then 'xhs' when 'sites' then 'site' else 'up' end from content_catalog where folder_name=folders.folder_name)")
         where_sql = where_sql.replace('folders.video_count', "(select count(*) from assets a where a.folder_name=folders.folder_name and a.media_type='video')")
@@ -555,7 +574,7 @@ class GalleryService:
             canonical_where, canonical_params = self.db._gallery_index_where(
                 category=category, year=year, month=month, start_month=start_month, end_month=end_month,
                 subscription_uids=subscription_uids, source_kind=source_kind, search_query=search_query,
-                table_alias=table, pair_mode=pair_mode)
+                table_alias=table, pair_mode=pair_mode, smart_keys=smart_keys)
             snapshot = page_keys(self.db, table, canonical_where, canonical_params,
                                  random_seed, page, page_size,
                                  fallback_query=(f'select {key} as item_key from {source} where {where_sql}', params))
@@ -569,9 +588,10 @@ class GalleryService:
                 rows = []
         else:
             with self.db.read_connect() as conn:
-                total = conn.execute(f'select count(*) from {source} where {where_sql}', params).fetchone()[0]
-                rows = [dict(r) for r in conn.execute(f'select {select} from {source} where {where_sql} order by {order} limit ? offset ?',
-                                                     [*params, page_size, max(page-1, 0)*page_size])]
+                result = self.db._filtered_page(conn, source, select, where_sql, params, page, page_size, order,
+                                                "folders", pair_mode, smart_keys,
+                                                search_query if sort_order == "relevance" else None)
+                total, rows = result["total"], result["items"]
         assets_by_folder = {}
         for asset in self.db.list_assets_for_folders(list(dict.fromkeys(r['folder_name'] for r in rows))):
             assets_by_folder.setdefault(asset['folder_name'], []).append(asset)

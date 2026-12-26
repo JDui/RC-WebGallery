@@ -168,10 +168,11 @@ def library_gallery(gallery, monkeypatch, tmp_path):
     cache.load(Mock(indexer=indexer, start_background_action=lambda name, label, run: run()))
     service = GalleryService(db, storage)
 
-    def add_image(folder, name):
+    def add_image(folder, name, *other_names):
         album = config.images_dir / folder
         album.mkdir(parents=True)
-        (album / f"{name}.png").write_bytes(image)
+        for filename in (name, *other_names):
+            (album / f"{filename}.png").write_bytes(image)
         indexer.index_folder(folder, 1, folder, "", folder, folder)
         return album / ".thumbs"
 
@@ -199,6 +200,152 @@ def test_gallery_switch_and_restore(library_gallery, gallery):
     assert list(existing.rglob("ok.webp")) and list(new.rglob("later.webp"))
     for item in service.get_gallery_items(view_mode="pair")["items"]:
         assert item["image"]["thumb_url"].startswith("/storage/")
+
+
+@pytest.fixture
+def smart_gallery(library_gallery, gallery):
+    cache, service, add_image = library_gallery
+    client = gallery[2]
+    query = "海边的蓝色汽车"
+
+    def add(folder, *other_names, **remote_fields):
+        add_image(folder, "photo", *other_names)
+        return dict({"id": str(uuid4()), "libraryId": cache.library, "type": "IMAGE",
+                     "originalPath": f"/zzs/images/{folder}/photo.png", "visibility": "timeline"},
+                    **remote_fields)
+
+    remote = [
+        add("off-library", libraryId=str(uuid4())),
+        add("off-root", originalPath="/zzs-backup/images/off-root/photo.png"),
+        add("recycled", isTrashed=True),
+        add("offline", isOffline=True),
+        add("hidden", visibility="hidden"),
+        add("z-ranked-first", "a1", "a2", "a3", "a4"),
+        add(query),
+        add("a-ranked-last"),
+    ]
+    service.db.mark_gallery_index_rebuilt()
+
+    def search(url, *, json, **kwargs):
+        assert url == cache.base + "/search/smart"
+        assert json["query"] == query and json["libraryId"] == cache.library
+        assert json["language"] == "zh-CN"
+        assert kwargs["allow_redirects"] is False
+        return nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": remote}}))
+
+    client.post.side_effect = search
+    return cache, service, client, query, remote
+
+
+@pytest.mark.parametrize("view_mode, index_ready", [("pair", True), ("folder", False)])
+def test_smart_search_ranks_and_paginates_local_hits(smart_gallery, view_mode, index_ready):
+    cache, service, client, query, _ = smart_gallery
+    assert not cache.enabled
+    if not index_ready:
+        service.db.clear_gallery_indexes()
+    assert service.db.gallery_index_ready() == index_ready
+    options = dict(search_query=query, sort_order="relevance", category="images", view_mode=view_mode)
+
+    smart = service.get_gallery_items(**options, search_mode="smart")
+    assert smart["smart_search"]["status"] == "ok"
+    assert smart["total"] == 3
+    assert [item["folder_name"] for item in smart["items"]] == ["z-ranked-first", query, "a-ranked-last"]
+    if view_mode == "folder":
+        card = smart["items"][0]
+        assert card["preview_tiles"][0]["url"].endswith("/z-ranked-first/photo.png")
+        assert card["random_cover"]["url"] == card["preview_tiles"][0]["url"]
+
+    first = service.get_gallery_items(**options, search_mode="hybrid", page=1, page_size=2)
+    request_count = client.post.call_count
+    second = service.get_gallery_items(**options, search_mode="hybrid", page=2, page_size=2)
+    assert client.post.call_count == request_count
+    assert (first["total"], second["total"], second["total_pages"]) == (3, 3, 2)
+    assert [item["folder_name"] for item in first["items"]] == [query, "z-ranked-first"]
+    assert [item["folder_name"] for item in second["items"]] == ["a-ranked-last"]
+    filtered = service.get_gallery_items(**dict(options, category="livephoto"), search_mode="smart")
+    assert filtered["total"] == 0 and filtered["items"] == []
+    client.get.assert_not_called()
+
+
+def test_smart_search_refreshes_cached_hits_and_recovers_from_timeout(smart_gallery, monkeypatch):
+    from app.services import immich_search
+
+    _, service, client, query, remote = smart_gallery
+    options = dict(search_query=query, search_mode="smart", sort_order="relevance", view_mode="pair")
+    now = 0
+    monkeypatch.setattr(immich_search, "monotonic", lambda: now)
+
+    assert service.get_gallery_items(**options)["total"] == 3
+    remote.clear()
+    now += 120
+    empty = service.get_gallery_items(**options)
+    assert empty["smart_search"]["status"] == "ok"
+    assert empty["total"] == 0 and empty["items"] == []
+
+    client.post.side_effect = requests.Timeout("internal-connection-details")
+    now += 120
+    fallback = service.get_gallery_items(**options)
+    assert fallback["smart_search"]["status"] == "fallback"
+    assert "internal-connection-details" not in str(fallback)
+    assert [item["folder_name"] for item in fallback["items"]] == [query]
+    assert client.post.call_count == 3
+
+
+def test_text_and_unconfigured_search_use_only_local_text(smart_gallery):
+    cache, service, client, query, _ = smart_gallery
+    options = dict(search_query=query, sort_order="relevance", view_mode="pair")
+
+    text = service.get_gallery_items(**options, search_mode="text")
+    assert [item["folder_name"] for item in text["items"]] == [query]
+    cache.key.unlink()
+    disconnected = service.get_gallery_items(**options, search_mode="hybrid")
+    assert [item["folder_name"] for item in disconnected["items"]] == [query]
+    client.post.assert_not_called()
+
+
+def test_smart_search_requires_a_current_same_post_site_hardlink(library_gallery, gallery, monkeypatch):
+    from app.services import immich_search
+
+    cache, service, _ = library_gallery
+    _, _, client, image = gallery
+    db = service.db
+    source = db.create_site_source({"name": "Mirror test", "slug": "mirror-test",
+                                    "source_type": "html", "entry_url": "https://example.invalid"})
+    post = db.upsert_site_post(source["id"], {"url": "https://example.invalid/post/1",
+                                              "title": "Mirror post", "slug": "mirror-post"})
+    folder = f"site_{source['id']}_{post['id']}_mirror-post"
+    source_rel = "data/sites/mirror-test/item.png"
+    original = cache.config.storage_root / source_rel
+    original.parent.mkdir(parents=True)
+    original.write_bytes(image)
+    mirror = cache.config.images_dir / folder / "001__item.png"
+    mirror.parent.mkdir(parents=True)
+    mirror.hardlink_to(original)
+    site_asset = db.upsert_site_asset(post["id"], {"url": "https://example.invalid/item.png",
+                                                   "media_type": "image", "filename": "item.png"})
+    db.set_site_asset_result(site_asset["id"], "ready", source_rel)
+    cache.manager.indexer.index_folder(folder, 1, "Mirror post", "", "site-1", "post-1",
+                                      generate_derivatives=False)
+    db.mark_gallery_index_rebuilt()
+
+    remote = dict(id=str(uuid4()), libraryId=cache.library, type="IMAGE", visibility="timeline",
+                  originalPath="/zzs/sites/mirror-test/item.png")
+    client.post.return_value = nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": [remote]}}))
+    now = 0
+    monkeypatch.setattr(immich_search, "monotonic", lambda: now)
+    options = dict(search_query="海边的蓝色汽车", search_mode="smart", sort_order="relevance", view_mode="pair")
+
+    matching = service.get_gallery_items(**options)
+    assert matching["smart_search"]["status"] == "ok"
+    assert [item["folder_name"] for item in matching["items"]] == [folder]
+
+    mirror.unlink()
+    mirror.write_bytes(image)
+    now += 120
+    replaced = service.get_gallery_items(**options)
+    assert replaced["smart_search"]["status"] == "ok"
+    assert replaced["total"] == 0 and replaced["items"] == []
+    assert client.post.call_count == 2
 
 
 @pytest.fixture

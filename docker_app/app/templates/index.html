@@ -290,18 +290,29 @@
                     <form class="search-engine-form" @submit.prevent="applySearch()">
                         <label class="search-engine-field">
                             <span class="search-glyph" aria-hidden="true"></span>
-                            <input class="ui-field" type="search" x-model="searchDraft" placeholder="搜索标题、正文、订阅源或文件夹名" aria-label="搜索标题、正文、订阅源或文件夹名" autocomplete="off">
+                            <input class="ui-field" type="search" x-model="searchDraft" :placeholder="searchPlaceholder()" :aria-label="searchPlaceholder()" autocomplete="off">
                             <button type="button" class="search-clear-button" x-show="searchDraft || searchQuery" @click="clearSearch()" aria-label="清空搜索">×</button>
                         </label>
                         <button class="primary-button search-submit-button" type="submit">搜索</button>
                     </form>
+                    <div class="search-mode-row" x-show="immichCache.configured || searchQuery" x-cloak>
+                        <div class="heading-with-help" x-show="immichCache.configured">
+                            <div class="segmented-pill search-mode-switch" role="group" aria-label="搜索方式">
+                                <span class="segmented-pill-indicator" :style="{ transform: 'translateX(' + (searchMode === 'smart' ? 100 : searchMode === 'text' ? 200 : 0) + '%)' }" aria-hidden="true"></span>
+                                <button type="button" :class="{ active: searchMode === 'hybrid' }" :aria-pressed="searchMode === 'hybrid'" @click="setSearchMode('hybrid')">综合</button>
+                                <button type="button" :class="{ active: searchMode === 'smart' }" :aria-pressed="searchMode === 'smart'" @click="setSearchMode('smart')">画面</button>
+                                <button type="button" :class="{ active: searchMode === 'text' }" :aria-pressed="searchMode === 'text'" @click="setSearchMode('text')">文字</button>
+                            </div>
+                            <button type="button" class="help-button" aria-label="Immich 画面搜索说明" data-tooltip="「综合」默认先列出文字匹配，再补充相似画面。「画面」按描述找图和视频。两者都会将搜索词发给 Immich，从最相关的 500 项中筛出本图库内容。「文字」仅查本地。Immich 需启用智能搜索并完成索引，中文搜索需使用支持中文的模型。">?</button>
+                        </div>
+                        <p class="search-result-summary" role="status" x-show="searchQuery" x-text="searchResultText()"></p>
+                    </div>
                     <div class="search-tag-row search-tab-row" aria-label="快捷搜索">
                         <span class="quick-search-label">快捷搜索</span>
                         <template x-for="tag in searchTags" :key="tag">
                             <button class="chip-button subtle search-tab" :class="{ active: searchQuery === tag }" :aria-pressed="searchQuery === tag" @click="applySearch(tag)" x-text="tag"></button>
                         </template>
                     </div>
-                    <p class="search-result-summary" role="status" x-show="searchQuery" x-text="searchResultText()"></p>
                 </section>
                 <div class="section-heading gallery-heading" x-show="!searchActive() || searchQuery" x-cloak>
                     <div class="section-heading-spacer"></div>
@@ -313,13 +324,14 @@
                         </label>
                         <div class="gallery-sort-controls">
                             <div class="segmented-pill gallery-sort-switch" role="group" aria-label="排序方式">
-                                <span class="segmented-pill-indicator" :style="{ transform: timeSortMode === 'random' ? 'translateX(0)' : 'translateX(100%)' }" aria-hidden="true"></span>
-                                <button type="button" :class="{ active: timeSortMode === 'random' }" :aria-pressed="timeSortMode === 'random'" @click="setSortGroup(true)">随机</button>
-                                <button type="button" :class="{ active: timeSortMode !== 'random' }" :aria-pressed="timeSortMode !== 'random'" @click="setSortGroup(false)">按序</button>
+                                <span class="segmented-pill-indicator" :style="{ transform: randomModeActive() ? 'translateX(0)' : 'translateX(100%)' }" aria-hidden="true"></span>
+                                <button type="button" :class="{ active: randomModeActive() }" :aria-pressed="randomModeActive()" @click="setSortGroup(true)">随机</button>
+                                <button type="button" :class="{ active: !randomModeActive() }" :aria-pressed="!randomModeActive()" @click="setSortGroup(false)">按序</button>
                             </div>
                             <button type="button" class="secondary-button random-refresh-button" x-show="randomModeActive() && !mobileRandomRefresh()" x-cloak :disabled="galleryFetching || randomRefreshing" @click="refreshRandomGallery()">换一批</button>
-                            <label class="gallery-sort-label" x-show="timeSortMode !== 'random'" x-cloak>
-                                <select class="ui-field" aria-label="排序类型" :value="orderedSortMode" @change="setTimeSortMode($event.target.value)">
+                            <label class="gallery-sort-label" x-show="!randomModeActive()" x-cloak>
+                                <select class="ui-field" aria-label="排序类型" :value="displayedOrderedSort()" @change="setTimeSortMode($event.target.value)">
+                                    <option value="relevance" :hidden="!searchSortActive() || searchMode === 'text'" :disabled="!searchSortActive() || searchMode === 'text'">相关度</option>
                                     <option value="imported">最近入库</option>
                                     <option value="desc">最新发布</option>
                                     <option value="asc">最早发布</option>
@@ -1181,7 +1193,7 @@
                         <div class="immich-connection" :class="{ unconfigured: !immichCache.configured && !immichCache.enabled }">
                             <div class="button-row">
                                 <button type="button" class="secondary-button settings-fold-trigger" :aria-expanded="immichProfileOpen" aria-controls="immich-connection-form" @click="immichProfileReset = false; immichProfileSaved ? immichProfileOpen = !immichProfileOpen : readImmichProfile()" :disabled="!!immichProfileBusy" x-text="immichProfileBusy === 'read' ? '正在读取配置…' : immichProfileOpen ? '收起连接设置' : '连接设置'"></button>
-                                <button type="button" class="help-button" aria-label="Immich 连接设置说明" data-tooltip="填写 ZZS 服务端可访问的 Immich 地址，可省略 /api。密钥需有 asset.read 和 asset.view 权限。ZZS 会用少量原文件路径自动识别外部库及挂载位置。有多个匹配时请点选位置。保存后立即生效，留空保留原密钥，更换地址需重新填写。密钥仅保存在服务端私有配置文件中。移除页面配置后恢复读取部署配置。启用期间可以更换密钥，切换图库前需先关闭缓存引用。">?</button>
+                                <button type="button" class="help-button" aria-label="Immich 连接设置说明" data-tooltip="填写 ZZS 服务端可访问的 Immich 地址，可省略 /api。密钥需有 asset.read 和 asset.view 权限。ZZS 会用少量原文件路径自动识别外部库及挂载位置。有多个匹配时请点选位置。保存后即可在搜索页按画面查找，无需开启缓存引用。密钥留空保留原值，更换地址需重新填写。密钥仅保存在服务端私有配置文件中。移除页面配置后恢复读取部署配置。启用期间可以更换密钥，切换图库前需先关闭缓存引用。">?</button>
                                 <span class="inline-tag" role="status" x-show="immichProfileSaved" x-text="immichProfileChanged ? '连接未保存' : immichProfileSaved?.saved ? '已保存' : immichCache.configured ? '使用部署配置' : '待配置'"></span>
                             </div>
                             <p class="settings-error" role="alert" x-show="immichProfileError" x-text="immichProfileError"></p>

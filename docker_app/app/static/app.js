@@ -201,6 +201,7 @@ const UI_THEME_ENGINE = {
 function galleryApp(initialSettings = {}) {
   const defaultRandom = initialSettings.gallery_default_random === true;
   const defaultSortMode = defaultRandom ? "random" : "imported";
+  const savedSearchMode = localStorage.getItem("gallery_search_mode");
   const playbackModes = ["loop", "once", "pause"];
   const savedPlaybackMode = localStorage.getItem("livephoto_playback_mode");
   const playbackMode = savedPlaybackMode === "pingpong" ? "loop"
@@ -352,6 +353,11 @@ function galleryApp(initialSettings = {}) {
     selectedSubscriptionUids: [],
     searchDraft: localStorage.getItem("gallery_search_query") || "",
     searchQuery: localStorage.getItem("gallery_search_query") || "",
+    searchMode: ["smart", "text"].includes(savedSearchMode) ? savedSearchMode : "hybrid",
+    searchOrderedSort: "relevance",
+    searchRandom: false,
+    searchRandomSeed: "",
+    searchError: "",
     searchResultCount: null,
     searchResultSignature: "",
     settingsGroup: "sync",
@@ -712,7 +718,7 @@ function galleryApp(initialSettings = {}) {
     rebuildIndexSubmitting: false,
     thumbnailRebuildConfirmLevel: null,
     thumbnailRebuildSubmitting: false,
-    immichCache: { enabled: initialSettings.immich_enabled === true, linked: initialSettings.immich_linked === true, trash_revision: "" },
+    immichCache: { configured: initialSettings.immich_configured === true, enabled: initialSettings.immich_enabled === true, linked: initialSettings.immich_linked === true, trash_revision: "" },
     immichLinkConfirmed: false,
     immichProfile: { api: "", library: "", root: "/zzs", separate: false },
     immichProfileSaved: null,
@@ -2698,7 +2704,7 @@ function galleryApp(initialSettings = {}) {
       if (this.currentView === "subscriptions") return "统一管理 UP 主、站点与小红书订阅";
       const subscription = this.activeSelectedSubscription();
       if (subscription) return `只浏览 ${subscription.uname || subscription.name || subscription.uid} 的内容`;
-      if (this.searchActive()) return "搜索标题、正文、订阅源和文件夹名";
+      if (this.searchActive()) return this.searchPlaceholder();
       return `${this.activeCategory().label}，按更像系统相册的方式浏览`;
     },
 
@@ -2752,11 +2758,12 @@ function galleryApp(initialSettings = {}) {
     },
 
     searchSignature() {
-      return JSON.stringify([this.searchQuery, this.sourceKind, [...this.selectedSubscriptionUids].sort(),
-        this.galleryViewMode, this.sortOrder, this.timeFilterApplied.startMonth, this.timeFilterApplied.endMonth]);
+      return JSON.stringify([this.searchQuery, this.effectiveSearchMode(), this.sourceKind, [...this.selectedSubscriptionUids].sort(),
+        this.galleryViewMode, this.currentGallerySort(), this.timeFilterApplied.startMonth, this.timeFilterApplied.endMonth]);
     },
 
     searchResultText() {
+      if (this.searchError) return this.searchError;
       if (this.galleryLoading || this.searchResultSignature !== this.searchSignature()) return "正在搜索…";
       const count = this.searchResultCount ?? 0;
       const unit = this.galleryViewMode === "pair" ? "组图片" : "条动态";
@@ -2773,12 +2780,10 @@ function galleryApp(initialSettings = {}) {
         const tips = [];
         if (sourceLimited) tips.push("切换到「全部来源」");
         if (this.timeFilterActive()) tips.push("清空时间范围");
-        return `找到 0 ${unit} · ${limits.join(" · ")}，试试${tips.join("或")}`;
+        limits.push(`试试${tips.join("或")}`);
       }
-      if (limits.length) {
-        return `找到 ${count} ${unit} · ${limits.join(" · ")}`;
-      }
-      return `找到 ${count} ${unit}`;
+      if (this.effectiveSearchMode() !== "text" && this.gallery.smart_search?.message) limits.push(this.gallery.smart_search.message);
+      return [`找到 ${count} ${unit}`, ...limits].join(" · ");
     },
 
     cardDateFormats(value) {
@@ -2896,6 +2901,32 @@ function galleryApp(initialSettings = {}) {
 
     searchActive() {
       return this.currentView === "gallery" && this.category === "search";
+    },
+
+    effectiveSearchMode() {
+      return this.immichCache.configured ? this.searchMode : "text";
+    },
+
+    searchPlaceholder() {
+      switch (this.effectiveSearchMode()) {
+        case "hybrid": return "搜索文字或描述画面";
+        case "smart": return "描述画面，如海边的白猫";
+        default: return "搜索标题、正文、订阅源或文件夹名";
+      }
+    },
+
+    setSearchMode(mode) {
+      if (mode === this.searchMode || !this.immichCache.configured) return;
+      this.searchMode = mode;
+      localStorage.setItem("gallery_search_mode", mode);
+      this.searchOrderedSort = "relevance";
+      this.searchRandom = false;
+      // Re-run the submitted query without sending or discarding an unfinished draft.
+      if (this.searchQuery) {
+        this.closeGalleryLayers();
+        this.scrollViewTop();
+        this.refreshGalleryImmediately(true);
+      }
     },
 
     applySearch(query = this.searchDraft) {
@@ -3730,22 +3761,45 @@ function galleryApp(initialSettings = {}) {
       });
     },
 
+    searchSortActive() {
+      return this.category === "search" && this.immichCache.configured;
+    },
+
+    currentOrderedSort() {
+      if (!this.searchSortActive()) return this.orderedSortMode;
+      return this.searchMode === "text" && this.searchOrderedSort === "relevance"
+        ? this.orderedSortMode : this.searchOrderedSort;
+    },
+
+    currentGallerySort() {
+      if (!this.searchSortActive()) return this.sortOrder;
+      return this.searchRandom ? "random" : this.currentOrderedSort();
+    },
+
+    displayedOrderedSort() {
+      if (this.searchSortActive() && !this.galleryLoading && this.gallery.smart_search?.status === "fallback"
+          && this.searchResultSignature === this.searchSignature() && this.gallery.sort_order) {
+        return this.gallery.sort_order;
+      }
+      return this.currentOrderedSort();
+    },
+
     setSortGroup(random) {
-      this.setTimeSortMode(random ? "random" : this.orderedSortMode);
+      this.setTimeSortMode(random ? "random" : this.currentOrderedSort());
     },
 
     setTimeSortMode(mode) {
-      if (!["desc", "asc", "random", "imported"].includes(mode)) {
-        return;
-      }
-      if (this.timeSortMode === mode) return;
-      if (mode !== "random") this.orderedSortMode = mode;
-      this.timeSortMode = mode;
-      localStorage.setItem("gallery_time_sort_mode", mode);
-      const resolvedOrder = mode === "random" ? "random" : mode;
-      if (this.sortOrder !== resolvedOrder) {
-        this.sortOrder = resolvedOrder;
-        localStorage.setItem("gallery_sort_order", resolvedOrder);
+      const canRank = this.searchSortActive() && this.searchMode !== "text";
+      if (!["desc", "asc", "random", "imported"].includes(mode) && !(canRank && mode === "relevance")) return;
+      if (this.currentGallerySort() === mode && (mode === "random" || this.displayedOrderedSort() === mode)) return;
+      if (this.searchSortActive()) {
+        this.searchRandom = mode === "random";
+        if (!this.searchRandom) this.searchOrderedSort = mode;
+      } else {
+        if (mode !== "random") this.orderedSortMode = mode;
+        this.timeSortMode = this.sortOrder = mode;
+        localStorage.setItem("gallery_time_sort_mode", mode);
+        localStorage.setItem("gallery_sort_order", mode);
       }
       this.closeGalleryLayers();
       this.scrollViewTop();
@@ -4184,8 +4238,33 @@ function galleryApp(initialSettings = {}) {
       this.galleryMinHeight = 0;
     },
 
+    galleryRequestParams(viewMode, pageSize, page = null) {
+      const params = new URLSearchParams({
+        category: this.category === "search" ? "all" : this.category,
+        view_mode: viewMode,
+        sort_order: this.currentGallerySort(),
+        ...(page === null ? {} : { page: String(page) }),
+        page_size: String(pageSize),
+      });
+      if (this.randomModeActive()) params.set("random_seed", this.currentRandomSeed());
+      if (this.timeFilterApplied.startMonth) params.set("start_month", this.timeFilterApplied.startMonth);
+      if (this.timeFilterApplied.endMonth) params.set("end_month", this.timeFilterApplied.endMonth);
+      if (this.selectedSubscriptionUids.length) params.set("subscription_uids", this.selectedSubscriptionUids.join(","));
+      else if (this.sourceKind !== "all") params.set("source_kind", this.sourceKind);
+      if (this.category === "search" && this.searchQuery) {
+        params.set("search_query", this.searchQuery);
+        // Continue a fallback page in the same local order, including in the video feed.
+        const fallback = page !== 1 && this.gallery.smart_search?.status === "fallback"
+          && this.searchResultSignature === this.searchSignature();
+        params.set("search_mode", fallback ? "text" : this.effectiveSearchMode());
+        if (fallback && this.gallery.sort_order) params.set("sort_order", this.gallery.sort_order);
+      }
+      return params;
+    },
+
     async refreshGallery(reset = false, targetPage = null, direction = "replace", anchor = null) {
       if (appDestroyed) return;
+      if (this.category === "search" && !this.searchActive()) return;
       const mutationRevision = this.galleryMutationRevision;
       if (reset) this.galleryHasLocalEdits = false;
       galleryFetchController?.abort();
@@ -4224,36 +4303,15 @@ function galleryApp(initialSettings = {}) {
       } else if (direction === "next") {
         this.gallerySkeletonCount = 0;
       }
-      if (this.randomModeActive() && !this.galleryRandomSeed) {
-        this.galleryRandomSeed = this.newRandomSeed();
-        localStorage.setItem("gallery_random_seed", this.galleryRandomSeed);
+      if (this.randomModeActive() && !this.currentRandomSeed()) {
+        this.rotateRandomSeed();
         this.galleryRandomExpired = false;
       } else if (!this.randomModeActive()) {
         this.galleryRandomExpired = false;
       }
-      const params = new URLSearchParams({
-        category: this.category === "search" ? "all" : this.category,
-        view_mode: this.galleryViewMode,
-        sort_order: this.sortOrder,
-        page: String(page),
-        page_size: String(pageSize),
-      });
-      if (this.randomModeActive()) params.set("random_seed", this.galleryRandomSeed);
-      if (this.timeFilterApplied.startMonth) {
-        params.set("start_month", this.timeFilterApplied.startMonth);
-      }
-      if (this.timeFilterApplied.endMonth) {
-        params.set("end_month", this.timeFilterApplied.endMonth);
-      }
-      if (this.selectedSubscriptionUids.length) {
-        params.set("subscription_uids", this.selectedSubscriptionUids.join(","));
-      } else if (this.sourceKind !== "all") {
-        params.set("source_kind", this.sourceKind);
-      }
-      if (this.category === "search" && this.searchQuery) {
-        params.set("search_query", this.searchQuery);
-      }
+      const params = this.galleryRequestParams(this.galleryViewMode, pageSize, page);
       const searchSignature = this.searchActive() ? this.searchSignature() : "";
+      this.searchError = "";
       const localCacheKey = this.galleryLocalCacheKey(params);
       if (reset && page === 1) {
         const cached = this.readLocalGalleryCache(localCacheKey);
@@ -4279,6 +4337,13 @@ function galleryApp(initialSettings = {}) {
           return;
         }
         if (searchSignature && this.searchActive() && searchSignature === this.searchSignature()) {
+          if (page > 1 && payload.smart_search?.status === "fallback") {
+            this.searchError = "画面搜索暂不可用，已保留当前结果，请重新搜索";
+            return;
+          }
+          if (page > 1 && this.effectiveSearchMode() !== "text" && params.get("search_mode") === "text") {
+            payload.smart_search = this.gallery.smart_search;
+          }
           this.searchResultSignature = searchSignature;
           this.searchResultCount = Number(payload.total || 0);
         }
@@ -4296,6 +4361,9 @@ function galleryApp(initialSettings = {}) {
         });
       } catch (error) {
         if (error.randomFeedExpired && requestId === this.galleryRequestId) this.galleryRandomExpired = true;
+        if (searchSignature && requestId === this.galleryRequestId && error.name !== "AbortError") {
+          this.searchError = page > 1 ? "加载更多失败，请重新搜索" : "搜索失败，请重试";
+        }
         if (error.name !== "AbortError") throw error;
       } finally {
         if (skeletonTimer !== null) window.clearTimeout(skeletonTimer);
@@ -4454,7 +4522,7 @@ function galleryApp(initialSettings = {}) {
       const incomingItems = this.filterDeletedGalleryItems(payload.items);
       const sameMode = this.displayedGalleryViewMode === this.galleryViewMode;
       const { items: _items, ...metadata } = payload;
-      const updatePage = () => Object.assign(this.gallery, metadata, { page, cache_pending_refresh: !!payload.cache_pending_refresh });
+      const updatePage = () => Object.assign(this.gallery, metadata, { page, smart_search: payload.smart_search, cache_pending_refresh: !!payload.cache_pending_refresh });
       if (direction === "next" && sameMode) {
         // Preserve the reactive root as well as the items. Pagination and the
         // bottom spacer can change without diffing an unchanged visible grid.
@@ -4495,7 +4563,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     galleryLocalCacheKey(params) {
-      if (this.immichCache?.enabled || this.randomModeActive()) {
+      if (this.immichCache?.enabled || this.randomModeActive() || (this.searchSortActive() && this.searchMode !== "text")) {
         return "";
       }
       return `gallery-page:creators-v1:${params.toString()}`;
@@ -4831,7 +4899,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     hasMoreItems() {
-      return !this.galleryRandomExpired && this.lastLoadedGalleryPage() < this.galleryTotalPages();
+      return !(this.searchActive() && this.searchError) && !this.galleryRandomExpired && this.lastLoadedGalleryPage() < this.galleryTotalPages();
     },
 
     galleryReadyForLoad() {
@@ -4855,14 +4923,25 @@ function galleryApp(initialSettings = {}) {
         ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     },
 
+    currentRandomSeed() {
+      return this.searchSortActive() ? this.searchRandomSeed : this.galleryRandomSeed;
+    },
+
+    rotateRandomSeed() {
+      if (this.searchSortActive()) this.searchRandomSeed = this.newRandomSeed();
+      else {
+        this.galleryRandomSeed = this.newRandomSeed();
+        localStorage.setItem("gallery_random_seed", this.galleryRandomSeed);
+      }
+    },
+
     mobileRandomRefresh() {
       return (this.compactViewport || this.narrowViewport) && window.matchMedia("(pointer: coarse)").matches;
     },
 
     async refreshRandomGallery() {
       if (!this.randomModeActive() || this.galleryFetching || this.randomRefreshing) return;
-      this.galleryRandomSeed = this.newRandomSeed();
-      localStorage.setItem("gallery_random_seed", this.galleryRandomSeed);
+      this.rotateRandomSeed();
       this.galleryRandomExpired = false;
       this.randomRefreshing = true;
       this.scrollViewTop();
@@ -4947,7 +5026,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     randomModeActive() {
-      return this.timeSortMode === "random";
+      return this.searchSortActive() ? this.searchRandom : this.timeSortMode === "random";
     },
 
     autoLoadEnabled() {
@@ -5045,17 +5124,7 @@ function galleryApp(initialSettings = {}) {
         .filter(item => !item.__deleted_placeholder && this.isStandaloneVideoFolder(item))
         .filter(item => !seen.has(item.folder_name) && seen.add(item.folder_name));
       if (!items.some(item => item.folder_name === folder.folder_name)) items.push(folder);
-      const params = new URLSearchParams({
-        category: this.category === 'search' ? 'all' : this.category,
-        view_mode: 'folder', sort_order: this.sortOrder,
-        page_size: String(this.gallery.page_size || this.preferredGalleryPageSize()),
-      });
-      if (this.randomModeActive()) params.set('random_seed', this.galleryRandomSeed);
-      if (this.timeFilterApplied.startMonth) params.set('start_month', this.timeFilterApplied.startMonth);
-      if (this.timeFilterApplied.endMonth) params.set('end_month', this.timeFilterApplied.endMonth);
-      if (this.selectedSubscriptionUids.length) params.set('subscription_uids', this.selectedSubscriptionUids.join(','));
-      else if (this.sourceKind !== 'all') params.set('source_kind', this.sourceKind);
-      if (this.category === 'search' && this.searchQuery) params.set('search_query', this.searchQuery);
+      const params = this.galleryRequestParams('folder', this.gallery.page_size || this.preferredGalleryPageSize());
       this.videoFeed = { active: true, items, index: items.findIndex(item => item.folder_name === folder.folder_name),
         page: this.lastLoadedGalleryPage(), totalPages: this.galleryTotalPages(), params: params.toString(), busy: false };
       this.videoFeedMessage = '';
@@ -5087,6 +5156,10 @@ function galleryApp(initialSettings = {}) {
           params.set('page', String(page));
           const payload = await this.api(`/api/gallery/items?${params}`, { signal: controller.signal });
           if (token !== this.videoFeedToken || !this.videoNote.open) return;
+          if (payload.smart_search?.status === "fallback") {
+            this.videoFeedMessage = "画面搜索暂不可用，请返回后重新搜索";
+            return;
+          }
           const seen = new Set(this.videoFeed.items.map(item => item.folder_name));
           const items = (payload.items || []).filter(item => this.isStandaloneVideoFolder(item) && !seen.has(item.folder_name) && seen.add(item.folder_name));
           this.videoFeed.items.push(...items);
@@ -6691,7 +6764,7 @@ function galleryApp(initialSettings = {}) {
       if (!months.length) {
         return "全部时间";
       }
-      if (this.timeSortMode === "random") {
+      if (this.randomModeActive()) {
         return "随机排序";
       }
       const startMonth = this.timeFilterApplied.startMonth;
@@ -6715,7 +6788,8 @@ function galleryApp(initialSettings = {}) {
         asc: "最早发布",
         random: "随机排序",
         imported: "最近入库",
-      }[this.timeSortMode] || "最近入库";
+        relevance: "相关度",
+      }[this.currentGallerySort()] || "最近入库";
     },
 
     toggleTimeFilter() {
@@ -11123,9 +11197,11 @@ function galleryApp(initialSettings = {}) {
       if (!next) return;
       if (generation !== linkedWriteGeneration || linkedWrites.size) return;
       const changed = this.immichCache.enabled !== next.enabled;
+      const connectionChanged = !!this.immichCache.configured !== !!next.configured;
       const recycled = this.immichCache.trash_revision !== next.trash_revision || this.immichCache.linked !== next.linked;
       if (this.immichCleanupPlan !== next.plan || !next.can_clean) this.immichCleanupPlan = null;
       this.immichCache = next;
+      if (connectionChanged && !recycled && this.searchActive() && this.searchQuery) this.refreshGalleryImmediately(true);
       if (next.enabled && this.currentView === "duplicates") this.openRecentUpdates();
       if (recycled) {
         this.immichLinkConfirmed = false;

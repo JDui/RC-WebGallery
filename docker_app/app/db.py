@@ -3120,7 +3120,8 @@ class Database:
         settings = self.get_settings()
         return folder_rows == 0 or int(settings.get("gallery_index_version") or 0) == GALLERY_INDEX_VERSION
 
-    def _query_browse_page(self, table, where_sql, params, page, page_size, column, direction, random_order, random_seed=None):
+    def _query_browse_page(self, table, where_sql, params, page, page_size, column, direction, random_order,
+                           random_seed=None, *, smart_keys=None, relevance_query=None):
         if random_order:
             snapshot = page_keys(self, table, where_sql, params, random_seed, page, page_size)
             key_column = "item_key" if table == "pair_index" else "folder_name"
@@ -3132,9 +3133,15 @@ class Database:
                 rows = {row[key_column]: dict(row) for row in conn.execute(
                     f"select * from {table} where {key_column} in ({marks}) and ({where_sql})", [*keys, *params])}
             return {"total": snapshot["total"], "items": [rows[key] for key in keys if key in rows]}
-        key = dumps_json([table, where_sql, params, page_size, column, direction])
         pair = table == 'pair_index'
         order = f"{column} {direction}, folder_name {direction}" + (", pair_index asc" if pair else "")
+        if smart_keys is not None:
+            # A date boundary cannot resume similarity ordering. Keep the
+            # ranked set out of the persistent browse query/boundary caches.
+            with (self.browse_connect(read_only=True) if self.shards_enabled else self.read_connect()) as conn:
+                return self._filtered_page(conn, table, "*", where_sql, params, page, page_size, order,
+                                           table, pair, smart_keys, relevance_query)
+        key = dumps_json([table, where_sql, params, page_size, column, direction])
         # Query first on a read-only snapshot. Boundary cache writes are optional
         # and never make an interactive page wait behind backup/maintenance I/O.
         with (self.browse_connect(read_only=True) if self.shards_enabled else self.read_connect()) as conn:
@@ -3187,6 +3194,7 @@ class Database:
         page_size: int = 24,
         sort_order: str = "desc",
         random_seed: str | None = None,
+        smart_keys: list[str] | None = None,
     ) -> dict[str, Any]:
         where_sql, params = self._gallery_index_where(
             category=category,
@@ -3199,13 +3207,16 @@ class Database:
             search_query=search_query,
             table_alias="folder_index",
             pair_mode=False,
+            smart_keys=smart_keys,
         )
         random_order = sort_order == "random"
         order_direction = "asc" if sort_order == "asc" else "desc"
         order_column = "pub_ts"
         if sort_order == "imported":
             order_column = "imported_at"
-        return self._query_browse_page("folder_index", where_sql, params, page, page_size, order_column, order_direction, random_order, random_seed)
+        return self._query_browse_page("folder_index", where_sql, params, page, page_size, order_column,
+                                       order_direction, random_order, random_seed, smart_keys=smart_keys,
+                                       relevance_query=(search_query or "") if sort_order == "relevance" else None)
 
     def query_pair_index(
         self,
@@ -3221,6 +3232,7 @@ class Database:
         page_size: int = 24,
         sort_order: str = "desc",
         random_seed: str | None = None,
+        smart_keys: list[str] | None = None,
     ) -> dict[str, Any]:
         where_sql, params = self._gallery_index_where(
             category=category,
@@ -3233,13 +3245,16 @@ class Database:
             search_query=search_query,
             table_alias="pair_index",
             pair_mode=True,
+            smart_keys=smart_keys,
         )
         random_order = sort_order == "random"
         order_direction = "asc" if sort_order == "asc" else "desc"
         order_column = "pub_ts"
         if sort_order == "imported":
             order_column = "imported_at"
-        return self._query_browse_page("pair_index", where_sql, params, page, page_size, order_column, order_direction, random_order, random_seed)
+        return self._query_browse_page("pair_index", where_sql, params, page, page_size, order_column,
+                                       order_direction, random_order, random_seed, smart_keys=smart_keys,
+                                       relevance_query=(search_query or "") if sort_order == "relevance" else None)
 
     def gallery_meta_from_index(self) -> dict[str, Any]:
         with self.browse_connect() as conn:
@@ -3363,6 +3378,7 @@ class Database:
         search_query: str | None,
         table_alias: str,
         pair_mode: bool,
+        smart_keys: list[str] | None = None,
     ) -> tuple[str, list[Any]]:
         clauses = ["1 = 1"]
         params: list[Any] = []
@@ -3411,20 +3427,51 @@ class Database:
             )
         elif category == "favorites":
             clauses.append(f"{column('is_favorite')} = 1")
-        terms = [term.strip().lower() for term in str(search_query or "").split() if term.strip()]
-        for term in terms:
-            like_value = f"%{term}%"
-            if pair_mode:
-                clauses.append(
-                    f"(lower({column('title')}) like ? or lower({column('folder_name')}) like ? or lower(coalesce({column('subscription_name')}, '')) like ?)"
-                )
-                params.extend([like_value, like_value, like_value])
-            else:
-                clauses.append(
-                    f"(lower({column('title')}) like ? or lower({column('text_prefix')}) like ? or lower({column('folder_name')}) like ? or lower(coalesce({column('subscription_name')}, '')) like ?)"
-                )
-                params.extend([like_value, like_value, like_value, like_value])
+        text, values = self._gallery_text_filter(table_alias, pair_mode, search_query)
+        params.extend(values)
+        if smart_keys is not None:
+            key = self._gallery_item_key(table_alias, pair_mode)
+            visual = f"({key}) in (select value from json_each(?))"
+            clauses.append(f"(({text}) or {visual})" if text else visual)
+            params.append(dumps_json(smart_keys))
+        elif text:
+            clauses.append(text)
         return " and ".join(clauses), params
+
+    @staticmethod
+    def _gallery_item_key(table, pair_mode):
+        if not pair_mode:
+            return f"{table}.folder_name"
+        return "folders.folder_name || '::' || p.pair_index" if table == "folders" else "pair_index.item_key"
+
+    @staticmethod
+    def _gallery_text_filter(table, pair_mode, query):
+        terms = str(query or "").lower().split()
+        fields = ["title", "folder_name", "subscription_name"]
+        if not pair_mode:
+            fields.append("text_prefix")
+        match = " or ".join(f"lower(coalesce({table}.{field}, '')) like ?" for field in fields)
+        return " and ".join(f"({match})" for _ in terms), [f"%{term}%" for term in terms for _ in fields]
+
+    def _filtered_page(self, conn, source, select, where_sql, params, page, page_size, order,
+                       table, pair_mode, smart_keys, relevance_query):
+        order_params = []
+        if smart_keys and relevance_query is not None:
+            # Text hits form the first group. Only the remaining (bounded)
+            # visual candidates need a similarity rank. A single OR predicate
+            # above counts an item that matches both exactly once.
+            text, order_params = self._gallery_text_filter(table, pair_mode, relevance_query)
+            ranks = {key: i for i, key in enumerate(smart_keys)}
+            conn.create_function("gallery_rank", 1, ranks.get, deterministic=True)
+            rank = f"gallery_rank({self._gallery_item_key(table, pair_mode)})"
+            if text:
+                rank = f"case when {text} then -1 else {rank} end"
+            order = f"{rank}, {order}"
+        conn.execute("begin")
+        total = conn.execute(f"select count(*) from {source} where {where_sql}", params).fetchone()[0]
+        rows = conn.execute(f"select {select} from {source} where {where_sql} order by {order} limit ? offset ?",
+                            [*params, *order_params, page_size, max(page - 1, 0) * page_size])
+        return {"total": total, "items": [dict(row) for row in rows]}
 
     def clear_content_data(self) -> None:
         with self.connect() as conn:

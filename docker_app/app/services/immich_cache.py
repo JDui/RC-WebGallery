@@ -22,6 +22,7 @@ from fastapi.responses import RedirectResponse, Response
 from PIL import Image
 
 from app.services.immich_settings import ImmichError, ImmichSettings, session
+from app.services.immich_search import ImmichSmartSearch
 from app.services.memory_reclaim import main_heap
 from app.services.utils import now_iso
 
@@ -93,6 +94,7 @@ class ImmichCache:
         self._preview_slots = threading.BoundedSemaphore(2)
         from app.services.immich_sync import ImmichSync
         self.sync = ImmichSync(self)
+        self.smart_search = ImmichSmartSearch(self)
 
     def load(self, manager):
         self.manager = manager
@@ -109,6 +111,10 @@ class ImmichCache:
     @property
     def enabled(self):
         return bool(self.state.get("enabled"))
+
+    @property
+    def configured(self):
+        return not self._config_error()
 
     @property
     def base(self):
@@ -149,6 +155,7 @@ class ImmichCache:
             self.error = ""
             self.sync.error = ""
             self.sync.next_check = 0
+            self.smart_search.clear()
             return {"connection": self.connection.public(), "status": self.status()}
         finally:
             self.lock.release()

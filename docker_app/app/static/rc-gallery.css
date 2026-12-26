@@ -133,6 +133,13 @@ body .nav-icon { width:17px; height:17px; flex:none; fill:none; stroke:currentCo
 }
 .shell .workspace .segmented-pill-indicator { background:var(--rc-surface); border-radius:9px; }
 .shell .workspace .segmented-pill > button.active { background:transparent; box-shadow:none; }
+.shell .workspace .search-mode-row { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; min-width:0; }
+.shell .workspace .search-mode-switch { grid-template-columns:repeat(3,minmax(50px,1fr)); min-height:36px; }
+.shell .workspace .search-mode-switch .segmented-pill-indicator { inset:3px auto 3px 3px; height:auto; width:calc((100% - 6px) / 3); }
+.shell .workspace .search-mode-row .search-result-summary { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+@media (any-pointer:coarse), (max-width:760px) {
+    .shell .workspace .search-mode-switch > button, .shell .workspace .search-mode-row .help-button { min-width:44px; min-height:44px; }
+}
 .shell .workspace .gallery-heading { margin:0 0 12px; }
 .shell .workspace .gallery-heading .gallery-toolbar { width:100%; display:flex; align-items:center; gap:8px; flex-wrap:nowrap; }
 .shell .workspace .gallery-toolbar .gallery-sort-controls { display:flex; align-items:center; gap:8px; flex:0 1 auto; min-width:0; }

@@ -7,7 +7,7 @@ RC-WebGallery 是一个面向个人收藏与自托管场景的多平台媒体采
 ## 功能特性
 
 - **动态与媒体采集**：支持 B 站九图动态和 Live Photo 拉取，保留动态正文、发布时间及来源信息；根目录的 <code>bili_9pics_downloader.py</code> 与 <code>LivePhoto/</code> 目录保留对应的采集脚本。
-- **相簿浏览**：按动态或图片视图浏览图库，支持按时间、年份、月份、来源类型和订阅筛选；可按标题、正文或订阅源搜索，并将动态加入收藏。
+- **相簿浏览**：按动态或图片视图浏览图库，支持按时间、年份、月份、来源类型和订阅筛选。可按标题、正文或订阅源搜索，连接 Immich 后还可以[描述画面找图](#immich-自然语言搜索)。
 - **触屏浏览**：图片和视频支持上下滑动切换、短距离快速甩动与取消回位；图片支持围绕双指中心缩放，放大后单指平移。Live Photo 单击仍立即播放／暂停。交互约定与验证范围见 [移动端触屏审查](docs/mobile-touch-review.md)。
 - **连续浏览时**，图库按屏幕大小挂载附近卡片，最近更新折叠时只渲染首行。打开图片可复用已显示的缩略图或接管预加载请求。浏览器实测与适用范围见[图库交互性能对照](docs/gallery-interaction-performance.md)和[此前的前端响应审查](docs/frontend-responsiveness-review.md)。
 - **最近更新**：把近期新增内容按动态聚合，直接查看本次同步带来的文件、图片和 Live Photo 变化。
@@ -83,6 +83,8 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
+v12.46 在搜索页接入 Immich 智能搜索。保存连接后可使用「综合」「画面」「文字」三种方式，无需开启缩略图引用或回收站联动。
+
 v12.45 在贴文详情里为每张实况照片显示 Live Photo 角标，方便在混合贴文中辨认。
 
 v12.44 将整帖和单张删除持久化到服务器，任务队列显示进度，支持刷新、关页和服务重启后续办。Immich 整帖图片按目录批量核对，保留原件身份和回收站状态检查。详见[删除队列与性能对照](docs/gallery-interaction-performance.md#后台删除与-immich-核对)。
@@ -92,17 +94,17 @@ v12.43 优化图库首屏滚动、大图预览与相邻图片切换，统一卡�
 ~~~bash
 docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:runtime-amd64 .
 mkdir -p dist
-docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.45-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.45_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
-docker load -i dist/zzs-bili-gallery_v12.45_amd64.tar
+docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.46-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.46_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
+docker load -i dist/zzs-bili-gallery_v12.46_amd64.tar
 ~~~
 
-精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.44-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
+精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.45-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.45_amd64.tar
-docker image inspect zzs-bili-gallery:12.45-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.46_amd64.tar
+docker image inspect zzs-bili-gallery:12.46-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -130,7 +132,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.45_amd64.tar
+docker load -i zzs-bili-gallery_v12.46_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -190,7 +192,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.45-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.46-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -200,7 +202,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.45"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.45-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.45_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.46"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.46-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.46_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -213,6 +215,18 @@ Immich 按路径收录文件。保留 `/zzs/sites`、`/zzs/images` 和实况目�
 - `**/images/site_*_*/**`
 - `**/images/bilibili-site-*/*/site_*_*/**`
 - `**/images/bilibili-unknown/*/site_*_*/**`
+
+### Immich 自然语言搜索
+
+在 **设置 → 界面与媒体 → 引用 Immich 缓存 → 连接设置** 中保存连接，也可沿用已有的部署配置。只用搜索时，完成下方连接步骤 1、2 即可。密钥需具备 `asset.read` 权限。请在 Immich 开启[智能搜索](https://docs.immich.app/features/searching/)，并为外部库完成智能搜索任务。中文描述需要支持中文的模型，更换模型后请在 Immich 重新处理全部智能搜索任务。
+
+进入 **搜索**，输入「雨夜街道上的红色汽车」一类描述。首次默认「综合」，浏览器会记住上次选择。
+
+- **综合** 同时查本地文字和 Immich 画面。按相关度排序时，文字命中在前，随后按 Immich 的相似度顺序补充结果，同一条目只显示一次。
+- **画面** 只按画面搜索。图片视图定位到匹配的图片组，动态视图合并同帖结果并优先展示命中图片。仍可按来源、时间和订阅筛选，或切换排序。
+- **文字** 只查本地，不向 Immich 发送搜索词。未配置连接时仅使用此方式。
+
+「综合」和「画面」会把已提交的搜索词发送给配置的 Immich 服务器。图库从绑定外部库最相关的 500 项中筛选本项目可见的媒体，排除其他库、待审目录、离线及回收站项目。服务端在内存中复用同一查询的匹配结果最多 90 秒，连接或本地媒体变更后重新匹配。智能搜索不可用时，首页提示原因并回退到本地文字搜索。画面搜索正常返回零项时保留空结果。
 
 ### 引用 Immich 缓存
 
