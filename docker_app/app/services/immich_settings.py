@@ -16,6 +16,10 @@ class ImmichError(RuntimeError):
     pass
 
 
+class ImmichUnavailable(ImmichError):
+    """A transient failure. Only reads may be retried automatically."""
+
+
 def _address(value):
     try:
         value = value.strip().rstrip("/")
@@ -42,6 +46,8 @@ def session(key):
         client.headers["x-api-key"] = _key(key)
         try:
             yield client
+        except (requests.ConnectionError, requests.Timeout):
+            raise ImmichUnavailable("连接 Immich 失败，请检查地址和网络") from None
         except requests.RequestException:
             raise ImmichError("连接 Immich 失败，请检查地址和网络") from None
 

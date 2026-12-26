@@ -206,7 +206,7 @@ class GalleryService:
             self.RECENT_UPDATES_ALL_TASK_TYPES,
         )
         scan_limit = max(200, normalized_limit * 5)
-        task_runs = self.db.list_task_runs(limit=scan_limit)
+        task_runs = self.db.list_task_runs(limit=scan_limit, updates_only=True)
         task_runs.sort(
             key=lambda task: (
                 str(task.get("finished_at") or task.get("created_at") or ""),

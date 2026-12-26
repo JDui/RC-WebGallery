@@ -133,6 +133,8 @@ class WaitingPool:
                 marks = ",".join("?" for _ in chunk)
                 rows = conn.execute(f"""update waiting_posts set state='archiving',error=null
                     where state='waiting' and folder_name in ({marks})
+                    and not exists(select 1 from main.gallery_deletions d
+                        where d.folder_name=waiting_posts.folder_name and d.finished_at is null)
                     and exists(select 1 from folders f where f.folder_name=waiting_posts.folder_name)
                     returning folder_name""", chunk)
                 queued.update(row[0] for row in rows)

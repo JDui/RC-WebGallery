@@ -1,13 +1,16 @@
 """Read-only Immich thumbnails. Keep only the path index and cleanup plan on disk."""
 from __future__ import annotations
 
+from collections import defaultdict
 from concurrent.futures import Future
 from contextlib import closing, nullcontext
+import os
 import re
 from io import BytesIO
 import json
 from pathlib import PurePosixPath
 import sqlite3
+import stat
 import threading
 import time
 from datetime import datetime, timezone
@@ -297,18 +300,53 @@ class ImmichCache:
             raise HTTPException(404)
         return RedirectResponse("/storage/" + quote(fallback), headers={"Cache-Control": "no-store"})
 
-    def _regular(self, rel):
+    def _media_path(self, rel):
         if not rel or not rel.startswith(("data/images/", "data/livephoto/", "data/sites/")):
             return None
         if "\\" in rel or ".." in PurePosixPath(rel).parts or ".thumbs" in PurePosixPath(rel).parts:
             return None
-        path = self.config.storage_root / rel
+        return self.config.storage_root / rel
+
+    def _regular(self, rel):
+        path = self._media_path(rel)
+        if not path:
+            return None
         try:
             if path.resolve() == path and path.is_file():
                 return path
         except (OSError, RuntimeError):
             pass
         return None
+
+    def regular_identities(self, paths):
+        """Check one directory at a time. Never follow a symlink or cache across requests."""
+        identities, groups = {}, defaultdict(list)
+        for rel in paths:
+            path = self._media_path(rel)
+            if path:
+                groups[path.parent].append((rel, path.name))
+        for parent, files in groups.items():
+            if os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+                for rel, _ in files:
+                    local = self._regular(rel)
+                    if local:
+                        identities[rel] = _identity(local.stat())
+                continue
+            try:
+                if parent.resolve(strict=True) != parent:
+                    continue
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    for rel, name in files:
+                        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode):
+                            identities[rel] = _identity(info)
+                finally:
+                    os.close(fd)
+            except (OSError, RuntimeError):
+                # A missing identity cannot authorize a move. The caller will recheck or stop.
+                continue
+        return identities
 
     def submit(self, action, payload):
         labels = {"enable": "检测并启用 Immich 缓存", "refresh": "检测 Immich 索引",

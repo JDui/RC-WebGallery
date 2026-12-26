@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 import random
 import re
 import time
@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -27,6 +27,7 @@ from app.services.bilibili import BilibiliAuthService
 from app.services.cleanup import CleanupService
 from app.services.duplicates import DuplicateService
 from app.services.waiting import WaitingPool
+from app.services.deletion_queue import DeletionQueue
 from app.services.gallery import GalleryService
 from app.services.http_compression import GalleryCompressionMiddleware
 from app.services.creators import attach_creators
@@ -88,6 +89,7 @@ data_upgrade = DataUpgrade(db, storage, indexer, pull_manager)
 site_syncer.bind_task_queue(pull_manager)
 scheduler = SchedulerService(db, pull_manager, site_syncer)
 xhs_manager = XhsManager(db, storage, indexer)
+deletions = DeletionQueue(pull_manager, xhs_manager, data_upgrade)
 embedded_xhs = EmbeddedWorker(config)
 xhs_browser = BrowserGateway()
 pull_manager.attach_xhs_manager(xhs_manager)
@@ -102,12 +104,21 @@ AVATAR_REFRESH_RISK_BACKOFF_RANGE = (90.0, 180.0)
 AVATAR_REFRESH_RISK_KEYWORDS = ("验证码", "风控", "安全", "captcha", "-352", "412")
 AVATAR_CACHE_MAX_BYTES = 5 * 1024 * 1024
 def _suspend_for_data_upgrade():
+    deletions.drain_unlikes()
     xhs_browser.revoke()
     scheduler.suspend_for_maintenance()
 
 
+def _start_workers():
+    if storage.waiting is None:
+        storage.waiting = WaitingPool(storage)
+        storage.waiting.start()
+    deletions.start()
+    scheduler.start()
+
+
 data_upgrade.before_run = _suspend_for_data_upgrade
-data_upgrade.after_run = scheduler.start
+data_upgrade.after_run = _start_workers
 
 
 class CacheControlStaticFiles(StaticFiles):
@@ -156,9 +167,7 @@ async def lifespan(app: FastAPI):
             xhs_manager.recover()
             thumbnailer.apply_settings(db.get_settings())
             if not data_upgrade.blocked:
-                storage.waiting = WaitingPool(storage)
-                storage.waiting.start()
-                scheduler.start()
+                _start_workers()
                 pull_manager.start_startup_sync()
                 stop_stacks = start_immich_stacks(
                     config, lambda: data_upgrade.blocked or pull_manager.status().get("running")
@@ -166,8 +175,10 @@ async def lifespan(app: FastAPI):
                 stop_reclaim = main_heap.start(task_priority.idle_for)
             yield
         finally:
+            await run_in_threadpool(deletions.stop)
             if storage.waiting:
                 storage.waiting.executor.shutdown(wait=True)
+                storage.waiting = None
             if stop_reclaim:
                 stop_reclaim()
             if stop_stacks:
@@ -280,6 +291,8 @@ def index(request: Request) -> HTMLResponse:
             "network_config": network,
             "intranet_access": "local" if is_local_host(request.url.hostname or "") else "external",
             "initial_ui_settings": {
+                "pending_deletions": deletions.status()["pending"],
+                "deletion_scope": db._dataset_id or "",
                 "immich_enabled": immich_cache.enabled,
                 "immich_linked": immich_cache.sync.enabled,
                 "wide_single_cover": bool(settings.get("wide_single_cover", False)),
@@ -320,6 +333,7 @@ def health() -> dict[str, Any]:
         "app": app.title,
         "status": status,
         "immich_cache": immich_cache.status(),
+        "pending_deletions": deletions.status()["pending"],
         "site_status": site_syncer.status(),
         "site_stats": db.site_stats(),
         "sidebar_counts": db.get_sidebar_count_cache(),
@@ -1356,50 +1370,32 @@ def immich_trash_restore(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@contextmanager
-def deletion_guard(folder_name, payload):
-    lock = storage.waiting.guard(folder_name) if storage.waiting else None
-    if lock and not lock.acquire(blocking=False):
-        raise HTTPException(409, "该条目正在写入，请稍后重试")
-    try:
-        state = storage.waiting.status(folder_name)["state"] if storage.waiting else "archived"
-        if state in ("archiving", "finishing"):
-            raise HTTPException(409, "该条目正在归档，请稍后重试")
-        linked = immich_cache.sync.enabled and state == "archived"
-        if "linked" in payload and payload["linked"] is not linked:
-            raise HTTPException(409, "回收站联动状态已变化，请刷新后再确认")
-        yield
-    finally:
-        if lock:
-            lock.release()
+@app.post("/api/gallery/deletions/status")
+def deletion_status(payload: dict = Body(...)) -> dict[str, Any]:
+    ids = payload.get("ids", [])
+    if not isinstance(ids, list) or len(ids) > 200 or any(
+            type(i) is not int or not 0 < i < 2**63 for i in ids):
+        raise HTTPException(400, "删除任务编号无效")
+    return deletions.status(ids)
 
 
-@app.post("/api/gallery/folders/{folder_name}/trash")
-def trash_folder(folder_name: str, background_tasks: BackgroundTasks, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    reason = str(payload.get("reason") or "不喜欢")
+def enqueue_deletion(folder_name: str, pair_index: int | None, payload: dict) -> dict[str, Any]:
     try:
-        target = xhs_manager.unlike_target(folder_name)
-        # 单人自部署场景不做跨站拦截：反代后容器收到的 Host 与浏览器 Origin 常不一致，会误判成跨站。
-        with deletion_guard(folder_name, payload):
-            result = pull_manager.move_to_trash(folder_name, reason=reason)
-        if target:
-            message = '已移入回收站，正在取消原帖点赞' if result.get('linked') else '本地已删除，正在取消原帖点赞'
-            task_id = db.create_task_run('xhs-unlike', 'running', message,
-                                         {'source_id': target[0], 'note_id': target[1], 'local_deleted': True})
-            background_tasks.add_task(xhs_manager.unlike_note, *target, task_id)
-            result.update({'unlike_pending': True, 'task_id': task_id, 'message': message})
-        return result
+        return deletions.submit(folder_name, pair_index, payload)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=409 if immich_cache.sync.enabled else 404, detail=str(exc)) from exc
+        raise HTTPException(409, detail=str(exc)) from exc
 
 
-@app.post("/api/gallery/folders/{folder_name}/pairs/{pair_index}/delete")
+@app.post("/api/gallery/folders/{folder_name}/trash", status_code=202)
+def trash_folder(folder_name: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    return enqueue_deletion(folder_name, None, payload)
+
+
+@app.post("/api/gallery/folders/{folder_name}/pairs/{pair_index}/delete", status_code=202)
 def delete_folder_pair(folder_name: str, pair_index: int, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    try:
-        with deletion_guard(folder_name, payload):
-            return pull_manager.delete_pair(folder_name, pair_index)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return enqueue_deletion(folder_name, pair_index, payload)
 
 
 @app.post("/api/trash/{item_id}/restore")
@@ -1527,6 +1523,8 @@ def cleanup_storage_trash() -> dict[str, Any]:
 @app.post("/api/settings/clear-data")
 def clear_data() -> dict[str, Any]:
     try:
+        if deletions.status()["pending"]:
+            raise RuntimeError("请等待后台删除完成后再清空数据")
         return pull_manager.clear_all_content()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

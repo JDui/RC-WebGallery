@@ -338,6 +338,9 @@ class ImmichSync:
         asset = self._request(client, "GET", f"/assets/{UUID(remote)}", allow_missing=missing)
         if asset is None:
             return None
+        return self._validate_asset(asset, remote)
+
+    def _validate_asset(self, asset, remote):
         if (asset.get("id") != remote or asset.get("libraryId") != self.cache.library
                 or not str(asset.get("originalPath") or "").startswith(self.cache.prefix)
                 or asset.get("isOffline") or not isinstance(asset.get("isTrashed"), bool)):
@@ -444,7 +447,84 @@ class ImmichSync:
         if dirty:
             self.db.refresh_sidebar_count_cache(["all", "favorites", "livephoto", "video"])
 
+    def _directory_assets(self, client, paths):
+        """Fetch candidates, never deletion authority. A path prefix alone is not a match."""
+        if len(paths) < 3:
+            return {}
+        parents = {path.rsplit("/", 1)[0] + "/" for path in paths}
+        if len(parents) > 4 or any(parent.count("/") < 3 for parent in parents):
+            return {}
+        results = defaultdict(dict)
+        for parent in parents:
+            absolute = self.cache.prefix + parent.removeprefix("data/")
+            for path, uid, asset in self.cache.search(client, {"originalPath": absolute, "withDeleted": True}):
+                if path in paths:
+                    results[path][uid] = asset
+        return {path: next(iter(by_id.values())) for path, by_id in results.items() if len(by_id) == 1}
+
+    def _site_paths(self, rows):
+        """Resolve a post's site originals in two queries instead of scanning assets per image."""
+        post = re.fullmatch(r"site_(\d+)_(\d+)_.*", rows[0]["folder_name"], re.S)
+        if not post:
+            return {}
+        originals, mirrors = defaultdict(set), defaultdict(set)
+        with self.db.read_connect() as db:
+            for name, rel in db.execute("""select s.filename,s.rel_path from site_assets s
+                    join site_posts p on p.id=s.post_id where p.source_id=? and p.id=?
+                    and s.status='ready' and s.media_type='image'
+                    and not exists (select 1 from site_assets other where other.rel_path=s.rel_path
+                        and other.status='ready' and other.id<>s.id)""", post.groups()):
+                if rel and rel.startswith("data/sites/"):
+                    originals[name].add(rel)
+            for name, rel in db.execute("""select filename,rel_path from assets
+                    where folder_name glob ? and media_type='image'""", ("site_%s_%s_*" % post.groups(),)):
+                mirrors[re.sub(r"^\d{3,}__", "", name)].add(rel)
+        paths = {}
+        for row in rows:
+            name = re.sub(r"^\d{3,}__", "", row["filename"])
+            if len(originals[name]) == 1 and mirrors[name] == {row["rel_path"]}:
+                paths[row["rel_path"]] = next(iter(originals[name]))
+        return paths
+
+    def _prefetch_images(self, client, rows):
+        # Mixed media and motion pairs keep the per-ID path and all pairing checks.
+        if len(rows) < 3 or any(row["media_type"] != "image" for row in rows):
+            return {}
+        sites = self._site_paths(rows)
+        rels = {row["rel_path"]: sites.get(row["rel_path"], row["rel_path"]) for row in rows}
+        batch = self._directory_assets(client, set(rels.values()))
+        if not batch:
+            return {}
+        identities = self.cache.regular_identities(set(rels) | set(rels.values()))
+        result = {}
+        for path, rel in rels.items():
+            asset = batch.get(rel)
+            if not asset or not all(k in asset for k in (
+                    "isOffline", "isEdited", "isTrashed", "visibility", "livePhotoVideoId", "type")):
+                continue
+            identity = identities.get(path)
+            if not identity or identity != identities.get(rel):
+                continue
+            result[path] = self._validate_asset(asset, asset["id"]), identity
+        return result
+
+    def _read_targets(self, client, targets):
+        batch = self._directory_assets(client, {row[3] for row in targets})
+        checked = {}
+        for uid, _, _, path, *_ in targets:
+            if uid not in checked:
+                asset = batch.get(path)
+                if (asset and asset.get("id") == uid and "isOffline" in asset
+                        and isinstance(asset.get("isTrashed"), bool)):
+                    checked[uid] = self._validate_asset(asset, uid)
+                else:
+                    checked[uid] = self._asset(client, uid)
+            if self._relative(checked[uid]) != path:
+                raise ImmichError("回收站原件路径已变化，请重新核对")
+        return checked
+
     def _targets(self, client, conn, assets):
+        batch = self._prefetch_images(client, assets)
         repairs = []
         new_links = {}
         groups = defaultdict(list)
@@ -456,7 +536,8 @@ class ImmichSync:
             linked_motion = None
             for row in sorted(rows, key=lambda r: r["media_type"] != "image"):
                 path = row["rel_path"]
-                local = self.cache._regular(path)
+                prefetched, identity = batch.get(path, (None, None))
+                local = self.cache._media_path(path) if prefetched else self.cache._regular(path)
                 if not local:
                     raise ImmichError("原文件缺失，已取消整次操作")
                 if local.parent.name == ".covers" and any(r["media_type"] == "video" for r in rows):
@@ -467,20 +548,29 @@ class ImmichSync:
                     if self._relative(motion) != path or motion.get("type") != "VIDEO":
                         raise ImmichError("实况配对与 Immich 不一致")
                     continue
-                identity = _identity(local.stat())
-                if not link:
+                if not identity:
+                    identity = _identity(local.stat())
+                if link and link[1] != identity:
+                    raise ImmichError(f"第 {pair} 项原文件已变化，已取消删除，请重新检测 Immich 索引")
+                if prefetched and (not link or prefetched["id"] == link[0]):
+                    asset = prefetched
+                    remote, rel = asset["id"], self._relative(asset)
+                    if not link:
+                        source_link = conn.execute("select remote,identity from links where path=?", (rel,)).fetchone()
+                        if source_link and source_link[1] != identity:
+                            raise ImmichError("站点原文件已变化，已取消删除，请重新检测 Immich 索引")
+                        new_links[path] = (remote, identity, rel)
+                elif not link:
                     asset = self._original_for_preview(client, row, local, missing_conn=conn)
                     remote, rel = asset["id"], self._relative(asset)
                     new_links[path] = (remote, identity, rel)
                 else:
-                    if link[1] != identity:
-                        raise ImmichError(f"第 {pair} 项原文件已变化，已取消删除，请重新检测 Immich 索引")
                     remote = link[0]
                     if remote not in checked:
                         checked[remote] = self._asset(client, remote)
                     asset = checked[remote]
                     rel = self._relative(asset)
-                if link and rel != path:
+                if link and rel != path and asset is not prefetched:
                     source = self.cache._regular(rel)
                     if (row["media_type"] != "image" or not source or not rel.startswith("data/sites/")
                             or self._mirrors(rel, source) != [path]):
@@ -501,10 +591,9 @@ class ImmichSync:
                     raise ImmichError("Immich 资产已编辑或不可见，请核对后再删除")
                 targets.append((remote, row["folder_name"], pair, rel, now_iso(), "ZZS"))
         if repairs or new_links:
+            identities = self.cache.regular_identities(set(new_links) | {v[2] for v in new_links.values()})
             for path, (_, identity, rel) in new_links.items():
-                local = self.cache._regular(path)
-                source = local if rel == path else self.cache._regular(rel)
-                if not local or not source or _identity(local.stat()) != identity or not source.samefile(local):
+                if identities.get(path) != identity or identities.get(rel) != identity:
                     raise ImmichError("核对期间原文件已变化，已取消删除")
             with conn:
                 conn.executemany("update links set remote=? where path=? and remote=? and identity=?", repairs)
@@ -521,7 +610,20 @@ class ImmichSync:
         finally:
             self.cache.lock.release()
 
-    def move(self, folder, pairs=None):
+    def reconcile_move(self, targets):
+        """After a lost response, check the original UUIDs. Never replay an ambiguous DELETE."""
+        with self._mutation(), self.cache._client(recycle=True) as client:
+            self._check_source()
+            checked = self._read_targets(client, targets)
+            confirmed = [row for row in targets if checked[row[0]]["isTrashed"]]
+            self._apply(confirmed)
+            if len(confirmed) != len(targets):
+                raise ImmichError("上次移入请求中断，部分原件未确认进回收站，请核对后重试")
+            return {"ok": True, "linked": True, "message": "已核对 Immich 回收站",
+                    "trash_count": self.count, "trash_revision": self.revision,
+                    "remove_empty_folder": not self.db.visible_assets(self.db.list_assets_for_folder(targets[0][1]))}
+
+    def move(self, folder, pairs=None, *, before_send=None):
         with self._mutation():
             self._check_source()
             if not self.enabled:
@@ -539,14 +641,17 @@ class ImmichSync:
                 current = self.db.visible_assets(self.db.list_assets_for_folder(folder))
                 if {(a["id"], a["rel_path"]) for a in current} != {(a["id"], a["rel_path"]) for a in visible}:
                     raise ImmichError("操作期间贴文已变化，请刷新后重新确认")
+                if before_send:
+                    before_send(targets)
                 self._request(client, "DELETE", "/assets", data={"ids": ids, "force": False})
                 # Never resubmit DELETE. Retry only the read of a not-yet-
                 # confirmed asset when Immich is still reflecting the move.
-                pending = ids
+                pending = targets
                 for delay in (0, 0.12, 0.35):
                     if delay:
                         time.sleep(delay)
-                    pending = [remote for remote in pending if not self._asset(client, remote)["isTrashed"]]
+                    verified = self._read_targets(client, pending)
+                    pending = [row for row in pending if not verified[row[0]]["isTrashed"]]
                     if not pending:
                         break
                 if pending:

@@ -173,7 +173,7 @@ class Database:
                 yield conn
 
     @contextmanager
-    def read_connect(self, module: str | None = None) -> Iterator[sqlite3.Connection]:
+    def read_connect(self, module: str | None = None, *, primary_only: bool = False) -> Iterator[sqlite3.Connection]:
         """Short read snapshots remain available during a reserved backup writer.
 
         Read-only connections never change journal modes or schemas. Cross-file
@@ -187,7 +187,7 @@ class Database:
         try:
             if self.shards_enabled:
                 verify_identity(conn, "main", self._dataset_id, role)
-            if role == "app" and self.modules_enabled:
+            if role == "app" and self.modules_enabled and not primary_only:
                 for name in ("control", "browse", *(SHARDS if self.shards_enabled else ())):
                     attached = checked_path(self.db_path.parent, name)
                     conn.execute(f"attach database ? as {name}", (attached.resolve().as_uri() + "?mode=ro",))
@@ -196,7 +196,7 @@ class Database:
             # temp_store may clear TEMP objects when its value changes, so set
             # it before installing the read views for all content shards.
             self._configure_page_caches(conn)
-            if role == "app" and self.shards_enabled:
+            if role == "app" and self.shards_enabled and not primary_only:
                 for table, shards in SHARED.items():
                     columns = ",".join(f'"{column}"' for column in self._shard_columns[table])
                     conn.execute(f'create temp view "{table}" as ' + " union all ".join(
@@ -275,6 +275,13 @@ class Database:
             conn.execute("create index if not exists main.immich_recycle_remote on immich_recycle(remote)")
             conn.execute("""create table if not exists main.immich_recycle_dirty(
                 folder_name text primary key)""")
+            conn.execute("""create table if not exists main.gallery_deletions(
+                task_id integer primary key, request_id text unique not null,
+                folder_name text not null, pair_index integer, mode text not null,
+                state text not null, snapshot text, targets text, result text,
+                created_at text not null, finished_at text)""")
+            conn.execute("""create index if not exists main.gallery_deletions_pending
+                on gallery_deletions(folder_name, pair_index) where finished_at is null""")
         self.reload_recycled_pairs()
 
     def _init_schema(self) -> None:
@@ -2405,11 +2412,12 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
-    def list_task_runs(self, limit: int = 50, *, summary: bool = False) -> list[dict[str, Any]]:
+    def list_task_runs(self, limit: int = 50, *, summary: bool = False, updates_only: bool = False) -> list[dict[str, Any]]:
         columns = self._task_summary_columns() if summary else "*"
+        where = "where task_type != 'gallery-delete'" if updates_only else ""
         with self.read_connect() as conn:
             rows = conn.execute(
-                f"select {columns} from task_runs order by id desc limit ?",
+                f"select {columns} from task_runs {where} order by id desc limit ?",
                 (max(1, min(500, int(limit))),),
             ).fetchall()
         return [dict(row) for row in rows]

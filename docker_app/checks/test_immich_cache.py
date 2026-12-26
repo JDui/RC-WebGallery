@@ -289,6 +289,128 @@ def test_linked_pair_round_trip(sync_gallery):
     assert service.get_gallery_items(view_mode="pair")["total"] == 2
 
 
+def test_whole_post_uses_two_directory_reads_and_one_reversible_move(sync_gallery, gallery):
+    cache, service, api = sync_gallery
+    _, _, client, image = gallery
+    cache.submit("link", {"confirmed": True})
+    (api.album / "third.png").write_bytes(image)
+    cache.manager.indexer.index_folder("demo", 1, "demo", "", "demo", "demo")
+    rows = [dict(api.asset, id=api.asset["id"] if name == "ok.png" else str(uuid4()),
+                 originalPath=f"/zzs/images/demo/{name}", isOffline=False, isEdited=False,
+                 visibility="timeline", livePhotoVideoId=None) for name in ("ok.png", "later.png", "third.png")]
+    ids = sorted(row["id"] for row in rows)
+    policy = client.request.side_effect
+    calls = []
+
+    def search(url, *, json, **kwargs):
+        assert json["libraryId"] == cache.library and json["withDeleted"]
+        assert json["originalPath"] == "/zzs/images/demo/"
+        calls.append("search")
+        return nullcontext(Mock(status_code=200, json=lambda: {"assets": {"items": rows}}))
+
+    def request(method, url, *, json, **kwargs):
+        if method == "GET":
+            assert "/assets/" not in url
+            return policy(method, url, json=json, **kwargs)
+        assert method == "DELETE" and json == {"ids": ids, "force": False}
+        calls.append("move")
+        for row in rows:
+            row["isTrashed"] = True
+        return nullcontext(Mock(status_code=204))
+
+    client.post.side_effect = search
+    client.request.side_effect = request
+    rows[-1]["isEdited"] = True
+    with pytest.raises(ImmichError, match="已编辑"):
+        cache.sync.move("demo")
+    assert calls == ["search"]
+    calls.clear()
+    rows[-1]["isEdited"] = False
+    assert cache.sync.move("demo")["trash_count"] == 3
+    assert calls == ["search", "move", "search"]
+    assert service.get_gallery_items(view_mode="pair")["total"] == 0
+
+
+def test_durable_delete_survives_restart_and_lost_response(sync_gallery, monkeypatch):
+    from app.services.deletion_queue import DeletionQueue
+
+    cache, service, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    manager = SimpleNamespace(db=service.db, storage=cache.storage)
+    queue = DeletionQueue(manager)
+    pair = api.assets["ok.png"]["pair_index"]
+    payload = {"linked": True, "request_id": uuid4().hex}
+    ack = queue.submit("demo", pair, payload)
+    assert ack["queued"] and not api.writes
+    assert queue.submit("demo", pair, payload)["job_id"] == ack["job_id"]
+    with pytest.raises(RuntimeError):
+        queue.submit("demo", pair + 1, payload)
+    queue.stop()
+    worker = DeletionQueue(manager)
+    assert len(worker.status()["pending"]) == 1
+    original = cache.sync._request
+
+    def lost_response(client, method, path, **options):
+        result = original(client, method, path, **options)
+        if method == "DELETE":
+            raise requests.ConnectionError("response lost")
+        return result
+
+    monkeypatch.setattr(cache.sync, "_request", lost_response)
+    assert worker.run_one()
+    assert len(api.writes) == 1 and api.asset["isTrashed"]
+    assert worker.status()["pending"][0]["state"] == "running"
+    worker.stop()
+    resumed = DeletionQueue(manager)
+    assert resumed.run_one() and not resumed.run_one()
+    final = resumed.submit("demo", pair, payload)
+    assert not final["queued"] and final["state"] == "success"
+    assert len(api.writes) == 1 and len(cache.sync.items()) == 1
+    assert service.db.get_task_run(ack["job_id"])["status"] == "success"
+    resumed.stop()
+
+
+def test_queued_delete_never_falls_back_or_deletes_new_files(sync_gallery):
+    from app.services.deletion_queue import DeletionQueue
+
+    cache, service, api = sync_gallery
+    cache.submit("link", {"confirmed": True})
+    manager = SimpleNamespace(db=service.db, storage=cache.storage, move_to_trash=Mock())
+    queue = DeletionQueue(manager)
+    first = queue.submit("demo", None, {"linked": True})
+    cache.state["linked"] = False
+    assert queue.run_one()
+    assert queue.status([first["job_id"]])["jobs"][0]["state"] == "failed"
+    manager.move_to_trash.assert_not_called()
+    cache.state["linked"] = True
+    second = queue.submit("demo", None, {"linked": True})
+    (api.album / "new.png").write_bytes((api.album / "ok.png").read_bytes())
+    cache.manager.indexer.index_folder("demo", 1, "demo", "", "demo", "demo")
+    assert queue.run_one()
+    failed = queue.status([second["job_id"]])["jobs"][0]
+    assert failed["state"] == "failed" and "新文件" in failed["message"]
+    assert not api.writes and not queue.status()["pending"]
+    queue.stop()
+
+
+def test_local_delete_resumes_after_commit_without_deleting_again(sync_gallery):
+    from app.services.deletion_queue import DeletionQueue
+
+    cache, service, api = sync_gallery
+    manager = SimpleNamespace(db=service.db, storage=cache.storage, move_to_trash=Mock())
+    queue = DeletionQueue(manager)
+    job = queue.submit("demo", None, {"linked": False})["job_id"]
+    with service.db.connect() as db:
+        db.execute("update gallery_deletions set state='running' where task_id=?", (job,))
+    service.db.upsert_trash_item(service.db.get_folder("demo"), service.db.list_assets_for_folder("demo"))
+    service.db.delete_folder("demo")
+    assert queue.run_one()
+    assert queue.status([job])["jobs"][0]["state"] == "success"
+    manager.move_to_trash.assert_not_called()
+    assert not api.writes
+    queue.stop()
+
+
 def test_missing_local_link_is_repaired_from_unique_immich_path(sync_gallery):
     """A stale cache row must not make a valid, uniquely indexed asset undeletable."""
     cache, _, api = sync_gallery

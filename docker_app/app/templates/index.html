@@ -21,7 +21,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17-fast-gallery-3-anchors-2' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17-fast-gallery-3-anchors-2-deletions-1' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
@@ -202,7 +202,7 @@
                 <button class="sidebar-link" data-testid="nav-tasks" :class="{ active: currentView === 'tasks' }" :aria-current="(currentView === 'tasks') ? 'page' : null" title="任务队列" aria-label="任务队列" @click="openTasks()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-tasks"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">任务队列</span>
-                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="queuedTasks.length + (pullStatus.running ? 1 : 0)" title="运行中与等待中的任务数" aria-label="运行中与等待中的任务数"></span>
+                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="queuedTasks.length + pendingDeletions.length + (pullStatus.running ? 1 : 0)" title="运行中与等待中的任务数" aria-label="运行中与等待中的任务数"></span>
                 </button>
                 <button class="sidebar-link" x-show="immichCache.linked" x-cloak data-testid="nav-immich-trash" :class="{ active: currentView === 'immichTrash' }" :aria-current="currentView === 'immichTrash' ? 'page' : null" title="Immich 回收站" aria-label="Immich 回收站" @click="openImmichTrash()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></span>
@@ -835,7 +835,7 @@
                         <header class="task-line">
                             <div class="task-identity" role="status">
                                 <span class="task-glyph"><svg class="nav-icon" aria-hidden="true"><use href="#icon-tasks"></use></svg></span>
-                                <h3 x-text="pullStatus.running ? taskModeLabel(pullStatus.mode) : (queuedTasks.length ? '准备执行' : '队列空闲')"></h3>
+                                <h3 x-text="pullStatus.running ? taskModeLabel(pullStatus.mode) : (pendingDeletions.length ? '后台删除中' : queuedTasks.length ? '准备执行' : '队列空闲')"></h3>
                                 <span class="task-state" x-show="pullStatus.running" :data-state="pullStatus.paused ? 'paused' : 'running'" x-text="pullStatus.cancel_requested ? '取消中' : pullStatus.paused ? '已暂停' : '运行中'"></span>
                             </div>
                             <div class="task-tools">
@@ -867,6 +867,19 @@
                             </div>
                         </div>
                     </article>
+
+                    <section class="task-surface task-wait" x-show="pendingDeletions.length" x-cloak>
+                        <header class="task-line">
+                            <h3 class="heading-with-help">后台删除 <small x-text="pendingDeletions.length"></small><button type="button" class="help-button" aria-label="后台删除说明" data-tooltip="服务器接收后会按顺序处理，关闭网页也会继续。已开启联动的归档内容移入 Immich 回收站，待审内容在本地删除。处理结果可在任务记录中查看。">?</button></h3>
+                        </header>
+                        <template x-for="(item, index) in pendingDeletions" :key="item.task_id">
+                            <div class="task-wait-row">
+                                <span class="task-position" x-text="index + 1"></span>
+                                <div class="task-name"><strong x-text="item.folder_name"></strong><small x-text="'#' + item.task_id + ' · ' + (item.pair_index == null ? '整条动态' : '第 ' + item.pair_index + ' 项')"></small></div>
+                                <span class="task-state" :data-state="item.state" x-text="item.state === 'running' ? '处理中' : '等待中'"></span>
+                            </div>
+                        </template>
+                    </section>
 
                     <section class="task-surface task-wait" x-show="queuedTasks.length" x-cloak>
                         <header class="task-line">

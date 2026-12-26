@@ -172,7 +172,7 @@ test('detail confirmation binding enables idle pairs and disables only their pen
   }
 });
 
-test('rapid pair deletes accept both clicks, serialize writes, and roll back only the failed image', async () => {
+test('rapid pair deletes send both clicks immediately and roll back only the failed image', async () => {
   const { state } = setup();
   const first = deferred(), second = deferred(), calls = [];
   state.api = url => { calls.push(url); return calls.length === 1 ? first.promise : second.promise; };
@@ -183,7 +183,7 @@ test('rapid pair deletes accept both clicks, serialize writes, and roll back onl
   assert.deepEqual(pairKeys(state), [3]);
   assert.deepEqual(liveKeys(state), ['post::3']);
   await tick();
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   first.reject(new Error('first write failed'));
   await a;
   await tick();
@@ -324,7 +324,7 @@ test('unsubscribing with linked trash requires confirmation and submits a delete
   assert.equal(state.selectedSubscriptionUids[0], uid);
 });
 
-test('linked deletes queue across posts and keep the confirmed recycle mode', async () => {
+test('linked deletes submit across posts without waiting and keep the confirmed recycle mode', async () => {
   const {state} = setup();
   state.immichCache = {linked:true};
   let finish;
@@ -333,8 +333,55 @@ test('linked deletes queue across posts and keep the confirmed recycle mode', as
   const second = state.runFolderMutation('b', linked => events.push(linked));
   state.immichCache.linked = false;
   await Promise.resolve(); await Promise.resolve();
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, [true]);
   finish();
   await Promise.all([first, second]);
   assert.deepEqual(events, [true]);
+});
+
+test('all clicks are posted immediately with keepalive, one poll reconciles independent receipts', async () => {
+  const {state, storage} = setup();
+  const writes = [];
+  state.api = async (url, options) => {
+    if (url.endsWith('/deletions/status')) {
+      assert.deepEqual(JSON.parse(options.body).ids, [10, 11]);
+      return {pending: [], jobs: [
+        {job_id: 10, state: 'success', ok: true},
+        {job_id: 11, state: 'failed', message: 'changed'},
+      ]};
+    }
+    writes.push({url, options});
+    return {queued: true, job_id: writes.length + 9};
+  };
+  const a = state.submitDeletion('a', null, true);
+  const b = state.submitDeletion('b', 2, true);
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(w => w.options.keepalive && JSON.parse(w.options.body).linked));
+  assert.equal(new Set(writes.map(w => JSON.parse(w.options.body).request_id)).size, 2);
+  assert.equal(storage.size, 2);
+  await tick();
+  assert.equal(storage.size, 0);
+  const completed = Promise.allSettled([a, b]);
+  await state.pollDeletions();
+  const results = await completed;
+  assert.equal(results[0].value.ok, true);
+  assert.equal(results[1].reason.message, 'changed');
+  assert.equal(writes.length, 2);
+});
+
+test('a new page resends only unacknowledged commands under the original request ID', async () => {
+  const page = setup();
+  const sent = [];
+  page.state.api = (url, options) => { sent.push(options); return new Promise(() => {}); };
+  page.state.submitDeletion('lost', 1, true);
+  const next = setup();
+  for (const [key, value] of page.storage) next.storage.set(key, value);
+  next.state.api = async (url, options) => { sent.push(options); return {ok:true, state:'success'}; };
+  next.state.resumeDeletionDeliveries();
+  await tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].body, sent[1].body);
+  assert.equal(next.storage.size, 0);
+  next.state.resumeDeletionDeliveries();
+  assert.equal(sent.length, 2);
 });

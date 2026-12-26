@@ -257,8 +257,14 @@ function galleryApp(initialSettings = {}) {
   const viewerHistoryPixelLimit = globalThis.navigator?.deviceMemory <= 4 || globalThis.window?.innerWidth <= 760
     ? 8000000 : 28000000;
   let activeViewerOriginal = null;
-  const folderMutationQueues = new Map();
-  const linkedWrites = Symbol("Immich trash writes");
+  const activeFolderMutations = new Set();
+  const linkedWrites = new Set();
+  const deletionWaiters = new Map();
+  const deliveryPrefix = "rc-gallery:delivery:" + (initialSettings.deletion_scope || "local") + ":";
+  let deletionTimer = null;
+  let readingDeletions = false;
+  let indexedDeletions = null;
+  const pendingFolders = new Set(), pendingPairs = new Set();
   let linkedWriteGeneration = 0;
   let collapseAfterUnlock = false;
   let webkitFullscreenVideo = null;
@@ -769,6 +775,7 @@ function galleryApp(initialSettings = {}) {
     deletePairConfirmKey: null,
     deletePairConfirmStep: 0,
     pairDeletingKeys: {},
+    pendingDeletions: initialSettings.pending_deletions || [],
     deletedFolders: {},
     deletedPairs: {},
     galleryMutationRevision: 0,
@@ -827,6 +834,7 @@ function galleryApp(initialSettings = {}) {
       this.$watch("resolvedPerformanceMode", settle);
       this.listenLifecycle(document, "visibilitychange", () => {
         settle();
+        if (!document.hidden) this.scheduleDeletionPoll(0);
         this.scheduleStatusRefresh();
         this.scheduleQrStatusRefresh();
         this.scheduleDuplicateRefresh();
@@ -847,6 +855,7 @@ function galleryApp(initialSettings = {}) {
       });
       this.listenLifecycle(window, "pageshow", () => {
         if (appDestroyed || document.hidden) return;
+        this.scheduleDeletionPoll(0);
         this.scheduleStatusRefresh();
         this.scheduleQrStatusRefresh();
         this.scheduleDuplicateRefresh();
@@ -914,6 +923,8 @@ function galleryApp(initialSettings = {}) {
       if (appDestroyed) return;
       appDestroyed = true;
       window.clearTimeout(archiveTimer);
+      window.clearTimeout(deletionTimer);
+      deletionWaiters.clear();
       archivePending.clear();
       archiveSubmitting.clear();
       duplicateRequestToken += 1;
@@ -1002,6 +1013,8 @@ function galleryApp(initialSettings = {}) {
       this.listenLifecycle(window, "pointerup", () => this.finishTimeFilterDrag());
       this.listenLifecycle(window, "pointercancel", () => this.finishTimeFilterDrag());
       this.updateHeaderState();
+      this.resumeDeletionDeliveries();
+      this.scheduleDeletionPoll(0);
       // First paint must not wait for account checks, metadata or subscriptions.
       this.refreshGallery(true).catch(() => {}).finally(() => this.loadBootstrap().catch(() => {}));
       this.scheduleStatusRefresh();
@@ -2442,7 +2455,9 @@ function galleryApp(initialSettings = {}) {
 
     async api(url, options = {}) {
       const { timeoutMs = (options.method || "GET").toUpperCase() === "GET" ? 30000 : 0, ...requestOptions } = options;
-      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      // A confirmed delete must survive pagehide. Do not put keepalive delivery
+      // requests in the set of cancellable reads that destroy() aborts.
+      const controller = !requestOptions.keepalive && typeof AbortController === "function" ? new AbortController() : null;
       const callerSignal = requestOptions.signal;
       const cancel = () => controller?.abort();
       if (controller) {
@@ -2465,6 +2480,7 @@ function galleryApp(initialSettings = {}) {
           const payload = await response.json().catch(() => ({}));
           if (payload.maintenance) window.location.reload();
           const error = new Error(payload.detail || payload.message || "请求失败");
+          error.httpStatus = response.status;
           error.randomFeedExpired = !!payload.random_feed_expired;
           this.notify("error", "请求失败", error.message);
           throw error;
@@ -3028,7 +3044,7 @@ function galleryApp(initialSettings = {}) {
       window.clearTimeout(this.postMutationRefreshTimer);
       this.postMutationRefreshTimer = window.setTimeout(() => {
         this.postMutationRefreshTimer = null;
-        if (folderMutationQueues.size) {
+        if (activeFolderMutations.size) {
           this.schedulePostMutationRefresh(null);
           return;
         }
@@ -3064,14 +3080,13 @@ function galleryApp(initialSettings = {}) {
     },
 
     async runFolderMutation(folderName, callback, linked = this.linkedForFolder(folderName)) {
-      // The Immich index has one writer for all posts. Capture the confirmed
-      // mode at click time so queued work can never switch to local deletion.
-      const queue = linked ? linkedWrites : folderName;
-      const previous = folderMutationQueues.get(queue) || Promise.resolve();
-      const task = previous.catch(() => {}).then(() => callback(linked));
-      folderMutationQueues.set(queue, task);
+      // Submit immediately. The server owns execution order. These sets only
+      // protect optimistic edits from stale reads while receipts are in flight.
+      const task = Symbol(folderName);
+      activeFolderMutations.add(task);
+      if (linked) linkedWrites.add(task);
       try {
-        const result = await task;
+        const result = await callback(linked);
         if (linked && result?.trash_revision) {
           linkedWriteGeneration += 1;
           // Only acknowledge the exact change already applied optimistically.
@@ -3083,8 +3098,145 @@ function galleryApp(initialSettings = {}) {
         }
         return result;
       } finally {
-        if (folderMutationQueues.get(queue) === task) folderMutationQueues.delete(queue);
+        activeFolderMutations.delete(task);
+        linkedWrites.delete(task);
       }
+    },
+
+    submitDeletion(folder, pair, linked) {
+      const token = globalThis.crypto?.randomUUID?.() ||
+        Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+      const entry = { token, folder, pair, linked, created: Date.now() };
+      // Only unacknowledged deliveries live here. The server deduplicates the
+      // same token if the response was lost after the SQLite commit.
+      try { localStorage.setItem(deliveryPrefix + token, JSON.stringify(entry)); } catch (_) {}
+      return this.deliverDeletion(entry);
+    },
+
+    resumeDeletionDeliveries() {
+      const entries = [];
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key?.startsWith(deliveryPrefix)) entries.push(key);
+        }
+      } catch (_) { return; }
+      for (const key of entries) {
+        let entry;
+        try { entry = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+        if (!entry || key !== deliveryPrefix + entry.token || typeof entry.folder !== "string"
+            || typeof entry.linked !== "boolean" || !Number.isFinite(entry.created)
+            || (entry.pair !== null && !(Number.isInteger(entry.pair) && entry.pair > 0))
+            || Date.now() - entry.created > 86400000) {
+          try { localStorage.removeItem(key); } catch (_) {}
+          this.notify("error", "有未送达的删除已过期", "请核对后重新确认。");
+          continue;
+        }
+        this.beginGalleryDeletion(entry.folder, entry.pair);
+        this.runFolderMutation(entry.folder, () => this.deliverDeletion(entry), entry.linked)
+          .then(() => this.schedulePostMutationRefresh(null, null, { tasks: true, trash: true }))
+          .catch(error => {
+            if (entry.pair === null) delete this.deletedFolders[entry.folder];
+            else delete this.deletedPairs[this.pairDeleteKey(entry.folder, entry.pair)];
+            this.notify("error", "删除未完成", error.message);
+            this.reloadAfterRemoteDeletion();
+          });
+      }
+    },
+
+    async deliverDeletion({token, folder, pair, linked, created}) {
+      const action = pair === null ? "trash" : "pairs/" + pair + "/delete";
+      const url = "/api/gallery/folders/" + encodeURIComponent(folder) + "/" + action;
+      const forget = () => { try { localStorage.removeItem(deliveryPrefix + token); } catch (_) {} };
+      let receipt;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          receipt = await this.api(url, {
+            method: "POST", keepalive: true,
+            body: JSON.stringify({ linked, request_id: token, ...(pair === null ? {reason: "不喜欢"} : {}) }),
+          });
+          break;
+        } catch (error) {
+          const retryable = error instanceof TypeError || error instanceof SyntaxError || error.httpStatus >= 500;
+          if (!retryable || Date.now() - created > 86400000) {
+            forget();
+            throw error;
+          }
+          if (appDestroyed) return {};
+          if (!attempt) this.notify("info", "等待服务器接收删除", "连接恢复后会自动重试。");
+          await new Promise(resolve => window.setTimeout(resolve, Math.min(15000, 1000 * 2 ** attempt)));
+          if (appDestroyed) return {};
+        }
+      }
+      forget();
+      if (receipt?.state === "failed") throw new Error(receipt.message);
+      if (!receipt?.queued || !receipt.job_id || appDestroyed) return receipt;
+      if (!this.pendingDeletions.some(job => job.task_id === receipt.job_id)) {
+        this.pendingDeletions = [...this.pendingDeletions, {
+          task_id: receipt.job_id, folder_name: folder, pair_index: pair, state: receipt.state || "queued",
+        }];
+      }
+      if (!deletionWaiters.size) this.notify("info", "已加入后台删除队列", "可关闭页面，在任务队列查看进度。");
+      return new Promise((resolve, reject) => {
+        const listeners = deletionWaiters.get(receipt.job_id) || [];
+        listeners.push({resolve, reject});
+        deletionWaiters.set(receipt.job_id, listeners);
+        this.scheduleDeletionPoll();
+      });
+    },
+
+    scheduleDeletionPoll(delay = 650) {
+      if (appDestroyed || document.hidden || readingDeletions || deletionTimer !== null
+          || (!deletionWaiters.size && !this.pendingDeletions.length)) return;
+      deletionTimer = window.setTimeout(() => {
+        deletionTimer = null;
+        this.pollDeletions();
+      }, delay);
+    },
+
+    async pollDeletions() {
+      if (readingDeletions || appDestroyed) return;
+      readingDeletions = true;
+      let delay = 650;
+      try {
+        const known = new Set(this.pendingDeletions.map(job => job.task_id));
+        const ids = [...new Set([...deletionWaiters.keys(), ...known])].slice(0, 200);
+        const data = await this.api("/api/gallery/deletions/status", {
+          method: "POST", body: JSON.stringify({ids}), timeoutMs: 10000,
+        });
+        if (appDestroyed) return;
+        this.pendingDeletions = data.pending || [];
+        const jobs = new Map(data.jobs.map(job => [job.job_id, job]));
+        let outside = false;
+        for (const id of ids) {
+          const job = jobs.get(id);
+          if (job?.queued) continue;
+          const listeners = deletionWaiters.get(id);
+          const failure = !job || job.state === "failed";
+          const reason = job?.message || "任务记录已过期，请刷新后核对。";
+          if (listeners) {
+            deletionWaiters.delete(id);
+            for (const waiter of listeners) failure ? waiter.reject(new Error(reason)) : waiter.resolve(job);
+          } else {
+            outside = true;
+            if (failure) this.notify("error", "后台删除未完成", reason);
+          }
+        }
+        if (outside) this.reloadAfterRemoteDeletion();
+        if (this.currentView === "tasks") this.refreshTasks().catch(() => {});
+      } catch (_) {
+        // Status reads can be retried. They must never resubmit a mutation.
+        delay = 3000;
+      } finally {
+        readingDeletions = false;
+        this.scheduleDeletionPoll(delay);
+      }
+    },
+
+    reloadAfterRemoteDeletion() {
+      this.clearLocalGalleryCaches();
+      if (this.currentView === "gallery") this.refreshGallery(true).catch(() => {});
+      this.schedulePostMutationRefresh(null, null, {tasks: true, trash: true});
     },
 
     beginGalleryDeletion(folderName, pairIndex = null) {
@@ -3096,8 +3248,19 @@ function galleryApp(initialSettings = {}) {
     },
 
     isGalleryItemDeleted(item) {
-      return !!this.deletedFolders[item?.folder_name]
-        || !!this.deletedPairs[this.pairDeleteKey(item?.folder_name, item?.pair_index)];
+      if (indexedDeletions !== this.pendingDeletions) {
+        indexedDeletions = this.pendingDeletions;
+        pendingFolders.clear();
+        pendingPairs.clear();
+        for (const job of indexedDeletions) {
+          if (job.pair_index === null) pendingFolders.add(job.folder_name);
+          else pendingPairs.add(this.pairDeleteKey(job.folder_name, job.pair_index));
+        }
+      }
+      const folder = item?.folder_name;
+      const pair = this.pairDeleteKey(folder, item?.pair_index);
+      return !!this.deletedFolders[folder] || !!this.deletedPairs[pair]
+        || pendingFolders.has(folder) || pendingPairs.has(pair);
     },
 
     filterDeletedGalleryItems(items) {
@@ -9442,6 +9605,7 @@ function galleryApp(initialSettings = {}) {
         "storage-cleanup": "存储清理",
         "storage-stats": "存储统计",
         "file-cleanup": "文件清理",
+        "gallery-delete": "图库删除",
         clear: "清空内容",
         unsubscribe: "退订并删除",
         restore: "恢复内容",
@@ -9802,12 +9966,9 @@ function galleryApp(initialSettings = {}) {
       } else if (this.viewer.open) {
         this.viewerSequence = nextSequence;
       }
-      if (!folderMutationQueues.size) this.notify("info", "已提交删除", "");
       try {
-        const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/pairs/${pairIndex}/delete`, {
-          method: "POST",
-          body: JSON.stringify({ linked }),
-        }), useTrash);
+        const result = await this.runFolderMutation(folderName,
+          linked => this.submitDeletion(folderName, pairIndex, linked), useTrash);
         this.clearLocalGalleryCaches();
         if (result.remove_empty_folder) {
           this.deletedFolders[folderName] = true;
@@ -10960,7 +11121,7 @@ function galleryApp(initialSettings = {}) {
 
     applyImmichStatus(next, reloadTrash = true, generation = linkedWriteGeneration) {
       if (!next) return;
-      if (generation !== linkedWriteGeneration || folderMutationQueues.has(linkedWrites)) return;
+      if (generation !== linkedWriteGeneration || linkedWrites.size) return;
       const changed = this.immichCache.enabled !== next.enabled;
       const recycled = this.immichCache.trash_revision !== next.trash_revision || this.immichCache.linked !== next.linked;
       if (this.immichCleanupPlan !== next.plan || !next.can_clean) this.immichCleanupPlan = null;
@@ -10969,7 +11130,7 @@ function galleryApp(initialSettings = {}) {
       if (recycled) {
         this.immichLinkConfirmed = false;
         if (this.currentView === "immichTrash" && reloadTrash) this.loadImmichTrash().catch(() => {});
-        if (!folderMutationQueues.size && !Object.keys(this.pairDeletingKeys).length) {
+        if (!activeFolderMutations.size && !Object.keys(this.pairDeletingKeys).length) {
           this.deletedFolders = {};
           this.deletedPairs = {};
         }
@@ -11475,6 +11636,10 @@ function galleryApp(initialSettings = {}) {
       const submittedTask = submittedTaskStatusPending;
       submittedTaskStatusPending = false;
       this.pullStatus = health.status || {};
+      if (health.pending_deletions?.length && !readingDeletions && !activeFolderMutations.size) {
+        this.pendingDeletions = health.pending_deletions;
+        this.scheduleDeletionPoll(0);
+      }
       this.applyImmichStatus(health.immich_cache, true, generation);
       this.siteStatus = health.site_status || {};
       this.siteStats = health.site_stats || {};
@@ -11730,7 +11895,7 @@ function galleryApp(initialSettings = {}) {
           collapseAfterUnlock = true;
           return;
         }
-        if (this.galleryScrollSettling || this.pendingTrashFolder || this.deletePairConfirmKey || folderMutationQueues.size
+        if (this.galleryScrollSettling || this.pendingTrashFolder || this.deletePairConfirmKey || activeFolderMutations.size
             || Object.keys(this.pairDeletingKeys).length) {
           this.schedulePlaceholderCollapse();
           return;
@@ -11755,7 +11920,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async trashFolderCard(folderName, card = null) {
-      if (!folderName || this.pendingTrashFolder !== folderName || this.deletedFolders[folderName]) return;
+      if (!folderName || this.pendingTrashFolder !== folderName || this.isGalleryItemDeleted({ folder_name: folderName })) return;
       if (card && (card.folder_name !== folderName || card.archive_state === "archiving")) return;
       const useTrash = card ? this.cardUsesImmichTrash(card) : this.linkedForFolder(folderName);
       const previousGalleryItems = [...(this.gallery.items || [])];
@@ -11770,12 +11935,9 @@ function galleryApp(initialSettings = {}) {
       if (this.detail.folder?.folder_name === folderName) this.closeDetail();
       this.removeFolderFromGallery(folderName, { placeholder: true });
       this.invalidateDetailCache(folderName);
-      if (!folderMutationQueues.size) this.notify("info", "已提交删除", "");
       try {
-        const result = await this.runFolderMutation(folderName, linked => this.api(`/api/gallery/folders/${encodeURIComponent(folderName)}/trash`, {
-          method: "POST",
-          body: JSON.stringify({ reason: "不喜欢", linked }),
-        }), useTrash);
+        const result = await this.runFolderMutation(folderName,
+          linked => this.submitDeletion(folderName, null, linked), useTrash);
         this.clearLocalGalleryCaches();
         this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"], { trash: true, tasks: true });
       } catch (error) {

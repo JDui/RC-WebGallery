@@ -11,7 +11,8 @@ from urllib.parse import parse_qs
 FOREGROUND = "foreground"
 BACKGROUND = "background"
 _request_priority: ContextVar[str] = ContextVar("request_priority", default=BACKGROUND)
-_POLLING_PATHS = frozenset({"/api/health", "/api/pull/status", "/api/tasks/runs", "/api/sidebar-counts"})
+_POLLING_PATHS = frozenset({"/api/health", "/api/pull/status", "/api/tasks/runs", "/api/sidebar-counts",
+                            "/api/gallery/deletions/status"})
 
 
 def classify_request(method: str, path: str, query_string: bytes = b"") -> str:

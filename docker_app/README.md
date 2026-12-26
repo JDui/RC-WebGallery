@@ -1,8 +1,12 @@
-# RC-WebGallery｜Docker 部署说明 v12.43
+# RC-WebGallery｜Docker 部署说明 v12.44
 
 RC-WebGallery 是面向个人收藏与自托管场景的多来源媒体归档图库。当前来源包括 B 站动态与 Live Photo、小红书本人点赞笔记，以及 RSS、Sitemap 或 HTML 列表页形式的通用站点；不同来源共用任务中心、索引、筛选和图库界面。
 
-## v12.43 镜像
+## v12.44 镜像
+
+- 整帖和图片组删除在服务器上排队。看到「已加入后台删除队列」即可关页，服务重启后继续处理。可在「任务队列」查看等待、执行和失败记录。失去回执时，原浏览器可在 24 小时内按原编号重送。更新镜像后请刷新仍开着的旧页面。
+
+- Immich 联动优先按目录批量核对整帖图片，逐张检查原件身份并复核回收状态。联动配置或原件发生变化会中止操作。移入请求结果不明时只核对已记录的资产，不重复发起删除。待审内容和未联动的本地删除规则保持不变。
 
 - 图库统一 4∶5 封面和标题行高度，滚动时按需挂载附近卡片。打开大图时先显示现有预览，切换时复用相邻图片请求。图片和视频传输跳过额外的 gzip 压缩。
 
@@ -69,11 +73,11 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 先按照[项目 README 的构建命令](../README.md#amd64-nas-构建与导入镜像)生成 AMD64 镜像包，再执行：
 
-1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.43_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
+1. 导入镜像包：`docker load -i zzs-bili-gallery_v12.44_amd64.tar`，并保留当前仓库中 Compose 与浏览器沙箱文件的相对目录关系。
 2. 在默认 Compose 中保留你原有的两个配置、数据挂载路径；升级时使用当前版本 Compose。
 3. 在仓库根目录执行 `docker compose -f docker_app/docker-compose.nas-amd64.yml up -d`。
 
-小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.43 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。下载或构建 tar 后，按前述步骤导入。
+小红书浏览器会随主服务自动启动，直接在网页中扫码使用。主应用通过 `7860` 网页端口提供界面；v12.44 的目标镜像 tar 与镜像标签沿用历史名称 `zzs-bili-gallery`。下载或构建 tar 后，按前述步骤导入。
 
 默认挂载说明：
 
@@ -84,8 +88,8 @@ AMD64 NAS 可以直接使用 [docker-compose.nas-amd64.yml](docker-compose.nas-a
 
 在本机关闭 Docker 前，可以先生成关键页面截图：
 
-1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.43-amd64`
-2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.43-amd64`
+1. 确保已经构建好镜像，例如 `zzs-bili-gallery:12.44-amd64`
+2. 执行 `bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.44-amd64`
 3. 截图会输出到 `docker_app/review/<时间戳>/screens`
 
 ## 功能
