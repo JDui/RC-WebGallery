@@ -44,10 +44,8 @@ function setup(source = currentSource(), count = 10000) {
   app.gallery = { items, page: 1, page_size: 36, total: count };
   app.galleryRenderStart = start;
   app.galleryRenderEnd = count;
-  app.observeNarrowMasonry = () => {};
   app.measureGalleryWindow = () => {};
   app.observeGalleryLoadSentinel = () => {};
-  app.scheduleGallerySmallPromotion = () => {};
   const keyFor = app.galleryItemKey;
   app.galleryItemKey = function(item) { counts.keys++; return keyFor.call(this, item); };
   const parseDate = app.parseDateValue;
@@ -65,7 +63,7 @@ function setup(source = currentSource(), count = 10000) {
 
 function benchmark(source) {
   const state = setup(source);
-  const { app, cards, observers, counts, drain } = state;
+  const { app, counts, drain } = state;
   const measure = run => {
     Object.keys(counts).forEach(key => { counts[key] = 0; });
     const start = performance.now();
@@ -77,15 +75,11 @@ function benchmark(source) {
     for (let i = 0; i < 100; i++) result = app.captureGalleryAnchor();
     return result;
   });
-  app.observeGalleryCards();
-  const observer = observers[0];
-  const visible = cards.slice(0, 36).map(target => ({ target, isIntersecting: true }));
-  const exposure = measure(() => {
-    for (let i = 0; i < 30; i++) { app.galleryCardQuality = {}; app.galleryQualityUpdateQueue = {}; observer.callback(visible); }
-    return Object.keys(app.galleryQualityUpdateQueue);
+  const windowItems = measure(() => {
+    let latest;
+    for (let i = 0; i < 30; i++) latest = app.galleryWindowItems();
+    return { count: latest.length, first: latest[0].item_key, last: latest.at(-1).item_key };
   });
-  exposure.value = { count: exposure.value.length, keysSha256: sha256(exposure.value.join('\n')) };
-  app.observeGalleryCards = () => {};
   app.galleryRenderStart = 0;
   const append = measure(() => {
     for (let page = 0; page < 30; page++) {
@@ -103,7 +97,7 @@ function benchmark(source) {
   const subscriptionSort = measure(() => app.subscriptionOverviewItems().map(item => item.uid).join(','));
   subscriptionSort.value = { count: 2000, first: subscriptionSort.value.split(',')[0],
     last: subscriptionSort.value.split(',').at(-1), orderSha256: sha256(subscriptionSort.value) };
-  return { anchor, exposure, append, subscriptionSort };
+  return { anchor, windowItems, append, subscriptionSort };
 }
 
 module.exports = { setup, benchmark };
@@ -141,6 +135,6 @@ if (require.main === module) {
   console.log(JSON.stringify({ environment: `Node ${process.version}, VM + synthetic DOM; no rendering/network/device timing`,
     method: 'One warmup per arm, then five measured repetitions with alternating arm order; ratios compare median elapsed times',
     baselineSha256: sha256(baseline), currentSha256: sha256(current),
-    workload: '10,000 loaded records; 108 mounted cards; 100 anchors; 30 exposures of 36 cards; 30 appends of 39 records; 2,000 subscriptions',
+    workload: '10,000 loaded records; 108 mounted cards; 100 anchors; 30 window reads; 30 appends of 39 records; 2,000 subscriptions',
     before, after, measuredTimeRatio: ratios }, null, 2));
 }

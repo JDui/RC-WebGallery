@@ -1180,7 +1180,7 @@ html[data-performance-mode="low"] .mode-switch.glass-switch-ready::before {
     transition: none;
 }
 
-html.is-interacting .photo-card,
+html.is-interacting .gallery-item-card,
 html.is-interacting .detail-card {
     box-shadow: none;
 }
@@ -1338,9 +1338,11 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .gallery-pull-ring { stroke-dasharray: 100; stroke-dashoffset: calc((1 - var(--gallery-pull-progress, 0)) * 100); }
 .gallery-pull-arrow { transform-origin: 18px 18px; transform: rotate(calc(var(--gallery-pull-progress, 0) * 180deg)); }
 .gallery-stage > .gallery-layout {
-    opacity: calc(1 - var(--gallery-pull-progress, 0) * .65);
-    transform: translate3d(0, calc(var(--gallery-pull-progress, 0) * 10px), 0);
     transition: opacity 260ms var(--ease-soft), transform 260ms var(--ease-soft);
+}
+.gallery-stage:is(.is-pulling,.is-refreshing) > .gallery-layout {
+    opacity: calc(1 - var(--gallery-pull-progress, 0) * .65);
+    transform: translateY(calc(var(--gallery-pull-progress, 0) * 10px));
 }
 .gallery-stage.is-pulling > .gallery-pull-hint,
 .gallery-stage.is-pulling > .gallery-layout { transition: none; }
@@ -1351,7 +1353,7 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 @keyframes gallery-refresh-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
     .gallery-stage > .gallery-pull-hint, .gallery-stage > .gallery-layout { transition: none; }
-    .gallery-stage > .gallery-layout { transform: none; }
+    .gallery-stage:is(.is-pulling,.is-refreshing) > .gallery-layout { transform: none; }
     .gallery-stage.is-refreshing .gallery-pull-symbol { animation: none; }
 }
 .search-results-bar { padding: 0 0 10px; gap: 8px; }
@@ -1655,17 +1657,7 @@ body[data-intranet-access="local"] .intranet-current-status { color: #167b61; }
     .workspace .gallery-sort-switch button { min-height: 26px; padding: 3px 8px; font-size: 11px; }
     .workspace .gallery-sort-controls .random-refresh-button { min-height: 30px; padding: 4px 8px; font-size: 11px; white-space: nowrap; }
     .workspace .gallery-toolbar > .secondary-button { flex: 0 0 auto; width: auto; min-height: 30px; padding: 4px 8px; font-size: 11px; }
-    .gallery-stage .gallery-page { gap: 8px; align-items: start; }
-    /* New cards must not invalidate the measured spans of the entire window.
-       Without ResizeObserver none get a measurement, so normal rows still work. */
-    .gallery-stage .gallery-page:has(> .gallery-item-card[data-masonry-measured]) { grid-auto-rows:4px; }
-    .gallery-stage .gallery-page:has(> .gallery-item-card[data-masonry-measured]) > .gallery-item-card:not([data-masonry-measured]) {
-        grid-row-end:span 26;
-    }
-    .gallery-stage .gallery-virtual-page { overflow-anchor:none; }
-    .gallery-page .photo-card { content-visibility: visible; contain-intrinsic-size: none; border-radius: 10px; }
-    .gallery-page .photo-visual:not(.asset-visual) { min-height: 0; aspect-ratio: auto; height: auto; }
-    .gallery-page .photo-collage { padding: 0; gap: 0; height: auto; }
+    .gallery-stage :is(.gallery-page,.gallery-skeleton-grid) { gap: 8px; }
     .gallery-page .photo-collage-tile { border-radius: 0; }
     .gallery-page .photo-collage-tile img { object-fit: cover; }
     .gallery-page .photo-meta { padding: 7px 8px 8px; }

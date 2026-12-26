@@ -1,25 +1,31 @@
 {% macro card_trash_actions() -%}
-<div class="card-trash-zone" @click.stop @keydown.escape.stop="cancelTrashCurrentFolder()">
+<div class="card-trash-zone" @click.stop>
     <template x-if="(!compactViewport || isStandaloneVideoFolder(item)) && pendingTrashFolder !== item.folder_name">
         <button type="button" class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="folderTrashLabel(item)" :title="folderTrashLabel(item)">
             <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
         </button>
     </template>
     <template x-if="pendingTrashFolder === item.folder_name">
-        <div class="mini-confirm-row single-confirm">
-            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item)" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)" x-text="item.folder_name?.startsWith('xhs_') ? '删除并撤赞' : '确认移入'"></button>
-            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelTrashCurrentFolder()" aria-label="取消删除" title="取消删除"><svg class="trash-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        <div class="media-mini-confirm">
+            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item)" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)">确认</button>
+            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelTrashCurrentFolder()" aria-label="取消删除" title="取消删除">取消</button>
+            <span class="media-delete-summary" x-text="item.folder_name?.startsWith('xhs_') ? '删除并撤赞' : cardUsesImmichTrash(item) ? '移入回收站' : '移入垃圾桶'"></span>
         </div>
     </template>
 </div>
 {%- endmacro %}
+{% macro media_marker() -%}
+<span class="photo-badge live photo-badge-corner"><svg class="nav-icon" aria-hidden="true"><use href="#icon-livephoto"></use></svg>Live Photo</span>
+<span class="photo-badge video photo-badge-corner"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4 3.1a1 1 0 0 1 1.5-.86l8 4.9a1 1 0 0 1 0 1.72l-8 4.9A1 1 0 0 1 4 12.9Z"/></svg>视频</span>
+{%- endmacro %}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17' %}
+    {% set ui_revision = app_version ~ '-creators-random-db-v3-touch-layers-3-xhs-authors-2-sort-pill-1-vertical-viewer-trackpad-2-unified-covers-1-viewer-loading-5-detail-preload-2-trackpad-hint-3-responsive-swipe-4-xhs-login-recovery-2-gallery-instant-injection-1-motion-2-detail-close-1-viewer-indicators-1-image-handoff-1-card-dates-1-ui-state-3-paper-palette-1-spatial-motion-2-gui-layout-1-mobile-touch-3-rc29-touch-17-fast-gallery-3-anchors-2' %}
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
+    <link rel="icon" type="image/svg+xml" href="/static/rc-gallery.svg?v=2">
     <script defer src="/static/intranet.js?v={{ app_version }}-network-vrb-3"></script>
     <meta name="theme-color" content="{{ theme_color }}">
     <link rel="stylesheet" href="/static/ui-tokens.css?v={{ ui_revision }}">
@@ -31,15 +37,16 @@
     <link rel="stylesheet" href="/static/video-motion.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/mobile-touch.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/rc-gallery.css?v={{ ui_revision }}">
+    <link rel="stylesheet" href="/static/actions.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/media-frames.css?v={{ ui_revision }}">
     <script defer src="/static/vendor/thumbhash.js?v={{ ui_revision }}"></script>
     <script defer src="/static/immich-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/progressive-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/layer-motion.js?v={{ ui_revision }}"></script>
-    <script defer src="/static/app.js?v={{ ui_revision }}-subscriptions-1"></script>
+    <script defer src="/static/app.js?v={{ ui_revision }}-subscriptions-1" fetchpriority="high"></script>
     <script defer src="/static/ui-help.js?v={{ ui_revision }}"></script>
     <script defer src="/static/liquid-glass.js?v={{ ui_revision }}"></script>
-    <script defer src="/static/vendor/alpinejs.min.js?v={{ app_version }}"></script>
+    <script defer src="/static/vendor/alpinejs.min.js?v={{ app_version }}" fetchpriority="high"></script>
 </head>
 <body x-data="galleryApp({{ initial_ui_settings | default({}) | tojson | forceescape }})" data-intranet-access="{{ intranet_access }}" data-network-config="{{ network_config | tojson | forceescape }}">
     <div class="touch-back-hint" data-testid="touch-back-hint" :class="{ visible: backGestureLayer() !== 'open-sidebar' && backGestureProgress() > 0 }" :style="{ '--back-progress': backGestureLayer() === 'open-sidebar' ? 0 : backGestureProgress() }" aria-hidden="true" x-cloak>
@@ -76,37 +83,32 @@
         <aside id="gallery-sidebar" class="sidebar" x-ref="sidebar" aria-label="相簿导航" tabindex="-1" :role="compactViewport ? 'dialog' : 'navigation'" :aria-modal="compactViewport && sidebarDrawerOpen" :inert="compactViewport && !sidebarDrawerOpen" :class="{ collapsed: sidebarCollapsed && !compactViewport, open: sidebarDrawerOpen, compact: compactViewport, dragging: touchBackGesture?.layer === 'open-sidebar' && touchBackGesture.locked }"
             :style="touchBackGesture?.layer === 'open-sidebar' && touchBackGesture.locked ? { '--drawer-drag': 'min(100%, ' + (touchBackGesture.dragX || 0) + 'px)' } : {}">
             <div class="sidebar-head">
-                <button class="icon-button mobile-only" @click="toggleSidebar()" aria-label="切换边栏">
-                    <span></span>
-                    <span></span>
+                <button type="button" class="icon-button mobile-only" @click="toggleSidebar()" aria-label="关闭侧边导航" aria-controls="gallery-sidebar" :aria-expanded="sidebarDrawerOpen">
+                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+                <button type="button" class="brand-toggle desktop-only" @click="toggleSidebar()" aria-controls="sidebar-navigation" :aria-expanded="!sidebarCollapsed"
+                    :aria-label="sidebarCollapsed ? '展开侧边导航' : '收起侧边导航'" :title="sidebarCollapsed ? '展开侧边导航' : '收起侧边导航'">
+                    <img class="rc-brand" src="/static/rc-gallery.svg?v=2" width="34" height="34" alt="">
+                    <svg class="nav-icon brand-toggle-arrow" aria-hidden="true"><use href="#icon-previous"></use></svg>
                 </button>
                 <div class="brand-block" x-show="!sidebarCollapsed || compactViewport">
-                    <svg class="rc-brand" viewBox="0 0 40 40" aria-hidden="true">
-                        <defs><linearGradient id="rc-iris" x2=".85" y2="1"><stop stop-color="var(--rc-sky)"/><stop offset=".57" stop-color="var(--rc-brand)"/><stop offset="1" stop-color="var(--rc-ink)"/></linearGradient></defs>
-                        <rect x="1" y="1" width="38" height="38" rx="12" fill="url(#rc-iris)"/>
-                        <path fill="#fff" fill-opacity=".53" d="m5 27 9-13 13 17H12q-5 0-7-4Z"/>
-                        <path fill="white" d="m11 31 14-15 10 10q-1 5-7 5Z"/><path fill="#fff" d="M18 5q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7"/>
-                    </svg>
+                    <img class="rc-brand mobile-only" src="/static/rc-gallery.svg?v=2" width="34" height="34" alt="">
                     <div class="brand-identity">
                         <h1 title="{{ app_title | replace(' v' ~ app_version, '') }}">{{ app_title | replace(' v' ~ app_version, '') }}</h1>
                         <p class="brand-version">v{{ app_version }}</p>
                     </div>
                 </div>
-                <button class="icon-button desktop-only" @click="toggleSidebar()" aria-label="切换边栏">
-                    <span></span>
-                    <span></span>
-                </button>
             </div>
 
-            <div class="sidebar-scroll">
+            <div class="sidebar-scroll" id="sidebar-navigation">
             <section class="nav-section">
-                <div class="section-label" x-show="!sidebarCollapsed || compactViewport">资料库</div>
+                <div class="section-label">资料库</div>
                 <template x-for="item in navItems.slice(0, 1)" :key="item.key">
                     <button
                         class="sidebar-link"
                         :data-testid="`nav-${item.key}`"
                         :class="{ active: currentView === 'gallery' && category === item.key }" :aria-current="(currentView === 'gallery' && category === item.key) ? 'page' : null"
-                        :title="item.label"
+                        :title="item.label" :aria-label="item.label"
                         @click="openGallery(item.key)"
                     >
                         <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + item.key"></use></svg></span>
@@ -114,7 +116,7 @@
                         <span class="link-count" x-show="(!sidebarCollapsed || compactViewport) && sidebarCount(item.key) !== ''" x-text="sidebarCount(item.key)"></span>
                     </button>
                 </template>
-                <button class="sidebar-link" data-testid="nav-recent-updates" :class="{ active: currentView === 'recent-updates' }" :aria-current="(currentView === 'recent-updates') ? 'page' : null" title="最近更新" @click="openRecentUpdates()">
+                <button class="sidebar-link" data-testid="nav-recent-updates" :class="{ active: currentView === 'recent-updates' }" :aria-current="(currentView === 'recent-updates') ? 'page' : null" title="最近更新" aria-label="最近更新" @click="openRecentUpdates()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-recent-updates"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">最近更新</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="recentUpdates.total_items || 0"></span>
@@ -124,7 +126,7 @@
                         class="sidebar-link"
                         :data-testid="`nav-${item.key}`"
                         :class="{ active: currentView === 'gallery' && category === item.key }" :aria-current="(currentView === 'gallery' && category === item.key) ? 'page' : null"
-                        :title="item.label"
+                        :title="item.label" :aria-label="item.label"
                         @click="openGallery(item.key)"
                     >
                         <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + item.key"></use></svg></span>
@@ -135,18 +137,19 @@
             </section>
 
             <section class="nav-section">
-                <button type="button" class="section-label section-label-button" x-show="!sidebarCollapsed || compactViewport" @click="toggleSubscriptionSection()" :aria-expanded="!subscriptionSectionCollapsed">
+                <button type="button" class="section-label section-label-button" :aria-label="subscriptionSectionCollapsed ? '展开订阅列表' : '收起订阅列表'" :title="subscriptionSectionCollapsed ? '展开订阅列表' : '收起订阅列表'" @click="toggleSubscriptionSection()" :aria-expanded="!subscriptionSectionCollapsed">
                     <span>订阅</span>
                     <span class="section-label-chevron" :class="{ open: !subscriptionSectionCollapsed }"></span>
                 </button>
-                <button class="sidebar-link subscription-manage-link" data-testid="nav-subscriptions-inline" :class="{ active: currentView === 'subscriptions' }" :aria-current="(currentView === 'subscriptions') ? 'page' : null" title="订阅管理" @click="openSubscriptions('overview')">
+                <button class="sidebar-link subscription-manage-link" data-testid="nav-subscriptions-inline" :class="{ active: currentView === 'subscriptions' }" :aria-current="(currentView === 'subscriptions') ? 'page' : null" title="订阅管理" aria-label="订阅管理" @click="openSubscriptions('overview')">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-subscriptions"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">订阅管理</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('subscriptions')"></span>
                 </button>
                 <div class="sidebar-subscription-list" x-show="!subscriptionSectionCollapsed" x-transition.opacity.duration.160ms x-cloak>
+                    <template x-effect="!subscriptionSectionCollapsed && mountPanel($el)">
                     <template x-for="item in subscriptions" :key="item.uid">
-                        <button class="sidebar-link" :class="{ active: currentView === 'gallery' && selectedSubscriptionUids.length === 1 && selectedSubscriptionUids[0] === item.uid }" :aria-current="(currentView === 'gallery' && selectedSubscriptionUids.length === 1 && selectedSubscriptionUids[0] === item.uid) ? 'page' : null" :title="item.uname || item.uid" @click="selectSubscription(item.uid)">
+                        <button class="sidebar-link" :class="{ active: currentView === 'gallery' && selectedSubscriptionUids.length === 1 && selectedSubscriptionUids[0] === item.uid }" :aria-current="(currentView === 'gallery' && selectedSubscriptionUids.length === 1 && selectedSubscriptionUids[0] === item.uid) ? 'page' : null" :title="item.uname || item.uid" :aria-label="item.uname || item.uid" @click="selectSubscription(item.uid)">
                             <span class="link-badge subscription-link-badge" :class="{ image: subscriptionIconUrl(item) }" :style="subscriptionIconTinyStyle(item)">
                                 <template x-if="subscriptionIconUrl(item)">
                                     <img x-progressive-src.swap="subscriptionIconUrl(item)" :alt="item.uname || item.uid" loading="lazy" decoding="async" @progressive-error="handleSubscriptionIconError(item)">
@@ -159,17 +162,18 @@
                             <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="item.folder_count || 0"></span>
                         </button>
                     </template>
+                    </template>
                 </div>
             </section>
 
             <section class="nav-section">
-                <div class="section-label" x-show="!sidebarCollapsed || compactViewport">智能相簿</div>
+                <div class="section-label">智能相簿</div>
                 <template x-for="item in navItems.filter(n => n.key === 'search')" :key="item.key">
                     <button
                         class="sidebar-link"
                         :data-testid="`nav-${item.key}`"
                         :class="{ active: currentView === 'gallery' && category === item.key }" :aria-current="(currentView === 'gallery' && category === item.key) ? 'page' : null"
-                        :title="item.label"
+                        :title="item.label" :aria-label="item.label"
                         @click="openGallery(item.key)"
                     >
                         <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use :href="'#icon-' + item.key"></use></svg></span>
@@ -177,40 +181,40 @@
                         <span class="link-count" x-show="(!sidebarCollapsed || compactViewport) && sidebarCount(item.key) !== ''" x-text="sidebarCount(item.key)"></span>
                     </button>
                 </template>
-                <button class="sidebar-link" data-testid="nav-duplicates" x-cloak x-show="!immichCache.enabled" :class="{ active: currentView === 'duplicates' }" :aria-current="(currentView === 'duplicates') ? 'page' : null" title="重复内容" @click="openDuplicates()">
+                <button class="sidebar-link" data-testid="nav-duplicates" x-cloak x-show="!immichCache.enabled" :class="{ active: currentView === 'duplicates' }" :aria-current="(currentView === 'duplicates') ? 'page' : null" title="重复内容" aria-label="重复内容" @click="openDuplicates()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-duplicates"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">重复内容</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('duplicates')"></span>
                 </button>
-                <button class="sidebar-link" data-testid="nav-review" :class="{ active: currentView === 'review' }" :aria-current="(currentView === 'review') ? 'page' : null" title="待审核" @click="openReview()">
+                <button class="sidebar-link" data-testid="nav-review" :class="{ active: currentView === 'review' }" :aria-current="(currentView === 'review') ? 'page' : null" title="待审核" aria-label="待审核" @click="openReview()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-review"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">待审核</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('review')"></span>
                 </button>
             </section>
             <section class="nav-section">
-                <div class="section-label" x-show="!sidebarCollapsed || compactViewport">管理</div>
-                <button class="sidebar-link" data-testid="nav-logs" :class="{ active: currentView === 'logs' }" :aria-current="(currentView === 'logs') ? 'page' : null" title="过滤日志" @click="openLogs()">
+                <div class="section-label">管理</div>
+                <button class="sidebar-link" data-testid="nav-logs" :class="{ active: currentView === 'logs' }" :aria-current="(currentView === 'logs') ? 'page' : null" title="过滤日志" aria-label="过滤日志" @click="openLogs()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-logs"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">过滤日志</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('logs')"></span>
                 </button>
-                <button class="sidebar-link" data-testid="nav-tasks" :class="{ active: currentView === 'tasks' }" :aria-current="(currentView === 'tasks') ? 'page' : null" title="任务队列" @click="openTasks()">
+                <button class="sidebar-link" data-testid="nav-tasks" :class="{ active: currentView === 'tasks' }" :aria-current="(currentView === 'tasks') ? 'page' : null" title="任务队列" aria-label="任务队列" @click="openTasks()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-tasks"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">任务队列</span>
-                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="queuedTasks.length + (pullStatus.running ? 1 : 0)" title="运行中与等待中的任务数"></span>
+                    <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="queuedTasks.length + (pullStatus.running ? 1 : 0)" title="运行中与等待中的任务数" aria-label="运行中与等待中的任务数"></span>
                 </button>
-                <button class="sidebar-link" x-show="immichCache.linked" x-cloak data-testid="nav-immich-trash" :class="{ active: currentView === 'immichTrash' }" :aria-current="currentView === 'immichTrash' ? 'page' : null" title="Immich 回收站" @click="openImmichTrash()">
+                <button class="sidebar-link" x-show="immichCache.linked" x-cloak data-testid="nav-immich-trash" :class="{ active: currentView === 'immichTrash' }" :aria-current="currentView === 'immichTrash' ? 'page' : null" title="Immich 回收站" aria-label="Immich 回收站" @click="openImmichTrash()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">Immich 回收站</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="immichCache.trash_count || 0"></span>
                 </button>
-                <button class="sidebar-link" data-testid="nav-trash" :class="{ active: currentView === 'trash' }" :aria-current="(currentView === 'trash') ? 'page' : null" title="内容垃圾桶" @click="openTrash()">
+                <button class="sidebar-link" data-testid="nav-trash" :class="{ active: currentView === 'trash' }" :aria-current="(currentView === 'trash') ? 'page' : null" title="内容垃圾桶" aria-label="内容垃圾桶" @click="openTrash()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">内容垃圾桶</span>
                     <span class="link-count" x-show="!sidebarCollapsed || compactViewport" x-text="sidebarCount('trash')"></span>
                 </button>
-                <button class="sidebar-link" data-testid="nav-settings" :class="{ active: currentView === 'settings' }" :aria-current="(currentView === 'settings') ? 'page' : null" title="设置" @click="openSettings()">
+                <button class="sidebar-link" data-testid="nav-settings" :class="{ active: currentView === 'settings' }" :aria-current="(currentView === 'settings') ? 'page' : null" title="设置" aria-label="设置" @click="openSettings()">
                     <span class="link-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-settings"></use></svg></span>
                     <span class="link-text" x-show="!sidebarCollapsed || compactViewport">设置</span>
                 </button>
@@ -301,7 +305,7 @@
                     <div class="button-row gallery-toolbar">
                         <label class="range-chip density-chip" x-show="!compactViewport && !narrowViewport" :data-tooltip="galleryDensityCaption()">
                             <svg class="nav-icon" aria-hidden="true"><use href="#icon-columns"></use></svg><span class="range-label">密度</span>
-                            <input type="range" min="1" max="8" step="1" aria-label="网格期望列数" :aria-valuetext="galleryDensityCaption()" :value="galleryColumnCount" @input="setGalleryColumnCount($event.target.value)">
+                            <input type="range" min="1" max="8" step="1" aria-label="网格期望列数" :style="{ '--density': ((galleryColumnCount - 1) / 7 * 100) + '%' }" :aria-valuetext="galleryDensityCaption()" :value="galleryColumnCount" @input="setGalleryColumnCount($event.target.value)">
                             <small class="range-caption" x-text="`${resolveGalleryColumns()} 列`"></small>
                         </label>
                         <div class="gallery-sort-controls">
@@ -319,7 +323,13 @@
                                 </select>
                             </label>
                         </div>
-                        <button class="secondary-button time-filter-toggle" :class="{ 'is-on': timeFilterActive() }" @click="toggleTimeFilter()" :aria-label="timeFilterActive() ? '筛选 · ' + timeFilterSummary() : '时间与来源筛选'" :data-tooltip="compactViewport ? null : timeFilterActive() ? '已限定时间范围，点击调整或清空' : '按时间范围筛选图库'" :aria-expanded="timeFilterOpen"><svg class="nav-icon" aria-hidden="true"><use href="#icon-filter"></use></svg><span x-text="compactViewport ? (timeFilterOpen ? '收起' : '筛选') : timeFilterOpen ? '收起筛选' : (timeFilterActive() ? `筛选 · ${timeFilterSummary()}` : '筛选')"></span></button>
+                        <span class="applied-time-range" x-show="!compactViewport && timeFilterActive()" x-cloak x-text="timeFilterSummary()"></span>
+                        <button type="button" class="secondary-button time-filter-toggle" :class="{ 'is-on': timeFilterActive() }" @click="toggleTimeFilter()"
+                            :aria-label="(timeFilterOpen ? '收起筛选' : '时间与来源筛选') + (timeFilterActive() ? ' · ' + timeFilterSummary() : '')"
+                            :data-tooltip="compactViewport ? null : timeFilterOpen ? '收起筛选' : timeFilterActive() ? timeFilterSummary() + '，点击调整或清空' : '按时间范围筛选图库'" :aria-expanded="timeFilterOpen">
+                            <svg class="nav-icon" aria-hidden="true"><use href="#icon-filter"></use></svg>
+                            <span x-text="timeFilterOpen ? '收起' : '筛选'"></span>
+                        </button>
                     </div>
                 </div>
                 <div class="gallery-pull-hint" role="status" :aria-hidden="randomPullVisualProgress() === 0" x-show="mobileRandomRefresh() && randomModeActive()" x-cloak>
@@ -329,6 +339,7 @@
                     <span x-text="randomRefreshing ? '正在刷新随机顺序…' : (randomPullProgress >= 1 ? '松开刷新随机顺序' : '下拉刷新随机顺序')"></span>
                 </div>
                 <section class="time-filter-panel" x-show="timeFilterOpen" x-transition.opacity.duration.180ms x-cloak>
+                    <template x-effect="timeFilterOpen && mountPanel($el)">
                     <div class="time-filter-copy">
                         <p>时间与来源</p>
                         <strong x-text="timeFilterSummary()"></strong>
@@ -383,96 +394,72 @@
                             <button class="secondary-button" @click="timeFilterOpen = false">完成</button>
                         </div>
                     </div>
+                    </template>
                 </section>
                 <div class="gallery-layout" x-show="!searchActive() || searchQuery" x-cloak>
-                    <div class="gallery-main" :class="{ 'is-loading': galleryLoading }" :style="galleryMainStyle()" :key="galleryRenderKey">
+                    <div class="gallery-main" :aria-busy="galleryLoading" :style="galleryMainStyle()" :key="galleryRenderKey">
                         <template x-if="displayedGalleryViewMode === 'folder'">
                             <div class="gallery-virtual-page">
                                 <div class="gallery-virtual-spacer" data-gallery-virtual-top :style="galleryVirtualSpacerStyle('top')"></div>
-                                <div class="masonry gallery-page" :style="galleryMasonryStyle()">
-                                <template x-for="item in galleryWindowItems()" :key="galleryItemKey(item)">
-                                            <article
-                                                class="photo-card gallery-item-card"
-                                                x-init="claimCardAppearance(item)"
-                                                @animationend.self="item.__appearing = false"
-                                                data-testid="photo-card"
-                                                :data-gallery-key="galleryItemKey(item)"
-                                                :data-motion-folder="item.__deleted_placeholder ? null : item.folder_name"
-                                                :data-media-menu-folder="item.__deleted_placeholder ? null : item.folder_name"
-                                                :data-gallery-index="item.__gallery_index ?? ''"
-                                                :data-year-key="item.year_key"
-                                                :data-month-key="item.month_key"
-                                                :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item, item.folder_name), 'deleted-placeholder-card': item.__deleted_placeholder, 'is-appearing': item.__appearing, 'small-quality': galleryQualityFor(item) === 'small' }"
-                                                :style="item.__deleted_placeholder ? galleryPlaceholderStyle(item) : {}"
-                                                @click="item.__deleted_placeholder ? null : openFolder(item.folder_name, item, $event)"
-                                                >
-                                                    <template x-if="item.__deleted_placeholder">
-                                                        <div class="deleted-placeholder-content">
-                                                            <span></span>
-                                                            <strong>已删除</strong>
-                                                        </div>
-                                                    </template>
-                                                    <div x-show="!item.__deleted_placeholder">
-                                                    <div class="photo-visual" x-show="item.preview_tiles?.length">
-                                                    <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
-                                                        <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
-                                                            <div class="photo-collage-tile">
-                                                                <img loading="lazy" decoding="async" :data-thumbhash="tile.thumbhash || null" x-progressive-src="galleryTileUrl(tile)" :alt="item.title" :width="tile.width || null" :height="tile.height || null">
-                                                            </div>
-                                                        </template>
-                                                    </div>
+                                <div class="masonry gallery-page" x-ref="galleryPage" :style="galleryMasonryStyle()">
+                                    <template x-for="item in galleryWindowItems()" :key="galleryItemKey(item)">
+                                        <article
+                                            class="photo-card gallery-item-card"
+                                            data-testid="photo-card"
+                                            :data-gallery-key="galleryItemKey(item)"
+                                            x-effect="renderGalleryCard($el, item)"
+                                            :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item, item.folder_name), 'deleted-placeholder-card': item.__deleted_placeholder }"
+                                            @click="item.__deleted_placeholder ? null : openFolder(item.folder_name, item, $event)"
+                                        >
+                                            <template x-if="item.__deleted_placeholder">
+                                                <div class="deleted-placeholder-content">
+                                                    <span></span>
+                                                    <strong>已删除</strong>
+                                                </div>
+                                            </template>
+                                            <div class="gallery-card-content">
+                                                <div class="photo-visual">
+                                                    <div class="photo-collage" x-gallery-cover="galleryCoverData(item)"></div>
                                                     <div class="photo-badges">
-                                                        <span class="photo-badge date-warning" x-show="futureDate(item.pub_time)" title="来源日期晚于当前时间，请核对原帖">来源日期待核实</span>
+                                                        <span class="photo-badge date-warning" title="来源日期晚于当前时间，请核对原帖">来源日期待核实</span>
                                                     </div>
-                                                    <span class="photo-badge live photo-badge-corner" x-show="item.has_livephoto">Live Photo</span>
-                                                    <span class="photo-badge video photo-badge-corner" x-show="isStandaloneVideoFolder(item, item.folder_name)">视频</span>
-                                                    <div class="photo-count-badge" x-show="item.asset_count > 0" x-text="`${item.asset_count} 项`"></div>
-                                                    </div>
-                                                    <button class="favorite-button" :class="{ active: item.is_favorite }" :aria-pressed="item.is_favorite" :disabled="!!favoritePending[item.folder_name]" @click.stop="toggleFavorite(item, $event)" aria-label="收藏">
-                                                        <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
-                                                    </button>
-                                                    <div class="photo-meta">
-                                                    <h4 :title="item.title || item.text_prefix" x-text="cardPrimaryText(item)"></h4>
-                                                    <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
+                                                    {{ media_marker() }}
+                                                    <span class="photo-count-badge"><svg class="nav-icon" aria-hidden="true"><use href="#icon-duplicates"></use></svg><span></span></span>
+                                                </div>
+                                                <button class="favorite-button" :class="{ active: item.is_favorite }" :aria-pressed="item.is_favorite" :disabled="!!favoritePending[item.folder_name]" @click.stop="toggleFavorite(item, $event)" aria-label="收藏">
+                                                    <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
+                                                </button>
+                                                <div class="photo-meta">
+                                                    <h4></h4>
+                                                    <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)"></button>
                                                     <div class="card-byline">
-                                                        <span class="card-creator" :title="creatorName(item)" x-text="creatorName(item)"></span>
-                                                        <span class="card-date" :title="item.pub_time || '未知时间'" :aria-label="item.pub_time || '未知时间'">
-                                                            <template x-for="(date, index) in cardDateFormats(item.pub_time)" :key="index">
-                                                                <span :class="`card-date-format card-date-format-${index}`" x-text="date" aria-hidden="true"></span>
-                                                            </template>
+                                                        <span class="card-creator"></span>
+                                                        <span class="card-date">
+                                                            {% for index in range(4) %}<span class="card-date-format card-date-format-{{ index }}" aria-hidden="true"></span>{% endfor %}
                                                         </span>
                                                     </div>
                                                     <div class="photo-footer">
-                                                        <div class="photo-stats"><svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
-                                                            <span x-show="item.image_count > 0 && !item.video_count" x-text="`${item.image_count} 张照片`"></span>
-                                                            <span x-show="item.video_count > 0" x-text="`${item.video_count} 条视频`"></span>
-                                                            <span x-show="item.livephoto_count > 0" x-text="`${item.livephoto_count} 条 Live Photo`"></span>
-                                                        </div>
                                                         {{ card_trash_actions() }}
                                                     </div>
                                                 </div>
-                                                    </div>
-                                            </article>
-                                        </template>
+                                            </div>
+                                        </article>
+                                    </template>
                                 </div>
                                 <div class="gallery-virtual-spacer" data-gallery-virtual-bottom :style="galleryVirtualSpacerStyle('bottom')"></div>
                             </div>
                         </template>
                         <template x-if="gallerySkeletonCount > 0">
-                            <div class="masonry gallery-skeleton-grid" :style="galleryMasonryStyle()">
-                                <template x-for="index in gallerySkeletonItems()" :key="`gallery-skeleton-${index}`">
-                                    <article class="photo-card gallery-skeleton-card" :style="gallerySkeletonStyle(index)">
-                                        <div class="skeleton-visual"></div>
-                                        <div class="skeleton-lines">
-                                            <span></span>
-                                            <span></span>
-                                            <span></span>
-                                        </div>
+                            <div class="masonry gallery-skeleton-grid" aria-hidden="true" :style="galleryMasonryStyle()">
+                                <template x-for="index in gallerySkeletonCount" :key="index">
+                                    <article class="photo-card gallery-skeleton-card">
+                                        <div class="photo-visual skeleton-visual"></div>
+                                        <div class="skeleton-lines"><span></span><span></span></div>
                                     </article>
                                 </template>
                             </div>
                         </template>
-                        <div class="empty-state" x-show="gallery.items.length === 0" x-cloak>
+                        <div class="empty-state" x-show="!galleryLoading && !gallerySkeletonCount && gallery.items.length === 0" x-cloak>
                             <strong x-text="searchActive() ? '没有匹配的搜索结果' : '当前范围没有内容'"></strong>
                             <button type="button" class="help-button" aria-label="当前范围说明" :data-tooltip="searchActive() ? &#x27;请尝试其他关键词，或清除筛选条件。&#x27; : &#x27;可调整筛选范围，或前往设置完成登录和拉取。&#x27;">?</button>
                             <p class="field-copy" x-show="timeFilterActive()" x-text="`已限定「${timeFilterSummary()}」，可能是时间范围过滤掉了全部结果。`"></p>
@@ -505,10 +492,11 @@
             </section>
 
             <section class="panel-view recent-updates-view" data-testid="section-recent-updates" x-show="currentView === 'recent-updates'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'recent-updates')" :aria-hidden="!(currentView === 'recent-updates')">
+                <template x-effect="currentView === 'recent-updates' && mountPanel($el)">
                 <div class="section-heading page-toolbar">
 
                     <div class="button-row">
-                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击组右下角的已阅，会将本组全部待审贴文（含折叠项）移入正式图库，启用 Immich 缩略图时会清理本地小图，全部排队组完成后统一请求一次扫描。旧帖已归档。">?</button>
+                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击组内的“已阅”会将本组全部待审贴文（含收纳项）移入正式图库。启用 Immich 缩略图时会清理本地小图，全部排队组完成后统一请求一次扫描。旧帖已归档。">?</button>
                         <span class="inline-tag" x-show="recentUpdates.total_items" x-text="`${recentUpdates.total_items} 条动态 · ${recentUpdates.total_groups} 次更新`" x-cloak></span>
                         <button class="secondary-button" @click="refreshRecentUpdates()" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
                     </div>
@@ -526,69 +514,67 @@
                                         <h4 x-text="recentUpdateGroupTime(group)"></h4>
                                         <small x-text="group.message || (group.task_type === 'site-sync' ? '站点同步完成' : '拉取完成')"></small>
                                     </div>
-                                    <span class="inline-tag accent" x-text="`${group.items.length} 条动态`"></span>
                                 </header>
-                                <button
-                                    type="button"
-                                    class="secondary-button recent-update-collapse-button"
-                                    x-show="isRecentUpdateExpanded(group)"
-                                    @click="collapseRecentUpdate(group.task_id)"
-                                    x-cloak
-                                >收纳更新</button>
+                                <div class="recent-update-actions" role="group" aria-label="本次更新操作">
+                                    <span class="inline-tag accent" x-text="`${group.items.length} 条动态`"></span>
+                                    <button type="button" class="secondary-button recent-update-toggle"
+                                        x-show="isRecentUpdateExpandable(group) || isRecentUpdateExpanded(group)"
+                                        :aria-controls="`recent-items-${group.task_id}`"
+                                        :aria-expanded="isRecentUpdateExpanded(group)"
+                                        @click="isRecentUpdateExpanded(group) ? collapseRecentUpdate(group.task_id, $el) : expandRecentUpdate(group, $el)"
+                                        x-text="isRecentUpdateExpanded(group) ? '收纳更新' : '查看全部'" x-cloak></button>
+                                    <div class="recent-group-review" aria-live="polite" x-data="{ archive: {} }" x-effect="archive = groupArchiveSummary(group)">
+                                        <button class="secondary-button review-action" type="button"
+                                            x-show="archive.canArchive"
+                                            @click="archiveGroup(group)"
+                                            :aria-label="`${archive.retry ? '重试归档' : '已阅'}，归档本组全部待审贴文（含收纳项），共 ${archive.waiting} 条`"
+                                            x-text="archive.retry ? '重试归档' : '已阅'" x-cloak></button>
+                                        <span class="review-result" x-show="!archive.canArchive" x-text="archive.label" x-cloak></span>
+                                    </div>
+                                </div>
                                 <div
                                     class="recent-update-grid"
+                                    :id="`recent-items-${group.task_id}`"
+                                    :class="{ 'large-update': isRecentUpdateExpanded(group) }"
                                     data-recent-update-grid
                                     :data-recent-update-task-id="group.task_id"
+                                    x-data="{ batches: 1 }"
+                                    x-effect="advanceRecentBatches($el, $data, group)"
                                 >
-                                    <template x-for="(item, index) in group.items" :key="`${group.task_id}-${item.folder_name}`">
-                                        <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" x-show="isRecentUpdateCardVisible(group, index)" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="isStandaloneVideoFolder(item) ? item.folder_name : null" @click="openFolder(item.folder_name, item, $event)">
-                                            <div class="photo-visual">
-                                                <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
-                                                    <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
-                                                        <div class="photo-collage-tile">
-                                                            <img loading="lazy" decoding="async" :data-thumbhash="tile.thumbhash || null" x-progressive-src="galleryTileUrl(tile)" :alt="cardPrimaryText(item)">
-                                                        </div>
-                                                    </template>
-                                                </div>
-                                            </div>
-                                            <div class="photo-meta recent-update-card-meta">
-                                                <h4 :title="item.title || item.text_prefix" x-text="cardPrimaryText(item)"></h4>
-                                                    <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
-                                                <div class="card-byline">
-                                                    <span class="card-creator" :title="creatorName(item)" x-text="creatorName(item)"></span>
-                                                    <span class="card-date" :title="item.pub_time || '未知时间'" :aria-label="item.pub_time || '未知时间'">
-                                                        <template x-for="(date, index) in cardDateFormats(item.pub_time)" :key="index">
-                                                            <span :class="`card-date-format card-date-format-${index}`" x-text="date" aria-hidden="true"></span>
-                                                        </template>
-                                                    </span>
-                                                </div>
-                                                <div class="photo-footer recent-media-footer">
-                                                    <div class="photo-stats">
-                                                        <svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
-                                                        <span x-text="recentUpdateImageText(item)"></span>
+                                    <template x-for="batch in batches" :key="batch">
+                                        <div style="display: contents">
+                                            <template x-for="item in visibleRecentUpdateItems(group, batch)" :key="`${group.task_id}-${item.folder_name}`">
+                                                <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="isStandaloneVideoFolder(item) ? item.folder_name : null" @click="openFolder(item.folder_name, item, $event)">
+                                                    <div class="photo-visual">
+                                                        <div class="photo-collage" x-gallery-cover="galleryCoverData(item, cardPrimaryText(item))"></div>
+                                                        {{ media_marker() }}
                                                     </div>
-                                                    <template x-if="isStandaloneVideoFolder(item)">
-                                                        {{ card_trash_actions() }}
-                                                    </template>
-                                                </div>
-                                            </div>
-                                        </article>
+                                                    <div class="photo-meta recent-update-card-meta">
+                                                        <h4 :title="item.title || item.text_prefix" x-text="cardPrimaryText(item)"></h4>
+                                                        <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
+                                                        <div class="card-byline">
+                                                            <span class="card-creator" :title="creatorName(item)" x-text="creatorName(item)"></span>
+                                                            <span class="card-date" :title="item.pub_time || '未知时间'" :aria-label="item.pub_time || '未知时间'">
+                                                                <template x-for="(date, index) in cardDateFormats(item.pub_time)" :key="index">
+                                                                    <span :class="`card-date-format card-date-format-${index}`" x-text="date" aria-hidden="true"></span>
+                                                                </template>
+                                                            </span>
+                                                        </div>
+                                                        <div class="photo-footer recent-media-footer">
+                                                            <div class="photo-stats">
+                                                                <svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
+                                                                <span x-text="recentUpdateImageText(item)"></span>
+                                                            </div>
+                                                            <template x-if="isStandaloneVideoFolder(item)">
+                                                                {{ card_trash_actions() }}
+                                                            </template>
+                                                        </div>
+                                                    </div>
+                                                </article>
+                                            </template>
+                                        </div>
                                     </template>
                                 </div>
-                                <footer class="recent-update-footer">
-                                    <button type="button" class="secondary-button recent-update-toggle"
-                                        x-show="isRecentUpdateExpandable(group) && !isRecentUpdateExpanded(group)"
-                                        @click="expandRecentUpdate(group)" x-text="`查看全部 ${group.items.length} 条`" x-cloak></button>
-                                    <div class="recent-group-review" aria-live="polite">
-                                        <button class="secondary-button review-action" type="button"
-                                            x-show="groupArchiveState(group) === 'waiting'"
-                                            @click="archiveGroup(group)"
-                                            :aria-label="`已阅，归档本组全部待审贴文（含折叠项），共 ${group.items.filter(i => i.archive_state === 'waiting').length} 条`"
-                                            x-text="group.items.some(i => i.archive_error) ? '重试归档' : '已阅'" x-cloak></button>
-                                        <span class="review-result" x-show="groupArchiveState(group) !== 'waiting'"
-                                            x-text="groupArchiveLabel(group)" x-cloak></span>
-                                    </div>
-                                </footer>
                             </div>
                         </article>
                     </template>
@@ -600,9 +586,11 @@
                 <div class="empty-state" x-show="recentUpdatesLoading && recentUpdates.groups.length === 0" x-cloak>
                     <strong>正在加载最近更新</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="正在读取近期拉取、同步任务与当前图库内容。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view duplicate-view" data-testid="section-duplicates" x-show="currentView === 'duplicates'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'duplicates')" :aria-hidden="!(currentView === 'duplicates')">
+                <template x-effect="currentView === 'duplicates' && mountPanel($el)">
                 <div class="section-heading page-toolbar">
 
                     <div class="button-row">
@@ -634,21 +622,22 @@
                                     <span class="inline-tag" x-text="`平均相似度 ${group.similarity}%`"></span>
                                 </div>
                             </div>
-                            <div class="duplicate-group-actions" @click.stop>
-                                <div class="button-row" x-show="duplicateIgnoreConfirmSignature !== group.signature && duplicateCleanupConfirmSignature !== group.signature">
-                                    <button class="secondary-button" @click="askCleanupDuplicate(group.signature)" :disabled="duplicateGroupPending(group.signature)" :title="group.cleanup_candidate_count ? `可清理 ${group.cleanup_candidate_count} 张重复图片` : '点击查看无法清理的原因'">仅清理重复</button>
-                                    <button class="secondary-button" @click="askIgnoreDuplicate(group.signature)" :disabled="duplicateGroupPending(group.signature)">忽略此重复项</button>
-                                </div>
-                                <div class="duplicate-confirm-box duplicate-cleanup-confirm" x-show="duplicateCleanupConfirmSignature === group.signature" x-cloak>
-                                    <span x-text="group.cleanup_candidate_count ? `将按分辨率、发布时间和文件大小规则删除 ${group.cleanup_candidate_count} 张重复图片，整组 ${group.post_count} 条贴文都会保留。确定继续？` : '这一组没有可安全清理的重复图片。'"></span>
-                                    <button class="secondary-button" @click="cancelCleanupDuplicate()" x-text="group.cleanup_candidate_count ? '取消' : '知道了'"></button>
-                                    <button class="primary-button danger-confirm" x-show="group.cleanup_candidate_count" @click="confirmCleanupDuplicate(group)" :disabled="duplicateGroupPending(group.signature)">二次确认，仅清理重复</button>
-                                </div>
-                                <div class="duplicate-confirm-box" x-show="duplicateIgnoreConfirmSignature === group.signature" x-cloak>
-                                    <span x-text="`忽略后整组 ${group.post_count} 条贴文的重复关系将不再出现，确定继续？`"></span>
-                                    <button class="secondary-button" @click="cancelIgnoreDuplicate()">取消</button>
-                                    <button class="primary-button danger-confirm" @click="confirmIgnoreDuplicate(group)" :disabled="duplicateGroupPending(group.signature)">再次确认忽略</button>
-                                </div>
+                            <div class="duplicate-group-actions" @click.stop x-data="{ confirming: '' }"
+                                x-effect="confirming = duplicateGroupConfirmation(group)" x-id="['group-warning']"
+                                @keydown.enter="if ($event.repeat) $event.preventDefault()">
+                                <button type="button" data-duplicate-action="cleanup"
+                                    :class="confirming === 'cleanup' && group.cleanup_candidate_count ? 'primary-button danger-confirm' : 'secondary-button'"
+                                    @click="duplicateGroupAction(group, 'cleanup')" :disabled="duplicateGroupPending(group.signature)"
+                                    :aria-describedby="confirming === 'cleanup' ? $id('group-warning') : null"
+                                    :title="confirming ? null : (group.cleanup_candidate_count ? `可清理 ${group.cleanup_candidate_count} 张重复图片` : '点击查看无法清理的原因')"
+                                    x-text="confirming === 'ignore' ? '取消' : confirming === 'cleanup' ? (group.cleanup_candidate_count ? '确认清理' : '知道了') : '仅清理重复'"></button>
+                                <button type="button" data-duplicate-action="ignore"
+                                    :class="confirming === 'ignore' ? 'primary-button danger-confirm' : 'secondary-button'"
+                                    @click="duplicateGroupAction(group, 'ignore')" :disabled="duplicateGroupPending(group.signature)"
+                                    :aria-describedby="confirming === 'ignore' ? $id('group-warning') : null"
+                                    x-text="confirming === 'ignore' ? '确认忽略' : confirming === 'cleanup' && group.cleanup_candidate_count ? '取消' : '忽略此重复项'"></button>
+                                <div class="duplicate-group-warning" role="status" :id="$id('group-warning')" x-show="confirming" x-cloak
+                                    x-text="confirming === 'ignore' ? `忽略后，本组 ${group.post_count} 条贴文的重复关系将不再出现。` : group.cleanup_candidate_count ? `将删除 ${group.cleanup_candidate_count} 张重复图片，保留本组全部 ${group.post_count} 条贴文。` : '这一组没有可安全清理的重复图片。'"></div>
                             </div>
                         </header>
 
@@ -656,15 +645,10 @@
                             <template x-for="item in group.items" :key="item.folder_name">
                                 <article class="photo-card duplicate-post-card" :data-motion-folder="item.folder_name" :class="{ selected: duplicateKeepSelection(group.signature) === item.folder_name, live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" x-transition.opacity.duration.160ms @click="openFolder(item.folder_name, item, $event)">
                                     <div class="photo-visual" x-show="item.preview_tiles?.length">
-                                        <div class="photo-collage" :class="`tiles-${Math.min(galleryPreviewTiles(item).length, 4) || 1}`" :style="galleryCoverStyle(item)">
-                                            <template x-for="(tile, tileIndex) in galleryPreviewTiles(item)" :key="tileIndex">
-                                                <div class="photo-collage-tile">
-                                                    <img loading="lazy" decoding="async" :data-thumbhash="tile.thumbhash || null" x-progressive-src="galleryTileUrl(tile)" :alt="item.title" :width="tile.width || null" :height="tile.height || null">
-                                                </div>
-                                            </template>
-                                        </div>
+                                        <div class="photo-collage" x-gallery-cover="galleryCoverData(item)"></div>
                                         <div class="photo-badges">
                                                         <span class="photo-badge date-warning" x-show="futureDate(item.pub_time)" title="来源日期晚于当前时间，请核对原帖">来源日期待核实</span></div>
+                                        {{ media_marker() }}
                                         <div class="photo-count-badge" x-text="`${item.image_count} 张`"></div>
                                     </div>
                                     <div class="photo-meta duplicate-post-meta">
@@ -688,9 +672,23 @@
                                             </template>
                                         </div>
                                     </div>
-                                    <div class="duplicate-post-actions" @click.stop>
-                                        <button class="primary-button" @click="selectDuplicateKeep(group, item)" :disabled="!item.can_keep_only || duplicateCacheStale || duplicateGroupPending(group.signature)" x-text="duplicateKeepSelection(group.signature) === item.folder_name ? '已选择仅保留' : '仅保留此贴文'"></button>
-                                        <button class="secondary-button danger-button" @click="deleteDuplicateFolder(group, item)" :disabled="duplicateGroupPending(group.signature)">删除此贴文</button>
+                                    <div class="duplicate-post-actions" @click.stop x-data="{ confirming: '' }"
+                                        x-effect="confirming = duplicatePostConfirmation(group, item)" x-id="['post-warning']"
+                                        @keydown.enter="if ($event.repeat) $event.preventDefault()"
+                                        @keydown.escape="if (confirming) { $event.stopPropagation(); cancelDuplicatePostAction(group.signature) }">
+                                        <div role="status" class="duplicate-post-warning" x-show="confirming" x-cloak
+                                            :id="$id('post-warning')" x-text="duplicatePostWarning(group, confirming)"></div>
+                                        <button type="button" data-duplicate-action="keep"
+                                            :class="confirming === 'trash' ? 'secondary-button' : confirming === 'keep' ? 'primary-button danger-confirm' : 'primary-button'"
+                                            @click="duplicatePostAction(group, item, 'keep')"
+                                            :disabled="duplicateGroupPending(group.signature) || (confirming !== 'trash' && (!item.can_keep_only || duplicateCacheStale))"
+                                            :aria-describedby="confirming === 'keep' ? $id('post-warning') : null"
+                                            x-text="confirming === 'trash' ? '取消' : confirming === 'keep' ? '确认仅保留' : '仅保留此贴文'"></button>
+                                        <button type="button" data-duplicate-action="trash"
+                                            :class="confirming === 'keep' ? 'secondary-button' : confirming === 'trash' ? 'primary-button danger-confirm' : 'secondary-button danger-button'"
+                                            @click="duplicatePostAction(group, item, 'trash')" :disabled="duplicateGroupPending(group.signature)"
+                                            :aria-describedby="confirming === 'trash' ? $id('post-warning') : null"
+                                            x-text="confirming === 'keep' ? '取消' : confirming === 'trash' ? '确认删除' : '删除此贴文'"></button>
                                     </div>
                                 </article>
                             </template>
@@ -704,19 +702,20 @@
                             <button type="button" class="help-button" aria-label="相似贴文分页说明" :data-tooltip="`同组贴文每批显示 ${duplicateMemberPageSize(group)} 条。仅保留、清理重复和忽略均作用于整组；确认前请核对整组数量和处理范围。`">?</button>
                         </nav>
 
-                        <div class="duplicate-keep-confirm" x-show="duplicateKeepSelection(group.signature)" x-cloak>
+                        <div class="duplicate-keep-confirm" x-show="duplicateKeeperOffPage(group)" x-cloak
+                            @keydown.escape.stop="cancelDuplicateKeep(group.signature)">
                             <div>
                                 <strong x-text="`仅保留：${duplicateKeepLabels[group.signature] || duplicateKeepSelection(group.signature)}`"></strong>
                                 <span x-text="`整组其余 ${Math.max(0, group.post_count - 1)} 条重复贴文会移入${immichCache.linked ? 'Immich 回收站' : '垃圾桶'}，包含其他批次的贴文。`"></span>
                             </div>
                             <button class="secondary-button" @click="cancelDuplicateKeep(group.signature)">取消</button>
-                            <button class="primary-button danger-confirm" @click="resolveDuplicateGroup(group)" :disabled="duplicateGroupPending(group.signature)">二次确认，仅保留并删除其余贴文</button>
+                            <button class="primary-button danger-confirm" @click="resolveDuplicateGroup(group)" :disabled="duplicateCacheStale || duplicateGroupPending(group.signature)">确认仅保留</button>
                         </div>
 
                         <section class="duplicate-match-detail">
                             <div class="duplicate-detail-copy">
                                 <p>重复内容详情</p>
-                                <button type="button" class="help-button" aria-label="相似图片对说明" data-tooltip="展示用于判定的相似图片对，最多显示 12 组。相似度由感知哈希距离换算，不是重复概率。清理时为每张待删除图片保留一张直接匹配图片，并复核原图；带实况或视频的图片组不自动清理。">?</button>
+                                <button type="button" class="help-button" aria-label="相似图片对说明" data-tooltip="展示用于判定的相似图片对，最多显示 12 组。相似度由感知哈希距离换算。清理时按分辨率、发布时间和文件大小保留一张直接匹配图片，并复核原图。带实况或视频的图片组不自动清理。">?</button>
                             </div>
                             <div class="duplicate-match-list">
                                 <template x-for="(match, matchIndex) in group.matches" :key="`${group.signature}-${matchIndex}`">
@@ -745,9 +744,11 @@
                 <div class="empty-state" x-show="(duplicateLoading || duplicateScanning || duplicateScanQueued) && duplicateGroups.length === 0" x-cloak>
                     <strong x-text="duplicateScanning ? '正在检测重复内容' : duplicateScanQueued ? '等待后台检测' : '正在读取检测结果'"></strong>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-review" x-show="currentView === 'review'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'review')" :aria-hidden="!(currentView === 'review')">
+                <template x-effect="currentView === 'review' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.review && panelLoading.review) || panelErrors.review" x-cloak>
                     <span role="status" x-show="panelLoading.review">正在加载待审核…</span>
                     <span role="alert" x-show="panelErrors.review" x-text="panelErrors.review"></span>
@@ -755,7 +756,7 @@
                 </div>
                 <div class="section-heading page-toolbar">
 
-                    <button class="secondary-button" @click="refreshReview().catch(() => {})" :disabled="panelLoading.review" x-text="panelLoading.review ? '加载中…' : '刷新'"></button>
+                    <button class="secondary-button steady-refresh" @click="refreshReview().catch(() => {})" :disabled="panelLoading.review" x-text="panelLoading.review ? '加载中…' : '刷新'"></button>
                 </div>
                 <template x-for="item in reviewItems" :key="item.id">
                     <article
@@ -782,9 +783,11 @@
                 <div class="empty-state" x-show="panelEmptyReady('review') && reviewItems.length === 0" x-cloak>
                     <strong>没有待审核动态</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="命中过滤规则的内容会出现在这里。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-logs" x-show="currentView === 'logs'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'logs')" :aria-hidden="!(currentView === 'logs')">
+                <template x-effect="currentView === 'logs' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.logs && panelLoading.logs) || panelErrors.logs" x-cloak>
                     <span role="status" x-show="panelLoading.logs">正在加载过滤日志…</span>
                     <span role="alert" x-show="panelErrors.logs" x-text="panelErrors.logs"></span>
@@ -793,12 +796,10 @@
                 <div class="section-heading page-toolbar">
 
                     <div class="button-row">
-                        <button class="secondary-button" @click="refreshLogs().catch(() => {})" :disabled="panelLoading.logs" x-text="panelLoading.logs ? '加载中…' : '刷新'"></button>
-                        <div class="button-row confirm-row" x-show="clearFilterLogsConfirmStep === 0">
-                            <button class="secondary-button confirm-anchor" @click="askClearFilterLogs()" x-text="clearFilterLogsButtonLabel()"></button>
-                        </div>
-                        <div class="button-row confirm-row" x-show="clearFilterLogsConfirmStep === 1" x-cloak>
-                            <button class="primary-button danger-confirm confirm-anchor" @click="confirmClearFilterLogs()">确认清理</button>
+                        <button class="secondary-button steady-refresh" @click="refreshLogs().catch(() => {})" :disabled="panelLoading.logs" x-text="panelLoading.logs ? '加载中…' : '刷新'"></button>
+                        <div class="action-pair" @keydown.escape.stop="cancelClearFilterLogs()">
+                            <button type="button" class="secondary-button action-cancel" :class="{ 'is-visible': clearFilterLogsConfirmStep }" @click="cancelClearFilterLogs()" aria-label="取消清理过滤日志" title="取消清理"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+                            <button type="button" class="secondary-button danger-button action-main" :class="{ 'is-confirming': clearFilterLogsConfirmStep }" @click="clearFilterLogsConfirmStep ? confirmClearFilterLogs() : askClearFilterLogs()" :disabled="filterLogsClearing || !logs.length" x-text="clearFilterLogsButtonLabel()"></button>
                         </div>
                     </div>
                 </div>
@@ -819,9 +820,11 @@
                 <div class="empty-state" x-show="panelEmptyReady('logs') && logs.length === 0" x-cloak>
                     <strong>还没有过滤记录</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="当拉取过程中命中广告过滤规则，这里会记录原因。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-tasks" x-show="currentView === 'tasks'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'tasks')" :aria-hidden="!(currentView === 'tasks')">
+                <template x-effect="currentView === 'tasks' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.tasks && panelLoading.tasks) || panelErrors.tasks" x-cloak>
                     <span role="status" x-show="panelLoading.tasks">正在加载任务记录…</span>
                     <span role="alert" x-show="panelErrors.tasks" x-text="panelErrors.tasks"></span>
@@ -859,7 +862,7 @@
                                     <button class="secondary-button" @click="openCurrentTaskInspector($event)">日志</button>
                                     <button class="secondary-button" x-show="currentTaskHasAddedItems()" @click="openCurrentAddedItems($event)">新增内容</button>
                                     <button class="secondary-button" :disabled="taskControlBusy || pullStatus.cancel_requested" @click="controlCurrentTask(pullStatus.paused ? 'resume' : 'pause')" x-text="pullStatus.paused ? '继续' : '暂停'"></button>
-                                    <button class="secondary-button danger-button" :disabled="taskControlBusy || pullStatus.cancel_requested" @click="controlCurrentTask('cancel')" @blur="cancelRunningKey = ''" @keydown.escape="cancelRunningKey = ''" x-text="pullStatus.cancel_requested ? '取消中' : cancelRunningKey === runningTaskKey() ? '确认取消' : '取消'"></button>
+                                    <button class="secondary-button danger-button cancel-current" :disabled="taskControlBusy || pullStatus.cancel_requested" @click="controlCurrentTask('cancel')" @blur="cancelRunningKey = ''" @keydown.escape.stop="cancelRunningKey = ''" x-text="pullStatus.cancel_requested ? '取消中' : cancelRunningKey === runningTaskKey() ? '确认取消' : '取消'"></button>
                                 </div>
                             </div>
                         </div>
@@ -875,7 +878,7 @@
                                 <div class="task-name"><strong x-text="item.label || taskModeLabel(item.kind)"></strong><small x-text="`#${item.queue_id} · ${displayDate(item.queued_at)}`"></small></div>
                                 <div class="task-tools">
                                     <button class="secondary-button" @click="openQueuedTaskInspector(item, $event)">详情</button>
-                                    <button class="secondary-button danger-button" @click="askCancelQueuedTask(item.queue_id)" @blur="queuedCancelConfirmId = null" x-text="queuedTaskCancelLabel(item)"></button>
+                                    <button class="secondary-button danger-button cancel-queued" @keydown.escape.stop="cancelQueuedTaskPrompt()" @click="askCancelQueuedTask(item.queue_id)" @blur="queuedCancelConfirmId = null" x-text="queuedTaskCancelLabel(item)"></button>
                                 </div>
                             </div>
                         </template>
@@ -885,26 +888,30 @@
                         <header class="task-line">
                             <h3 class="heading-with-help">任务记录 <small x-text="filteredTaskRuns().length"></small><button type="button" class="help-button" aria-label="任务记录说明" data-tooltip="搜索和筛选范围为最近加载的 50 条记录。默认显示未成功的记录和最近三条成功记录。清理会移除全部已结束的日志，不受筛选限制。">?</button></h3>
                             <div class="task-tools">
-                                <button class="secondary-button danger-button" x-show="!clearTaskLogsConfirmStep" @click="askClearTaskLogs()" :disabled="!taskRuns.length">清理日志</button>
-                                <button class="secondary-button" x-show="clearTaskLogsConfirmStep" @click="cancelClearTaskLogs()">返回</button>
-                                <button class="secondary-button danger-button" x-show="clearTaskLogsConfirmStep" @click="confirmClearTaskLogs()">确认清理</button>
+                                <div class="action-pair" @keydown.escape.stop="cancelClearTaskLogs()">
+                                    <button type="button" class="secondary-button action-cancel" :class="{ 'is-visible': clearTaskLogsConfirmStep }" @click="cancelClearTaskLogs()" aria-label="取消清理任务日志" title="取消清理"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+                                    <button type="button" class="secondary-button danger-button action-main" :class="{ 'is-confirming': clearTaskLogsConfirmStep }" @click="clearTaskLogsConfirmStep ? confirmClearTaskLogs() : askClearTaskLogs()" :disabled="taskLogsClearing || !taskRuns.length" x-text="clearTaskLogsButtonLabel()"></button>
+                                </div>
                             </div>
                         </header>
-                        <div class="task-filters">
-                            <label class="task-search">
-                                <svg class="nav-icon" aria-hidden="true"><use href="#icon-search"></use></svg>
-                                <input class="ui-field" type="search" aria-label="搜索任务记录" placeholder="搜索任务名称、编号或结果" x-model.debounce.150ms="taskQuery">
-                            </label>
-                            <select class="ui-field" x-model="taskFilter" aria-label="按任务状态筛选">
-                                <option value="all">全部状态</option>
-                                <option value="attention">需要处理</option>
-                                <option value="success">已完成</option>
-                                <option value="partial">部分完成</option>
-                                <option value="failed">失败</option>
-                                <option value="cancelled">已取消</option>
-                                <option value="paused">已暂停</option>
-                                <option value="running">未结束</option>
-                            </select>
+                        <div class="history-filter-row" :class="{ 'no-history-toggle': taskFiltersActive() || (!taskHistoryExpanded && !hasHiddenTaskRuns()) }">
+                            <div class="task-filters">
+                                <label class="task-search">
+                                    <svg class="nav-icon" aria-hidden="true"><use href="#icon-search"></use></svg>
+                                    <input class="ui-field" type="search" aria-label="搜索任务记录" placeholder="搜索任务名称、编号或结果" x-model.debounce.150ms="taskQuery">
+                                </label>
+                                <select class="ui-field" x-model="taskFilter" aria-label="按任务状态筛选">
+                                    <option value="all">全部状态</option>
+                                    <option value="attention">需要处理</option>
+                                    <option value="success">已完成</option>
+                                    <option value="partial">部分完成</option>
+                                    <option value="failed">失败</option>
+                                    <option value="cancelled">已取消</option>
+                                    <option value="paused">已暂停</option>
+                                    <option value="running">未结束</option>
+                                </select>
+                            </div>
+                            <button type="button" class="secondary-button task-history-toggle" x-show="!taskFiltersActive() && (taskHistoryExpanded || hasHiddenTaskRuns())" x-cloak :aria-expanded="taskHistoryExpanded" @click="taskHistoryExpanded = !taskHistoryExpanded" x-text="taskHistoryExpanded ? '收起记录' : '全部记录'"></button>
                         </div>
                         <div class="task-record task-columns" aria-hidden="true">
                             <span>任务</span><span>状态</span><span>开始时间 / 耗时</span><span>操作</span>
@@ -931,14 +938,13 @@
                             <span x-text="taskFiltersActive() ? '没有匹配的任务' : '暂无任务记录'"></span>
                             <button class="secondary-button" x-show="taskFiltersActive()" @click="taskQuery = ''; taskFilter = 'all'">重置筛选</button>
                         </div>
-                        <div class="task-more" x-show="!taskFiltersActive() && (taskHistoryExpanded || hasHiddenTaskRuns())" x-cloak>
-                            <button class="secondary-button" :aria-expanded="taskHistoryExpanded" @click="taskHistoryExpanded = !taskHistoryExpanded" x-text="taskHistoryExpanded ? '收起记录' : `查看全部 ${filteredTaskRuns().length} 条记录`"></button>
-                        </div>
                     </section>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-immich-trash" x-show="currentView === 'immichTrash'" x-cloak :inert="currentView !== 'immichTrash'">
+                <template x-effect="currentView === 'immichTrash' && mountPanel($el)">
                 <div class="section-heading trash-toolbar page-toolbar">
                     <input class="ui-field trash-search" type="search" x-model="immichTrashSearch" placeholder="搜索标题或来源" aria-label="搜索 Immich 回收站">
                     <div class="button-row">
@@ -959,19 +965,21 @@
                     </article>
                 </template>
                 <div class="empty-state" x-show="panelLoaded.immichTrash && !visibleImmichTrash().length" x-text="immichTrashSearch ? '没有匹配的项目' : 'Immich 回收站中没有本图库的项目'"></div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-trash" x-show="currentView === 'trash'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'trash')" :aria-hidden="!(currentView === 'trash')">
+                <template x-effect="currentView === 'trash' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.trash && panelLoading.trash) || panelErrors.trash" x-cloak>
                     <span role="status" x-show="panelLoading.trash">正在加载垃圾桶…</span>
                     <span role="alert" x-show="panelErrors.trash" x-text="panelErrors.trash"></span>
                     <button type="button" class="secondary-button" x-show="panelErrors.trash && !panelLoading.trash" @click="refreshTrash().catch(() => {})">重试</button>
                 </div>
                 <div class="section-heading trash-toolbar page-toolbar">
-                    <input class="ui-field trash-search" type="search" x-model="trashSearch" placeholder="搜索标题、来源或删除日期" aria-label="搜索垃圾桶">
+                    <input class="ui-field trash-search" type="search" x-model="trashSearch" @input="cancelRestoreTrash()" placeholder="搜索标题、来源或删除日期" aria-label="搜索垃圾桶">
                     <div class="button-row">
                         <button type="button" class="help-button" aria-label="垃圾桶恢复说明" data-tooltip="移入后阻止再次采集并清理本地媒体。这里只保留记录；解除拦截后需重新拉取，原帖失效时可能无法找回。">?</button>
-                        <button class="secondary-button" @click="refreshTrash().catch(() => {})" :disabled="panelLoading.trash" x-text="panelLoading.trash ? '加载中…' : '刷新'"></button>
+                        <button class="secondary-button steady-refresh" @click="refreshTrash().catch(() => {})" :disabled="panelLoading.trash" x-text="panelLoading.trash ? '加载中…' : '刷新'"></button>
                     </div>
                 </div>
                 <p role="status" x-show="trashSearch && !trashGroups().length">没有匹配的已移除内容。</p>
@@ -1009,13 +1017,10 @@
                                             <span class="inline-tag" x-text="item.folder?.text_prefix || '已加入黑名单'"></span>
                                         </div>
                                     </div>
-                                    <div class="panel-card-actions" x-show="pendingRestoreTrashId !== item.id">
-                                        <button class="secondary-button" @click="openTrashSource(item, $event)" data-tooltip="查看原始动态" aria-label="查看原始动态">原帖</button>
-                                        <button class="secondary-button" @click="askRestoreTrash(item.id)" data-tooltip="解除采集拦截，选择等待下次拉取或立即重新拉取">恢复</button>
-                                    </div>
-                                    <div class="panel-card-actions" x-show="pendingRestoreTrashId === item.id" x-cloak>
-                                        <button class="secondary-button" @click="restoreTrash(item.id, false)" data-tooltip="仅解除拦截，本地文件不会恢复，等待下次拉取">解除拦截</button>
-                                        <button class="primary-button" @click="restoreTrash(item.id, true)" data-tooltip="解除拦截并重新采集；原帖失效时可能无法找回">重新拉取</button>
+                                    <div class="panel-card-actions trash-choices" @keydown.escape.stop="cancelRestoreTrash()">
+                                        <button type="button" class="secondary-button restore-dismiss" :class="{ 'is-visible': pendingRestoreTrashId === item.id }" @click="cancelRestoreTrash()" aria-label="取消恢复" title="取消恢复"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+                                        <button type="button" class="secondary-button" @click="pendingRestoreTrashId === item.id ? restoreTrash(item.id, true) : openTrashSource(item, $event)" :data-tooltip="pendingRestoreTrashId === item.id ? '解除拦截并重新采集，原帖失效时可能无法找回' : '查看原始动态'" x-text="pendingRestoreTrashId === item.id ? '重新拉取' : '原帖'"></button>
+                                        <button type="button" :class="pendingRestoreTrashId === item.id ? 'primary-button' : 'secondary-button'" @click="pendingRestoreTrashId === item.id ? restoreTrash(item.id, false) : askRestoreTrash(item.id)" :data-tooltip="pendingRestoreTrashId === item.id ? '仅解除拦截，本地文件不会恢复，等待下次拉取' : '解除采集拦截，选择等待下次拉取或立即重新拉取'" x-text="pendingRestoreTrashId === item.id ? '解除拦截' : '恢复'"></button>
                                     </div>
                                 </div>
                             </template>
@@ -1025,9 +1030,11 @@
                 <div class="empty-state" x-show="panelEmptyReady('trash') && trashItems.length === 0" x-cloak>
                     <strong>垃圾桶是空的</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="移入垃圾桶后，本地媒体会被清理，此处保留记录供解除拦截和重新采集。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view settings-pane" data-testid="section-settings" x-show="currentView === 'settings'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'settings')" :aria-hidden="!(currentView === 'settings')">
+                <template x-effect="currentView === 'settings' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.settings && panelLoading.settings) || panelErrors.settings" x-cloak>
                     <span role="status" x-show="panelLoading.settings">正在加载设置…</span>
                     <span role="alert" x-show="panelErrors.settings" x-text="panelErrors.settings"></span>
@@ -1112,7 +1119,7 @@
                     </article>
 
                     <article class="settings-card thumbnail-settings-card" x-show="settingsGroup === 'media'" data-settings-group="media">
-                        <h4 class="heading-with-help">界面与缩略图<button type="button" class="help-button" aria-label="界面与缩略图说明" data-tooltip="瀑布流与详情共用 thumb 缩略图，查看器加载原图。全部项目与最近更新共用封面设置：宽屏默认取前四张拼图，不足四张按实际数量展示；开启单张封面后使用一张，窄屏始终使用单张。">?</button></h4>
+                        <h4 class="heading-with-help">界面与缩略图<button type="button" class="help-button" aria-label="界面与缩略图说明" data-tooltip="瀑布流与详情共用 thumb 缩略图，查看器加载原图。全部项目与最近更新共用封面设置：宽屏默认取前四张拼图，不足四张按实际数量展示；开启单张封面后使用一张，窄屏始终使用单张。封面统一按 4∶5 等比裁切，查看大图时保留原始比例。">?</button></h4>
                         <div class="interface-settings-grid">
                             <label>应用标题 <input class="ui-field" type="text" x-model="settings.app_title" placeholder="RC-WebGallery"></label>
                             <div>
@@ -1140,9 +1147,12 @@
                                 <strong>thumb</strong>
                                 <label>短边<input class="ui-field" type="number" min="64" max="1024" step="1" aria-label="thumb 缩略图短边" x-model.number="settings.small_thumb_edge"></label>
                                 <label>质量<input class="ui-field" type="number" min="1" max="100" step="1" aria-label="thumb 缩略图质量" x-model.number="settings.small_thumb_quality"></label>
-                                <button class="secondary-button" x-show="thumbnailRebuildConfirmLevel !== 'thumb'" @click="askThumbnailRebuild('thumb')" aria-label="重建 thumb 缩略图" data-tooltip="重新生成 thumb 缩略图">重建</button>
-                                <div class="button-row confirm-row" x-show="thumbnailRebuildConfirmLevel === 'thumb'" x-cloak>
-                                    <button class="primary-button confirm-anchor" @click="confirmThumbnailRebuild('thumb')">确认重建</button>
+                                <div class="settings-action-pair settings-action-short" @keydown.escape.stop="cancelThumbnailRebuild()">
+                                    <button type="button" class="settings-action-trigger" :class="thumbnailRebuildConfirmLevel === 'thumb' ? 'primary-button' : 'secondary-button'"
+                                        :disabled="thumbnailRebuildSubmitting" @click="thumbnailRebuildConfirmLevel === 'thumb' ? confirmThumbnailRebuild('thumb') : askThumbnailRebuild('thumb')"
+                                        :aria-label="thumbnailRebuildConfirmLevel === 'thumb' ? '确认重建 thumb 缩略图' : '重建 thumb 缩略图'" data-tooltip="重新生成 thumb 缩略图"
+                                        x-text="thumbnailRebuildSubmitting ? '提交中' : thumbnailRebuildConfirmLevel === 'thumb' ? '确认重建' : '重建'"></button>
+                                    <button type="button" class="secondary-button" x-show="thumbnailRebuildConfirmLevel === 'thumb' && !thumbnailRebuildSubmitting" @click="cancelThumbnailRebuild()" x-cloak>取消</button>
                                 </div>
                             </div>
                         </div>
@@ -1154,7 +1164,7 @@
                         </h4>
                         <div class="immich-connection" :class="{ unconfigured: !immichCache.configured && !immichCache.enabled }">
                             <div class="button-row">
-                                <button type="button" class="secondary-button" :aria-expanded="immichProfileOpen" aria-controls="immich-connection-form" @click="immichProfileSaved ? immichProfileOpen = !immichProfileOpen : readImmichProfile()" :disabled="!!immichProfileBusy" x-text="immichProfileBusy === 'read' ? '正在读取配置…' : immichProfileOpen ? '收起连接设置' : '连接设置'"></button>
+                                <button type="button" class="secondary-button settings-fold-trigger" :aria-expanded="immichProfileOpen" aria-controls="immich-connection-form" @click="immichProfileReset = false; immichProfileSaved ? immichProfileOpen = !immichProfileOpen : readImmichProfile()" :disabled="!!immichProfileBusy" x-text="immichProfileBusy === 'read' ? '正在读取配置…' : immichProfileOpen ? '收起连接设置' : '连接设置'"></button>
                                 <button type="button" class="help-button" aria-label="Immich 连接设置说明" data-tooltip="填写 ZZS 服务端可访问的 Immich 地址，可省略 /api。密钥需有 asset.read 和 asset.view 权限。ZZS 会用少量原文件路径自动识别外部库及挂载位置。有多个匹配时请点选位置。保存后立即生效，留空保留原密钥，更换地址需重新填写。密钥仅保存在服务端私有配置文件中。移除页面配置后恢复读取部署配置。启用期间可以更换密钥，切换图库前需先关闭缓存引用。">?</button>
                                 <span class="inline-tag" role="status" x-show="immichProfileSaved" x-text="immichProfileChanged ? '连接未保存' : immichProfileSaved?.saved ? '已保存' : immichCache.configured ? '使用部署配置' : '待配置'"></span>
                             </div>
@@ -1172,10 +1182,10 @@
                                     </template>
                                 </div>
                                 <div class="button-row">
-                                    <button type="button" class="secondary-button" :aria-expanded="immichAdvanced" @click="immichAdvanced = !immichAdvanced" x-text="immichAdvanced ? '收起高级设置' : '高级设置'"></button>
+                                    <button type="button" class="secondary-button settings-fold-trigger" :aria-expanded="immichAdvanced" aria-controls="immich-advanced-options" @click="immichProfileReset = false; immichAdvanced = !immichAdvanced" x-text="immichAdvanced ? '收起高级设置' : '高级设置'"></button>
                                     <button type="button" class="help-button" aria-label="Immich 高级设置说明" data-tooltip="通常可自动识别外部库和挂载位置。如有需要，可手动指定图库或为回收站使用独立密钥。">?</button>
                                 </div>
-                                <div class="immich-options" x-show="immichAdvanced" x-cloak>
+                                <div class="immich-options" id="immich-advanced-options" x-show="immichAdvanced" x-cloak>
                                 <label class="toggle-row" x-show="!immichCache.enabled"><input type="checkbox" x-model="immichManual"> 手动指定图库</label>
                                 <div class="immich-options" x-show="immichManual || immichCache.enabled">
                                 <div class="button-row" x-show="!immichCache.enabled">
@@ -1203,14 +1213,15 @@
                                     <input class="ui-field" type="password" x-ref="immichTrashKey" :placeholder="immichKeyHint(true)" maxlength="1024" autocomplete="new-password" spellcheck="false">
                                 </label>
                                 </div>
-                                <div class="button-row" x-show="!immichProfileReset">
-                                    <button type="button" class="primary-button" @click="submitImmichProfile('save')" :disabled="!immichProfile.api.trim() || (immichManual && (!immichProfile.library.trim() || !immichProfile.root.trim()))" x-text="immichProfileBusy === 'save' ? (immichManual || immichCache.enabled ? '保存中…' : '正在识别图库…') : immichManual || immichCache.enabled ? '保存连接' : '自动识别并保存'"></button>
-                                    <button type="button" class="secondary-button" x-show="immichProfileChanged" @click="acceptImmichProfile(immichProfileSaved)">取消修改</button>
-                                    <button type="button" class="secondary-button danger-button" x-show="immichProfileSaved?.saved && !immichCache.enabled" @click="immichProfileReset = true">移除配置</button>
-                                </div>
-                                <div class="button-row" x-show="immichProfileReset">
-                                    <button type="button" class="primary-button danger-confirm" @click="submitImmichProfile('reset')">确认移除配置和密钥</button>
-                                    <button type="button" class="secondary-button" @click="immichProfileReset = false">取消</button>
+                                <div class="button-row">
+                                    <button type="button" class="primary-button" @click="submitImmichProfile('save')" :disabled="immichProfileReset || !immichProfile.api.trim() || (immichManual && (!immichProfile.library.trim() || !immichProfile.root.trim()))" x-text="immichProfileBusy === 'save' ? (immichManual || immichCache.enabled ? '保存中…' : '正在识别图库…') : immichManual || immichCache.enabled ? '保存连接' : '自动识别并保存'"></button>
+                                    <button type="button" class="secondary-button" x-show="immichProfileChanged" :disabled="immichProfileReset" @click="acceptImmichProfile(immichProfileSaved)">取消修改</button>
+                                    <div class="settings-action-pair" x-show="immichProfileSaved?.saved && !immichCache.enabled" @keydown.escape.stop="immichProfileReset = false">
+                                        <button type="button" class="settings-action-trigger" :class="immichProfileReset ? 'primary-button danger-confirm' : 'secondary-button danger-button'"
+                                            @click="immichProfileReset ? submitImmichProfile('reset') : immichProfileReset = true"
+                                            x-text="immichProfileReset ? '确认移除配置和密钥' : '移除配置'"></button>
+                                        <button type="button" class="secondary-button" x-show="immichProfileReset" @click="immichProfileReset = false" x-cloak>取消</button>
+                                    </div>
                                 </div>
                             </fieldset>
                         </div>
@@ -1224,18 +1235,18 @@
                             <p x-show="immichCache.enabled && immichCache.plan" x-text="`本地缩略图 ${immichCache.files || 0} 个 · 预计可释放 ${formatBytes(immichCache.bytes || 0)}`"></p>
                             <p x-show="immichCache.removed != null" x-text="`已删除 ${immichCache.removed || 0} 个 · 释放 ${formatBytes(immichCache.released || 0)} · 保留 ${immichCache.skipped || 0} 个`"></p>
                         </div>
-                        <div class="button-row" x-show="!immichCleanupPlan">
+                        <div class="button-row">
                             <button type="button" class="primary-button" x-show="!immichCache.enabled && immichCache.configured && !immichProfileChanged" :disabled="!immichConfirmed || immichProfileChanged || !!immichProfileBusy || !immichCache.configured || !!immichTaskMessage()" @click="runImmichAction('enable')">检测并启用</button>
-                            <button type="button" class="secondary-button" x-show="immichCache.enabled" :disabled="!immichCache.configured || !!immichTaskMessage()" @click="runImmichAction('refresh')">重新检测</button>
-                            <button type="button" class="secondary-button" x-show="immichCache.enabled && !immichCache.linked" :disabled="!!immichTaskMessage()" @click="runImmichAction('disable')">关闭并补建</button>
-                            <span class="heading-with-help" x-show="immichCache.can_clean">
-                                <button type="button" class="secondary-button danger-button" :disabled="!!immichTaskMessage()" @click="immichCleanupPlan = immichCache.plan">卸载本地缩略图</button>
+                            <button type="button" class="secondary-button" x-show="immichCache.enabled" :disabled="!!immichCleanupPlan || !immichCache.configured || !!immichTaskMessage()" @click="runImmichAction('refresh')">重新检测</button>
+                            <button type="button" class="secondary-button" x-show="immichCache.enabled && !immichCache.linked" :disabled="!!immichCleanupPlan || !!immichTaskMessage()" @click="runImmichAction('disable')">关闭并补建</button>
+                            <span class="heading-with-help settings-action-pair settings-cleanup-actions" x-show="immichCache.can_clean" @keydown.escape.stop="immichCleanupPlan = null">
+                                <button type="button" class="settings-action-trigger" :class="immichCleanupPlan ? 'primary-button danger-confirm' : 'secondary-button danger-button'"
+                                    :disabled="!!immichTaskMessage()" @click="immichCleanupPlan ? runImmichAction('cleanup') : immichCleanupPlan = immichCache.plan"
+                                    :aria-label="immichCleanupPlan ? `确认核对并删除最多 ${immichCache.files || 0} 个缩略图` : '卸载本地缩略图'"
+                                    x-text="immichCleanupPlan ? '确认卸载缩略图' : '卸载本地缩略图'"></button>
                                 <button type="button" class="help-button" aria-label="卸载本地缩略图说明" data-tooltip="仅处理本次检测匹配的 ZZS 缩略图，逐一试读 Immich 图片后再删除。未匹配、读取失败或已变更的文件会保留。原图、视频、封面、订阅图标和 Immich 文件保持不变。">?</button>
+                                <button type="button" class="secondary-button" x-show="immichCleanupPlan" :disabled="immichSubmitting" @click="immichCleanupPlan = null" x-cloak>取消</button>
                             </span>
-                        </div>
-                        <div class="button-row confirm-row" x-show="immichCleanupPlan" x-cloak>
-                            <button type="button" class="primary-button danger-confirm confirm-anchor" :disabled="!!immichTaskMessage()" @click="runImmichAction('cleanup')" x-text="`确认核对并删除最多 ${immichCache.files} 个缩略图`"></button>
-                            <button type="button" class="secondary-button" @click="immichCleanupPlan = null">取消</button>
                         </div>
                         <div class="immich-quality" x-show="immichCache.enabled" x-cloak>
                             <span class="heading-with-help"><label for="immich-quality">图片画质</label><button type="button" class="help-button" aria-label="Immich 图片画质说明" data-tooltip="仅影响当前浏览器。智能模式按显示尺寸和屏幕像素密度选择，滚动停稳后升级清晰度。节省流量优先小图，高清优先使用预览图，原图优先在查看器中直接加载原文件。放大或点原图可查看原文件。">?</button></span>
@@ -1266,32 +1277,32 @@
                         <div class="settings-icon-reset-grid">
                             <div class="settings-icon-reset-row">
                                 <strong data-tooltip="重新获取所有 UP 主头像">UP 主头像</strong>
-                                <div class="button-row" x-show="resetSubscriptionIconsConfirmStep === 0">
-                                    <button class="secondary-button confirm-anchor" @click="askResetSubscriptionIcons()" :disabled="resetSubscriptionIconsRunning" data-tooltip="重新获取所有 UP 主头像" aria-label="重置 UP 主头像" x-text="resetSubscriptionIconsRunning ? '重置中' : '重置'"></button>
-                                </div>
-                                <div class="button-row" x-show="resetSubscriptionIconsConfirmStep === 1" x-cloak>
-                                    <button class="secondary-button" @click="cancelResetSubscriptionIcons()">取消</button>
-                                    <button class="primary-button confirm-anchor" @click="confirmResetSubscriptionIcons()" :disabled="resetSubscriptionIconsRunning">确认重置</button>
+                                <div class="settings-action-pair settings-action-short" @keydown.escape.stop="cancelResetSubscriptionIcons()">
+                                    <button type="button" class="settings-action-trigger" :class="resetSubscriptionIconsConfirmStep ? 'primary-button' : 'secondary-button'"
+                                        :disabled="resetSubscriptionIconsRunning" @click="resetSubscriptionIconsConfirmStep ? confirmResetSubscriptionIcons() : askResetSubscriptionIcons()"
+                                        data-tooltip="重新获取所有 UP 主头像" :aria-label="resetSubscriptionIconsConfirmStep ? '确认重置 UP 主头像' : '重置 UP 主头像'"
+                                        x-text="resetSubscriptionIconsRunning ? '重置中' : resetSubscriptionIconsConfirmStep ? '确认重置' : '重置'"></button>
+                                    <button type="button" class="secondary-button" x-show="resetSubscriptionIconsConfirmStep" @click="cancelResetSubscriptionIcons()" x-cloak>取消</button>
                                 </div>
                             </div>
                             <div class="settings-icon-reset-row">
                                 <strong data-tooltip="重新获取所有站点 logo/icon">站点图标</strong>
-                                <div class="button-row" x-show="resetSiteIconsConfirmStep === 0">
-                                    <button class="secondary-button confirm-anchor" @click="askResetSiteIcons()" :disabled="resetSiteIconsRunning" data-tooltip="重新获取所有站点图标" aria-label="重置站点图标" x-text="resetSiteIconsRunning ? '重置中' : '重置'"></button>
-                                </div>
-                                <div class="button-row" x-show="resetSiteIconsConfirmStep === 1" x-cloak>
-                                    <button class="secondary-button" @click="cancelResetSiteIcons()">取消</button>
-                                    <button class="primary-button confirm-anchor" @click="confirmResetSiteIcons()" :disabled="resetSiteIconsRunning">确认重置</button>
+                                <div class="settings-action-pair settings-action-short" @keydown.escape.stop="cancelResetSiteIcons()">
+                                    <button type="button" class="settings-action-trigger" :class="resetSiteIconsConfirmStep ? 'primary-button' : 'secondary-button'"
+                                        :disabled="resetSiteIconsRunning" @click="resetSiteIconsConfirmStep ? confirmResetSiteIcons() : askResetSiteIcons()"
+                                        data-tooltip="重新获取所有站点图标" :aria-label="resetSiteIconsConfirmStep ? '确认重置站点图标' : '重置站点图标'"
+                                        x-text="resetSiteIconsRunning ? '重置中' : resetSiteIconsConfirmStep ? '确认重置' : '重置'"></button>
+                                    <button type="button" class="secondary-button" x-show="resetSiteIconsConfirmStep" @click="cancelResetSiteIcons()" x-cloak>取消</button>
                                 </div>
                             </div>
                             <div class="settings-icon-reset-row">
                                 <strong data-tooltip="重新获取小红书点赞源头像">小红书图标</strong>
-                                <div class="button-row" x-show="resetXhsIconsConfirmStep === 0">
-                                    <button class="secondary-button confirm-anchor" @click="askResetXhsIcons()" :disabled="resetXhsIconsRunning" data-tooltip="重新检查小红书登录状态并刷新图标" aria-label="重置小红书图标" x-text="resetXhsIconsRunning ? '重置中' : '重置'"></button>
-                                </div>
-                                <div class="button-row" x-show="resetXhsIconsConfirmStep === 1" x-cloak>
-                                    <button class="secondary-button" @click="cancelResetXhsIcons()">取消</button>
-                                    <button class="primary-button confirm-anchor" @click="confirmResetXhsIcons()" :disabled="resetXhsIconsRunning">确认重置</button>
+                                <div class="settings-action-pair settings-action-short" @keydown.escape.stop="cancelResetXhsIcons()">
+                                    <button type="button" class="settings-action-trigger" :class="resetXhsIconsConfirmStep ? 'primary-button' : 'secondary-button'"
+                                        :disabled="resetXhsIconsRunning" @click="resetXhsIconsConfirmStep ? confirmResetXhsIcons() : askResetXhsIcons()"
+                                        data-tooltip="重新检查小红书登录状态并刷新图标" :aria-label="resetXhsIconsConfirmStep ? '确认重置小红书图标' : '重置小红书图标'"
+                                        x-text="resetXhsIconsRunning ? '重置中' : resetXhsIconsConfirmStep ? '确认重置' : '重置'"></button>
+                                    <button type="button" class="secondary-button" x-show="resetXhsIconsConfirmStep" @click="cancelResetXhsIcons()" x-cloak>取消</button>
                                 </div>
                             </div>
                         </div>
@@ -1352,13 +1363,14 @@
                                     </div>
                                 </div>
                                 <p class="settings-theme-hint" x-text="themeHintText()"></p>
-                                <div class="button-row" x-show="themeResetConfirmStep === 0">
-                                    <button type="button" class="primary-button" @click="saveTheme()" :disabled="themeSaving || !themeDraftChanged()" data-tooltip="写入服务端并刷新全站样式">保存配色</button>
-                                    <button type="button" class="secondary-button confirm-anchor" @click="askResetTheme()" :disabled="themeSaving" data-tooltip="恢复为默认雾蓝配色">恢复默认</button>
+                            <div class="button-row">
+                                <button type="button" class="primary-button" @click="saveTheme()" :disabled="themeSaving || !!themeResetConfirmStep || !themeDraftChanged()" data-tooltip="写入服务端并刷新全站样式">保存配色</button>
+                                <div class="settings-action-pair settings-theme-reset" @keydown.escape.stop="cancelResetTheme()">
+                                    <button type="button" class="settings-action-trigger" :class="themeResetConfirmStep ? 'primary-button' : 'secondary-button'"
+                                        :disabled="themeSaving" @click="themeResetConfirmStep ? confirmResetTheme() : askResetTheme()"
+                                        data-tooltip="恢复为默认雾蓝配色" x-text="themeResetConfirmStep ? '确认恢复默认' : '恢复默认'"></button>
+                                    <button type="button" class="secondary-button" x-show="themeResetConfirmStep" @click="cancelResetTheme()" x-cloak>取消</button>
                                 </div>
-                                <div class="button-row" x-show="themeResetConfirmStep === 1" x-cloak>
-                                    <button type="button" class="secondary-button" @click="cancelResetTheme()">取消</button>
-                                    <button type="button" class="primary-button confirm-anchor" @click="confirmResetTheme()" :disabled="themeSaving">确认恢复默认</button>
                                 </div>
                             </div>
                         </div>
@@ -1442,27 +1454,23 @@
 
                         <details class="settings-card danger-sub-card" @toggle="if (!$el.open) cancelValidateContent()">
                             <summary class="heading-with-help">内容校验<button type="button" class="help-button" @click.stop aria-label="内容校验说明" data-tooltip="逐条比对订阅动态：缺图会先尝试从原动态补下，补齐则保持原样；发现重复会清重。补不齐时该贴文会被整条删除（连同目录内其余文件），并转入待审核，待审核不含媒体，只能重新抓取才能恢复。需要前置条件：哔哩哔哩 Cookie 登录有效、原动态仍然存在。与 Immich 等外部图库共用同一目录时请勿使用本功能，应改用“检查数据”核对缺失，再用“重新检查并修复缺失”处理，两者都不会删除文件。任务进度与结果可在任务队列查看。">?</button></summary>
-                            <div class="button-row" x-show="!validateActionsRevealed">
-                                <button type="button" class="secondary-button" @click="revealValidateActions()">显示校验操作</button>
-                            </div>
-                            <div class="button-row confirm-row" x-show="validateActionsRevealed && validateConfirmStep === 0" x-cloak>
-                                <button class="secondary-button danger-button confirm-anchor" @click="askValidateContent()" x-text="validateButtonLabel()"></button>
-                            </div>
-                            <div class="button-row confirm-row" x-show="validateActionsRevealed && validateConfirmStep === 1" x-cloak>
-                                <button class="primary-button danger-confirm confirm-anchor" @click="confirmValidateContent()">确认开始校验</button>
+                            <div class="settings-action-pair" @keydown.escape.stop="cancelValidateContent()">
+                                <button type="button" class="settings-action-trigger" :disabled="validateContentSubmitting"
+                                    :class="validateConfirmStep ? 'primary-button danger-confirm' : validateActionsRevealed ? 'secondary-button danger-button' : 'secondary-button'"
+                                    @click="!validateActionsRevealed ? revealValidateActions() : validateConfirmStep ? confirmValidateContent() : askValidateContent()"
+                                    x-text="validateContentSubmitting ? '提交中' : !validateActionsRevealed ? '显示校验操作' : validateConfirmStep ? '确认开始校验' : validateButtonLabel()"></button>
+                                <button type="button" class="secondary-button" x-show="validateActionsRevealed && !validateContentSubmitting" @click="cancelValidateContent()" x-cloak>取消</button>
                             </div>
                         </details>
 
                         <details class="settings-card danger-sub-card" @toggle="if (!$el.open) clearDataConfirmStep = 0">
                             <summary class="heading-with-help">清空内容<button type="button" class="help-button" @click.stop aria-label="清空内容说明" data-tooltip="会清空资料库、待审核、过滤日志、任务记录、垃圾桶和黑名单，但会保留当前 Cookie 登录状态与设置。">?</button></summary>
-                            <div class="button-row confirm-row" x-show="clearDataConfirmStep === 0">
-                                <button class="secondary-button danger-button confirm-anchor" @click="askClearAllData()" :disabled="clearDataSubmitting" x-text="clearDataSubmitting ? '提交中' : clearDataButtonLabel()"></button>
-                            </div>
-                            <div class="button-row confirm-row" x-show="clearDataConfirmStep > 0 && clearDataConfirmStep < 3" x-cloak>
-                                <button class="secondary-button danger-button confirm-anchor" @click="askClearAllData()" x-text="clearDataButtonLabel()"></button>
-                            </div>
-                            <div class="button-row confirm-row" x-show="clearDataConfirmStep >= 3" x-cloak>
-                                <button class="primary-button danger-confirm confirm-anchor" @click="confirmClearAllData()" :disabled="clearDataSubmitting">确认清空全部内容</button>
+                            <div class="settings-action-pair" @keydown.escape.stop="cancelClearAllData()">
+                                <button type="button" class="settings-action-trigger" :disabled="clearDataSubmitting"
+                                    :class="clearDataConfirmStep >= 3 ? 'primary-button danger-confirm' : 'secondary-button danger-button'"
+                                    @click="clearDataConfirmStep >= 3 ? confirmClearAllData() : askClearAllData()"
+                                    x-text="clearDataSubmitting ? '提交中' : clearDataButtonLabel()"></button>
+                                <button type="button" class="secondary-button" x-show="clearDataConfirmStep > 0" @click="cancelClearAllData()" x-cloak>取消</button>
                             </div>
                         </details>
                     </details>
@@ -1472,11 +1480,12 @@
                         <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.auto_gallery_index_check"> 自动索引检查</label>
                         <p class="field-copy" x-text="`动态索引 ${galleryIndexStatus.folder_index_rows || 0} 条，图片索引 ${galleryIndexStatus.pair_index_rows || 0} 条`"></p>
                         <span class="inline-tag" x-show="galleryIndexStatus.rebuilding">重建中</span>
-                        <div class="button-row confirm-row" x-show="rebuildIndexConfirmStep === 0">
-                            <button class="secondary-button confirm-anchor" @click="askRebuildGalleryIndex()" x-text="rebuildIndexButtonLabel()"></button>
-                        </div>
-                        <div class="button-row confirm-row" x-show="rebuildIndexConfirmStep === 1" x-cloak>
-                            <button class="primary-button confirm-anchor" @click="confirmRebuildGalleryIndex()">确认开始重建</button>
+                        <div class="settings-action-pair" @keydown.escape.stop="cancelRebuildGalleryIndex()">
+                            <button type="button" class="settings-action-trigger" :disabled="rebuildIndexSubmitting"
+                                :class="rebuildIndexConfirmStep ? 'primary-button' : 'secondary-button'"
+                                @click="rebuildIndexConfirmStep ? confirmRebuildGalleryIndex() : askRebuildGalleryIndex()"
+                                x-text="rebuildIndexSubmitting ? '提交中' : rebuildIndexConfirmStep ? '确认开始重建' : rebuildIndexButtonLabel()"></button>
+                            <button type="button" class="secondary-button" x-show="rebuildIndexConfirmStep && !rebuildIndexSubmitting" @click="cancelRebuildGalleryIndex()" x-cloak>取消</button>
                         </div>
                     </article>
 
@@ -1523,9 +1532,11 @@
                         </div>
                     </article>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view subscription-overview-pane" data-testid="section-subscription-overview" x-show="currentView === 'subscriptions' && subscriptionPanel === 'overview'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'subscriptions' && subscriptionPanel === 'overview')" :aria-hidden="!(currentView === 'subscriptions' && subscriptionPanel === 'overview')">
+                <template x-effect="currentView === 'subscriptions' && subscriptionPanel === 'overview' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.subscriptions && panelLoading.subscriptions) || panelErrors.subscriptions" x-cloak>
                     <span role="status" x-show="panelLoading.subscriptions">正在加载订阅…</span>
                     <span role="alert" x-show="panelErrors.subscriptions" x-text="panelErrors.subscriptions"></span>
@@ -1587,9 +1598,11 @@
                 <div class="empty-state" x-show="panelEmptyReady('subscriptions') && subscriptionOverviewItems().length === 0" x-cloak>
                     <strong>没有匹配的订阅</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="调整搜索关键词后再试。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-subscriptions" x-show="currentView === 'subscriptions' && subscriptionPanel === 'up'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'subscriptions' && subscriptionPanel === 'up')" :aria-hidden="!(currentView === 'subscriptions' && subscriptionPanel === 'up')">
+                <template x-effect="currentView === 'subscriptions' && subscriptionPanel === 'up' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.subscriptions && panelLoading.subscriptions) || panelErrors.subscriptions" x-cloak>
                     <span role="status" x-show="panelLoading.subscriptions">正在加载订阅…</span>
                     <span role="alert" x-show="panelErrors.subscriptions" x-text="panelErrors.subscriptions"></span>
@@ -1608,17 +1621,16 @@
                         <input class="ui-field subscription-input" type="number" placeholder="输入 UID" aria-label="订阅 UID" x-model="newSubscriptionUid">
                         <button class="primary-button" @click="createSubscription()">添加订阅</button>
                     </div>
-                    <div class="subscription-pull-actions">
-                        <div class="button-row confirm-row" x-show="fullReloadConfirmStep === 0">
-                            <button class="secondary-button confirm-anchor" @click="askFullReload()" data-tooltip="重新扫描当前账号可见的所有动态，补齐旧内容" aria-label="全量拉取当前所有动态" x-text="fullReloadConfirmStep === 0 ? '全量拉取' : fullReloadButtonLabel()"></button>
-                        </div>
-                        <div class="button-row confirm-row" x-show="fullReloadConfirmStep > 0 && fullReloadConfirmStep < 3" x-cloak>
-                            <button class="secondary-button danger-button confirm-anchor" @click="askFullReload()" data-tooltip="重新扫描当前账号可见的所有动态，补齐旧内容" aria-label="全量拉取当前所有动态" x-text="fullReloadConfirmStep === 0 ? '全量拉取' : fullReloadButtonLabel()"></button>
-                        </div>
-                        <div class="button-row confirm-row" x-show="fullReloadConfirmStep >= 3" x-cloak>
-                            <button class="primary-button danger-confirm confirm-anchor" @click="confirmFullReload()">确认开始全量拉取</button>
-                        </div>
-                        <button type="button" class="primary-button" data-testid="pull-up-subscriptions" @click="runPull()" :disabled="subscriptionPullPending" x-text="subscriptionPullPending ? '提交中' : '拉取 UP 主动态'"></button>
+                    <div class="subscription-pull-actions" @keydown.escape="cancelFullReload()">
+                        <button type="button" class="secondary-button" data-sub-action="pull-all"
+                            :class="{ 'danger-button': fullReloadConfirmStep > 0, 'danger-confirm': fullReloadConfirmStep >= 3 }"
+                            :disabled="!!subscriptionSubmitting['pull-all']"
+                            @click="fullReloadConfirmStep < 3 ? askFullReload() : submitSubscriptionAction('pull-all', () => confirmFullReload())"
+                            data-tooltip="重新扫描当前账号可见的所有动态，补齐旧内容"
+                            :aria-label="fullReloadConfirmStep ? fullReloadButtonLabel() : '全量拉取当前所有动态'"
+                            x-text="subscriptionSubmitting['pull-all'] ? '提交中…' : fullReloadButtonLabel()"></button>
+                        <button type="button" class="primary-button" data-testid="pull-up-subscriptions" x-show="!fullReloadConfirmStep" @click="runPull()" :disabled="subscriptionPullPending" x-text="subscriptionPullPending ? '提交中' : '拉取 UP 主动态'"></button>
+                        <button type="button" class="secondary-button" x-show="fullReloadConfirmStep" :disabled="!!subscriptionSubmitting['pull-all']" @click="cancelFullReload()" x-cloak>取消</button>
                     </div>
                 </div>
                 <template x-for="item in upSubscriptions()" :key="item.uid">
@@ -1646,7 +1658,7 @@
                             </div>
                             <span class="subscription-expand-indicator" :class="{ open: isSubscriptionExpanded(item.uid) }" aria-hidden="true"></span>
                         </button>
-                        <div class="subscription-card-body" x-show="isSubscriptionExpanded(item.uid)" x-transition.opacity.duration.180ms x-cloak>
+                        <div class="subscription-card-body" x-show="isSubscriptionExpanded(item.uid)" x-transition.opacity.duration.180ms x-cloak @keydown.escape="cancelUpConfirmation(item.uid)">
                             <div class="subscription-policy-grid">
                                 <label>
                                     <span>图片阈值</span>
@@ -1661,33 +1673,30 @@
                                     <span>包含转发动态</span>
                                 </label>
                             </div>
-                            <div class="panel-card-actions subscription-card-actions" x-show="subscriptionDeleteConfirmUid !== String(item.uid)">
-                                <button class="secondary-button" @click="refreshSubscriptionProfile(item.uid)">刷新昵称</button>
-                                <button type="button" class="secondary-button" x-show="!String(item.uid).startsWith('site:')" @click.stop.prevent="refreshSubscriptionIcon(item.uid)" :disabled="subscriptionIconRefreshingUid === String(item.uid)" x-text="subscriptionIconRefreshingUid === String(item.uid) ? '刷新中' : '刷新头像'"></button>
-                                <button class="secondary-button" @click="jumpToSubscriptionSpace(item.uid)">传送</button>
-                                <button class="secondary-button" @click="toggleSubscriptionStatus(item.uid)" x-text="item.status === 'paused' ? '继续订阅' : '暂停订阅'"></button>
-                                <template x-if="subscriptionReloadConfirmUid !== item.uid || subscriptionReloadConfirmStep < 2">
-                                    <div class="button-row confirm-row">
-                                        <button class="primary-button confirm-anchor" @click="askSubscriptionReload(item.uid)" x-text="subscriptionReloadLabel(item.uid)"></button>
-                                    </div>
-                                </template>
-                                <template x-if="subscriptionReloadConfirmUid === item.uid && subscriptionReloadConfirmStep >= 2">
-                                    <div class="button-row confirm-row">
-                                        <button class="primary-button confirm-anchor" @click="confirmSubscriptionReload(item.uid)">确认全量校验拉取</button>
-                                    </div>
-                                </template>
-                                <button type="button" class="secondary-button danger-button" :disabled="!!unsubscribingUid" @click="askSubscriptionDelete(item.uid)" x-text="unsubscribingUid === String(item.uid) ? '正在提交…' : '退订并删除内容'"></button>
+                            <div class="panel-card-actions subscription-card-actions sub-action-bar">
+                                <div class="sub-action-tools" :inert="subscriptionDeleteConfirmUid === String(item.uid)">
+                                    <button class="secondary-button" @click="refreshSubscriptionProfile(item.uid)">刷新昵称</button>
+                                    <button type="button" class="secondary-button" x-show="!String(item.uid).startsWith('site:')" @click.stop.prevent="refreshSubscriptionIcon(item.uid)" :disabled="subscriptionIconRefreshingUid === String(item.uid)" x-text="subscriptionIconRefreshingUid === String(item.uid) ? '刷新中' : '刷新头像'"></button>
+                                    <button class="secondary-button" @click="jumpToSubscriptionSpace(item.uid)">传送</button>
+                                    <button class="secondary-button" @click="toggleSubscriptionStatus(item.uid)" x-text="item.status === 'paused' ? '继续订阅' : '暂停订阅'"></button>
+                                </div>
+                                <div class="sub-action-pair">
+                                    <button type="button" class="primary-button" data-sub-action="reload" x-show="subscriptionDeleteConfirmUid !== String(item.uid)"
+                                        :disabled="!!subscriptionSubmitting['reload:' + item.uid] || unsubscribingUid === String(item.uid)"
+                                        @click="subscriptionReloadConfirmUid === String(item.uid) && subscriptionReloadConfirmStep >= 2 ? submitSubscriptionAction('reload:' + item.uid, () => confirmSubscriptionReload(item.uid)) : askSubscriptionReload(item.uid)"
+                                        x-text="subscriptionSubmitting['reload:' + item.uid] ? '提交中…' : subscriptionReloadLabel(item.uid)"></button>
+                                    <button type="button" class="secondary-button" x-show="subscriptionDeleteConfirmUid === String(item.uid)" @click="cancelSubscriptionDelete()" x-cloak>取消</button>
+                                    <button type="button" class="secondary-button danger-button" data-sub-action="unsubscribe" x-show="subscriptionReloadConfirmUid !== String(item.uid)"
+                                        :class="{ 'danger-confirm': subscriptionDeleteConfirmUid === String(item.uid) && subscriptionDeleteConfirmStep === 2 }"
+                                        :disabled="!!unsubscribingUid || !!subscriptionSubmitting['reload:' + item.uid]"
+                                        @click="subscriptionDeleteConfirmUid === String(item.uid) && subscriptionDeleteConfirmStep === 2 ? confirmSubscriptionDelete(item.uid) : askSubscriptionDelete(item.uid)"
+                                        x-text="subscriptionDeleteLabel(item.uid)"></button>
+                                    <button type="button" class="secondary-button" x-show="subscriptionReloadConfirmUid === String(item.uid)" @click="cancelSubscriptionReload()" x-cloak>取消</button>
+                                </div>
                             </div>
-                            <div class="panel-card-actions heading-with-help" x-show="subscriptionDeleteConfirmUid === String(item.uid)" x-cloak @keydown.escape="cancelSubscriptionDelete()">
+                            <div class="sub-action-warning heading-with-help" x-show="subscriptionDeleteConfirmUid === String(item.uid)" x-cloak>
                                 <span role="alert" x-text="subscriptionDeleteLinked ? '已归档内容移入 Immich 回收站，待审内容永久删除。' : '将永久删除该 UP 主的全部内容，包括收藏和待审内容。'"></span>
                                 <button type="button" class="help-button" aria-label="退订与删除说明" data-tooltip="退订会停止拉取并清理该 UP 主的全部贴文，包括收藏。清理中断后可在订阅管理中再次退订。只想停止更新时，请选择暂停订阅。">?</button>
-                                <button type="button" class="secondary-button" @click="cancelSubscriptionDelete()">取消</button>
-                                <template x-if="subscriptionDeleteConfirmStep === 1">
-                                    <button type="button" class="secondary-button danger-button" @click="askSubscriptionDelete(item.uid)">继续退订</button>
-                                </template>
-                                <template x-if="subscriptionDeleteConfirmStep === 2">
-                                    <button type="button" class="primary-button danger-confirm" @click="confirmSubscriptionDelete(item.uid)">确认退订并删除</button>
-                                </template>
                             </div>
                         </div>
                     </article>
@@ -1695,9 +1704,11 @@
                 <div class="empty-state" x-show="panelEmptyReady('subscriptions') && upSubscriptions().length === 0" x-cloak>
                     <strong>暂无 UP 主订阅</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="输入 UID 后即可添加 UP 主动态订阅。">?</button>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view" data-testid="section-xhs" x-show="currentView === 'subscriptions' && subscriptionPanel === 'xhs'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'subscriptions' && subscriptionPanel === 'xhs')" :aria-hidden="!(currentView === 'subscriptions' && subscriptionPanel === 'xhs')">
+                <template x-effect="currentView === 'subscriptions' && subscriptionPanel === 'xhs' && mountPanel($el)">
                 <div class="section-heading page-toolbar"><div class="button-row">
                         <div class="segmented-pill subscription-segmented" role="group" aria-label="订阅页面切换">
                             <span class="segmented-pill-indicator" :style="subscriptionPanelIndicatorStyle()"></span>
@@ -1711,22 +1722,28 @@
                 </div>
                 <div class="site-source-card-list">
                     <article class="panel-card subscription-card" data-testid="xhs-source-create" :class="{ expanded: xhsCreateExpanded }">
-                        <button type="button" class="subscription-card-head" @click="xhsCreateExpanded = !xhsCreateExpanded" :aria-expanded="xhsCreateExpanded">
+                        <button type="button" class="subscription-card-head" @click="xhsRevokeConfirm = false; xhsCreateExpanded = !xhsCreateExpanded" :aria-expanded="xhsCreateExpanded">
                             <div class="panel-card-main"><h4>小红书 · 我的点赞</h4></div>
                             <span class="subscription-expand-indicator" :class="{ open: xhsCreateExpanded }" aria-hidden="true"></span>
                         </button>
-                        <div class="subscription-card-body" x-show="xhsCreateExpanded" x-cloak>
+                        <div class="subscription-card-body" x-show="xhsCreateExpanded" @keydown.escape="xhsRevokeConfirm = false" x-cloak>
                             <p class="field-copy" x-text="`浏览器状态：${xhsAuthText(xhsWorker.state)}`"></p>
                             <div class="field-copy" role="status" x-show="xhsWorker.launch_error" x-cloak>
                                 <strong x-text="xhsWorker.launch_error?.message"></strong>
                                 <p x-text="xhsWorker.launch_error?.action"></p>
                             </div>
-                            <div class="panel-card-actions">
-                                <button type="button" class="secondary-button" @click="xhsLogin('start')" :disabled="xhsBusy || !xhsAutomaticAvailable">启动扫码登录</button>
-                                <button type="button" class="secondary-button" @click="xhsLogin('finish')" :disabled="xhsBusy || (!xhsLoginSession && xhsWorker.state !== 'LOGIN_IN_PROGRESS')">完成扫码</button>
-                                <button type="button" class="secondary-button" @click="xhsLogin('check')" :disabled="xhsBusy || !xhsAutomaticAvailable">检查登录</button>
-                                <button type="button" class="secondary-button" @click="xhsLogin('revoke')" :disabled="xhsBusy || !xhsAutomaticAvailable">注销登录态</button>
+                            <div class="panel-card-actions subscription-card-actions sub-action-bar">
+                                <div class="sub-action-pair">
+                                    <button type="button" class="secondary-button" @click="xhsLogin('start')" :disabled="xhsBusy || !xhsAutomaticAvailable">启动扫码登录</button>
+                                    <button type="button" class="secondary-button" @click="xhsLogin('finish')" :disabled="xhsBusy || (!xhsLoginSession && xhsWorker.state !== 'LOGIN_IN_PROGRESS')">完成扫码</button>
+                                </div>
+                                <div class="sub-action-pair">
+                                    <button type="button" class="secondary-button" x-show="!xhsRevokeConfirm" @click="xhsLogin('check')" :disabled="xhsBusy || !xhsAutomaticAvailable">检查登录</button>
+                                    <button type="button" class="secondary-button" x-show="xhsRevokeConfirm" @click="xhsRevokeConfirm = false" x-cloak>取消</button>
+                                    <button type="button" class="secondary-button danger-button" data-sub-action="revoke-xhs" :class="{ 'danger-confirm': xhsRevokeConfirm }" @click="xhsLogin('revoke')" :disabled="xhsBusy || !xhsAutomaticAvailable" x-text="xhsRevokeConfirm ? '确认注销' : '注销登录态'"></button>
+                                </div>
                             </div>
+                            <p class="sub-action-warning" role="alert" x-show="xhsRevokeConfirm" x-cloak>注销后对应订阅将停用，已归档媒体会保留。</p>
                             <div class="field-copy" x-show="xhsLoginSession" x-cloak>
                                 <div class="xhs-qr-panel">
                                     <img class="xhs-qr-image" x-show="xhsQr?.image_data_url" x-progressive-src.swap="xhsQr?.image_data_url" alt="小红书登录二维码">
@@ -1777,19 +1794,23 @@
                                     <button type="button" class="secondary-button" @click="verifyXhsSource(source)" :disabled="xhsBusy">验证本人点赞源</button>
                                 </div>
                                 <p class="field-copy" x-text="`检查点：${source.last_checkpoint_at ? formatDateTime(source.last_checkpoint_at) : '尚无可信扫描'} · 最近结果：${xhsStopText(source.last_run?.stop_reason)}`"></p>
-                                <div class="panel-card-actions subscription-card-actions">
-                                    <button type="button" class="primary-button" @click="saveXhsSource(source)" :disabled="xhsBusy">保存设置</button>
-                                    <button type="button" class="secondary-button" @click="syncXhsSource(source)" :disabled="xhsBusy || !source.can_sync || xhsSourceDirty(source)">立即同步</button>
-                                    <button type="button" class="secondary-button" @click="syncXhsSource(source, {force_full: true})" :disabled="xhsBusy || !source.can_sync || xhsSourceDirty(source)">忽略锚点完整扫描</button>
-                                    <button type="button" class="secondary-button" @click="syncXhsSource(source, {media_only: true})" :disabled="xhsBusy || !source.can_sync">重试媒体</button>
-                                    <button type="button" class="secondary-button" @click="xhsRelogin()" :disabled="xhsBusy || !xhsAutomaticAvailable">重新登入</button>
-                                    <button type="button" class="secondary-button" @click="loadXhsNotes(source)">查看最近 50 条笔记</button>
-                                    <button type="button" class="secondary-button danger-button" x-show="!xhsResetSteps[source.id]" @click="confirmXhsReset(source)" :disabled="xhsBusy">完全重置抓取</button>
+                                <div class="panel-card-actions subscription-card-actions sub-action-bar" @keydown.escape="cancelXhsReset(source.id)">
+                                    <div class="sub-action-tools">
+                                        <button type="button" class="primary-button" @click="saveXhsSource(source)" :disabled="xhsBusy">保存设置</button>
+                                        <button type="button" class="secondary-button" @click="syncXhsSource(source)" :disabled="xhsBusy || !source.can_sync || xhsSourceDirty(source)">立即同步</button>
+                                        <button type="button" class="secondary-button" @click="syncXhsSource(source, {force_full: true})" :disabled="xhsBusy || !source.can_sync || xhsSourceDirty(source)">忽略锚点完整扫描</button>
+                                        <button type="button" class="secondary-button" @click="syncXhsSource(source, {media_only: true})" :disabled="xhsBusy || !source.can_sync">重试媒体</button>
+                                        <button type="button" class="secondary-button" @click="xhsRelogin()" :disabled="xhsBusy || !xhsAutomaticAvailable">重新登入</button>
+                                    </div>
+                                    <div class="sub-action-pair">
+                                        <button type="button" class="secondary-button" x-show="!xhsResetSteps[source.id]" @click="loadXhsNotes(source)">最近 50 条笔记</button>
+                                        <button type="button" class="secondary-button" x-show="xhsResetSteps[source.id]" :disabled="xhsBusy" @click="cancelXhsReset(source.id)" x-cloak>取消</button>
+                                        <button type="button" class="secondary-button danger-button" data-sub-action="reset-xhs"
+                                            :class="{ 'danger-confirm': xhsResetSteps[source.id] === 3 }" :disabled="xhsBusy"
+                                            @click="confirmXhsReset(source)" x-text="xhsResetLabel(source.id)"></button>
+                                    </div>
                                 </div>
-                                <div class="xhs-reset-confirm" x-show="xhsResetSteps[source.id]" x-cloak>
-                                    <button type="button" class="primary-button danger-button" :disabled="xhsBusy" @click="confirmXhsReset(source)" x-text="xhsResetSteps[source.id] === 1 ? '第 1 次确认：清除全部历史内容' : xhsResetSteps[source.id] === 2 ? '第 2 次确认：不可撤销，继续重置' : '第 3 次确认：立即删除并重新抓取'"></button>
-                                    <button type="button" class="secondary-button" :disabled="xhsBusy" @click="xhsResetSteps = { ...xhsResetSteps, [source.id]: 0 }">取消</button>
-                                </div>
+                                <p class="sub-action-warning" role="alert" x-show="xhsResetSteps[source.id]" x-cloak>将永久清除全部历史内容并重新抓取，操作无法撤销。</p>
                                 <p class="field-copy" x-show="xhsSourceDirty(source)">设置未保存</p>
                                 <div class="site-preview-list xhs-notes" x-show="xhsNotes[source.id]" x-cloak>
                                     <template x-for="note in xhsNotes[source.id] || []" :key="note.note_id">
@@ -1805,9 +1826,11 @@
                         </article>
                     </template>
                 </div>
+                </template>
             </section>
 
             <section class="panel-view site-pane" data-testid="section-sites" x-show="currentView === 'subscriptions' && subscriptionPanel === 'site'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'subscriptions' && subscriptionPanel === 'site')" :aria-hidden="!(currentView === 'subscriptions' && subscriptionPanel === 'site')">
+                <template x-effect="currentView === 'subscriptions' && subscriptionPanel === 'site' && mountPanel($el)">
                 <div class="panel-load-status" x-show="(!panelLoaded.sites && panelLoading.sites) || panelErrors.sites" x-cloak>
                     <span role="status" x-show="panelLoading.sites">正在加载站点来源…</span>
                     <span role="alert" x-show="panelErrors.sites" x-text="panelErrors.sites"></span>
@@ -1924,7 +1947,7 @@
                                 </div>
                                 <span class="subscription-expand-indicator" :class="{ open: isSiteSourceExpanded(source.id) }" aria-hidden="true"></span>
                             </button>
-                            <div class="subscription-card-body" x-show="isSiteSourceExpanded(source.id)" x-transition.opacity.duration.180ms x-cloak>
+                            <div class="subscription-card-body" x-show="isSiteSourceExpanded(source.id)" x-transition.opacity.duration.180ms x-cloak @keydown.escape="cancelSiteSourceConfirmation(source.id)">
                                 <div class="subscription-policy-grid site-policy-grid">
                                     <label class="policy-wide">名称<input class="ui-field" :value="siteSourceDraftValue(source.id, 'name')" @input="updateSiteSourceDraft(source.id, 'name', $event.target.value)" required></label>
                                     <label>Slug<input class="ui-field" :value="siteSourceDraftValue(source.id, 'slug')" @input="updateSiteSourceDraft(source.id, 'slug', $event.target.value)" placeholder="自动生成"></label>
@@ -1951,37 +1974,40 @@
                                     <label class="toggle-row switch-row"><input type="checkbox" :checked="!!siteSourceDraftValue(source.id, 'enabled')" @change="updateSiteSourceDraft(source.id, 'enabled', $event.target.checked)"><span>启用来源</span></label>
                                     <label class="toggle-row switch-row"><input type="checkbox" :checked="!!siteSourceDraftValue(source.id, 'use_proxy')" @change="updateSiteSourceDraft(source.id, 'use_proxy', $event.target.checked)"><span>应用站点网络代理</span></label>
                                 </div>
-                                <div class="panel-card-actions subscription-card-actions">
-                                    <button class="primary-button" @click="saveSiteSource(source.id)" x-text="siteSourceSavingLabel(source.id)"></button>
-                                    <button class="secondary-button" @click="testSiteSource(source.id)" x-text="siteSourceTestingLabel(source.id)"></button>
-                                    <button class="secondary-button" @click="syncSiteSource(source)">同步</button>
-                                    <template x-if="siteValidateConfirmId !== source.id || siteValidateConfirmStep < 2">
-                                        <div class="button-row confirm-row">
-                                            <button class="secondary-button confirm-anchor" @click="askSiteValidate(source.id)" x-text="siteValidateLabel(source.id)"></button>
-                                        </div>
-                                    </template>
-                                    <template x-if="siteValidateConfirmId === source.id && siteValidateConfirmStep >= 2">
-                                        <div class="button-row confirm-row">
-                                            <label class="inline-number-field site-validate-pages">
-                                                <span>本次页数</span>
-                                                <input class="ui-field" type="number" min="1" :value="siteValidatePageDraft(source.id)" @input="updateSiteValidatePageDraft(source.id, $event.target.value)">
-                                            </label>
-                                            <button class="primary-button danger-confirm confirm-anchor" @click="validateSiteSource(source)">确认全量校验</button>
-                                        </div>
-                                    </template>
-                                    <button class="secondary-button" @click="resetSiteSourceDraft(source)">还原</button>
-                                    <button class="secondary-button danger-button" @click="deleteSiteSource(source)">删除</button>
-                                    <template x-if="siteClearDeleteConfirmId !== source.id || siteClearDeleteConfirmStep < 3">
-                                        <div class="button-row confirm-row">
-                                            <button class="secondary-button danger-button confirm-anchor" @click="askSiteClearDelete(source.id)" x-text="siteClearDeleteLabel(source.id)"></button>
-                                        </div>
-                                    </template>
-                                    <template x-if="siteClearDeleteConfirmId === source.id && siteClearDeleteConfirmStep >= 3">
-                                        <div class="button-row confirm-row">
-                                            <button class="primary-button danger-confirm confirm-anchor" @click="confirmSiteClearDelete(source.id)">确认清空并删除</button>
-                                        </div>
-                                    </template>
+                                <div class="panel-card-actions subscription-card-actions sub-action-bar">
+                                    <div class="sub-action-tools">
+                                        <button class="primary-button" @click="saveSiteSource(source.id)" x-text="siteSourceSavingLabel(source.id)"></button>
+                                        <button class="secondary-button" @click="testSiteSource(source.id)" x-text="siteSourceTestingLabel(source.id)"></button>
+                                        <button class="secondary-button" @click="syncSiteSource(source)">同步</button>
+                                    </div>
+                                    <div class="sub-action-pair">
+                                        <button class="secondary-button" data-sub-action="validate" :class="{ 'danger-confirm': siteValidateConfirmId === Number(source.id) && siteValidateConfirmStep >= 2 }"
+                                            :disabled="!!subscriptionSubmitting['validate:' + source.id]"
+                                            @click="siteValidateConfirmId === Number(source.id) && siteValidateConfirmStep >= 2 ? submitSubscriptionAction('validate:' + source.id, () => validateSiteSource(source)) : askSiteValidate(source.id)"
+                                            x-text="subscriptionSubmitting['validate:' + source.id] ? '提交中…' : siteValidateLabel(source.id)"></button>
+                                        <button class="secondary-button" x-show="siteValidateConfirmId !== Number(source.id)" @click="resetSiteSourceDraft(source)">还原</button>
+                                        <button class="secondary-button" x-show="siteValidateConfirmId === Number(source.id)" @click="cancelSiteValidate()" x-cloak>取消</button>
+                                    </div>
+                                    <div class="sub-action-pair">
+                                        <button class="secondary-button danger-button" data-sub-action="remove" x-show="siteClearDeleteConfirmId !== Number(source.id)"
+                                            :class="{ 'danger-confirm': siteDeleteConfirmId === Number(source.id) }" :disabled="!!subscriptionSubmitting['delete:' + source.id]"
+                                            @click="siteDeleteConfirmId === Number(source.id) ? submitSubscriptionAction('delete:' + source.id, () => deleteSiteSource(source)) : askSiteDelete(source.id)"
+                                            x-text="siteDeleteConfirmId === Number(source.id) ? '确认删除来源' : '删除来源'"></button>
+                                        <button class="secondary-button" x-show="siteClearDeleteConfirmId === Number(source.id)" @click="cancelSiteClearDelete()" x-cloak>取消</button>
+                                        <button class="secondary-button danger-button" data-sub-action="purge" x-show="siteDeleteConfirmId !== Number(source.id)"
+                                            :class="{ 'danger-confirm': siteClearDeleteConfirmId === Number(source.id) && siteClearDeleteConfirmStep >= 3 }"
+                                            :disabled="!!subscriptionSubmitting['delete:' + source.id]"
+                                            @click="siteClearDeleteConfirmId === Number(source.id) && siteClearDeleteConfirmStep >= 3 ? submitSubscriptionAction('delete:' + source.id, () => confirmSiteClearDelete(source.id)) : askSiteClearDelete(source.id)"
+                                            x-text="siteClearDeleteLabel(source.id)"></button>
+                                        <button class="secondary-button" x-show="siteDeleteConfirmId === Number(source.id)" @click="siteDeleteConfirmId = null" x-cloak>取消</button>
+                                    </div>
                                 </div>
+                                <label class="inline-number-field site-validate-pages" x-show="siteValidateConfirmId === Number(source.id)" x-cloak>
+                                    <span>本次页数</span>
+                                    <input class="ui-field" type="number" min="1" :value="siteValidatePageDraft(source.id)" @input="updateSiteValidatePageDraft(source.id, $event.target.value)">
+                                </label>
+                                <p class="sub-action-warning" role="alert" x-show="siteDeleteConfirmId === Number(source.id) || siteClearDeleteConfirmId === Number(source.id)" x-cloak
+                                    x-text="siteDeleteConfirmId === Number(source.id) ? '将删除站点来源「' + source.name + '」。' : '将清空「' + source.name + '」的内容并删除该来源。'"></p>
                                 <div class="site-preview-list" x-show="sitePreviewItemsById[source.id]?.length" x-cloak>
                                     <h4>测试结果</h4>
                                     <template x-for="item in sitePreviewItemsById[source.id] || []" :key="item.url">
@@ -1998,6 +2024,7 @@
                     <p class="empty-state" x-show="panelEmptyReady('sites') && !siteSources.length">暂无站点来源</p>
                 </div>
 
+                </template>
                 <div class="site-main-column">
 
                         <article class="panel-card subscription-card" :class="{ expanded: siteRulesExpanded }">
@@ -2033,7 +2060,7 @@
                         </article>
 
                         <article class="panel-card subscription-card" :class="{ expanded: siteLogsExpanded }">
-                            <button class="subscription-card-head" data-tooltip="最近的站点解析过滤记录" @click="siteLogsExpanded = !siteLogsExpanded" :aria-expanded="siteLogsExpanded">
+                            <button class="subscription-card-head" data-tooltip="最近的站点解析过滤记录" @click="cancelClearSiteLogs(); siteLogsExpanded = !siteLogsExpanded" :aria-expanded="siteLogsExpanded">
                                 <div class="panel-card-main subscription-card-main">
                                     <div class="subscription-card-title">
                                         <h4>站点过滤日志</h4>
@@ -2045,15 +2072,13 @@
                                 <span class="subscription-expand-indicator" :class="{ open: siteLogsExpanded }" aria-hidden="true"></span>
                             </button>
                             <div class="subscription-card-body" x-show="siteLogsExpanded" x-transition.opacity.duration.180ms x-cloak>
-                                <div class="panel-card-actions subscription-card-actions">
-                                    <template x-if="!siteLogsClearConfirm">
-                                        <button class="secondary-button danger-button" @click="clearSiteLogs()" :disabled="!siteLogs.length">清空历史</button>
-                                    </template>
-                                    <template x-if="siteLogsClearConfirm">
-                                        <div class="button-row confirm-row">
-                                            <button class="primary-button danger-confirm confirm-anchor" @click="clearSiteLogs()">确认清空历史</button>
-                                        </div>
-                                    </template>
+                                <div class="panel-card-actions subscription-card-actions sub-action-bar" @keydown.escape="cancelClearSiteLogs()">
+                                    <div class="sub-action-pair">
+                                        <button class="secondary-button" x-show="siteLogsClearConfirm" @click="cancelClearSiteLogs()" x-cloak>取消</button>
+                                        <button class="secondary-button danger-button" data-sub-action="clear-logs" :class="{ 'danger-confirm': siteLogsClearConfirm }"
+                                            @click="siteLogsClearConfirm ? submitSubscriptionAction('clear-logs', () => clearSiteLogs()) : clearSiteLogs()"
+                                            :disabled="!siteLogs.length || !!subscriptionSubmitting['clear-logs']" x-text="siteLogsClearConfirm ? '确认清空历史' : '清空历史'"></button>
+                                    </div>
                                 </div>
                                 <template x-for="log in siteLogs" :key="log.id">
                                     <div class="site-log-row">
@@ -2074,65 +2099,56 @@
         <div class="detail-backdrop" data-testid="detail-backdrop" data-modal-layer="detail" data-layer-motion="detail" :data-layer-motion-pending="layerMotionPending.detail ? '' : null" role="dialog" :aria-label="detail.folder?.title || '动态详情'" tabindex="-1" x-show="detail.open || detailClosing" :class="{ open: detail.open && !detailClosing, closing: detailClosing }" @click.self="closeDetail()" @wheel.prevent.stop @touchmove.prevent.self x-cloak>
             <section class="detail-shell" data-layer-motion="detail" :data-media-menu-folder="detail.folder?.folder_name" x-ref="detailShell" x-show="detail.open || detailClosing" :class="{ open: detail.open && !detailClosing, closing: detailClosing }" @wheel.stop @touchmove.stop @scroll.passive="updateDetailHeader($event); scheduleDetailWindowShift()">
                 <div class="detail-sticky-bar">
-                    <div class="detail-compact-bar" role="toolbar" aria-label="动态详情操作" x-show="detailHeaderCompact" x-transition.opacity.duration.160ms x-cloak>
-                        <strong class="detail-compact-title" :title="detail.folder?.title" x-text="detail.folder?.title || '动态详情'"></strong>
-                        <button type="button" class="secondary-button viewer-icon-button" :disabled="!canShowPreviousFolder()" @click="showPreviousFolder()" aria-label="上一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-previous"></use></svg></button>
-                        <button type="button" class="secondary-button viewer-icon-button" :disabled="!canShowNextFolder()" @click="showNextFolder()" aria-label="下一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-next"></use></svg></button>
-                        <template x-if="pendingTrashFolder !== detail.folder?.folder_name">
-                            <button type="button" class="secondary-button danger-button viewer-icon-button" data-testid="detail-compact-delete" @click="askTrashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'" :data-tooltip="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'">
-                                <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-                            </button>
-                        </template>
-                        <template x-if="pendingTrashFolder === detail.folder?.folder_name">
-                            <div class="detail-compact-delete-confirm">
-                                <button type="button" class="primary-button danger-confirm detail-compact-confirm" @click="trashCurrentFolder()" :aria-label="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '确认移入 Immich 回收站' : '确认移入垃圾桶'">确认删除</button>
+                    <div class="detail-head-actions detail-action-bar detail-compact-bar" role="toolbar" aria-label="动态详情操作" :class="{ 'is-compact': detailHeaderCompact }">
+                        <div class="detail-action-context" :class="{ 'is-confirming': pendingTrashFolder === detail.folder?.folder_name }">
+                            <strong class="detail-compact-title" x-show="detailHeaderCompact" :title="detail.folder?.title" x-text="detail.folder?.title || '动态详情'"></strong>
+                            <div class="detail-head-metrics" x-show="!detailHeaderCompact">
+                                <span class="meta-chip accent" x-show="detail.folder?.image_count > 0" x-text="`${detail.folder?.image_count || 0} 张照片`"></span>
+                                <span class="meta-chip accent" x-show="detail.folder?.livephoto_count > 0" x-text="`${detail.folder?.livephoto_count || 0} 条 Live Photo`"></span>
+                                <span class="meta-chip accent" x-show="detail.folder?.video_count > 0" x-text="`${detail.folder?.video_count || 0} 条视频`"></span>
                             </div>
-                        </template>
-                        <button type="button" class="secondary-button viewer-icon-button" data-modal-close @click="closeDetail()" aria-label="关闭动态详情"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
-                    </div>
-                </div>
-                <header class="detail-head">
-                    <div class="detail-head-copy">
-                        <p class="viewer-kicker" :title="detail.folder?.pub_time"><span x-text="displayDate(detail.folder?.pub_time)"></span><span> - </span><button type="button" class="creator-link detail-creator-link" :class="`source-${creatorSourceKind(detail.folder)}`" :disabled="!creatorSubscriptionUid(detail.folder)" @click="openCreatorSubscription(detail.folder)" :aria-label="`查看${creatorName(detail.folder)}的订阅瀑布流`" data-tooltip="查看对应订阅瀑布流" x-text="creatorName(detail.folder)"></button></p>
-                        <span class="date-warning" x-show="futureDate(detail.folder?.pub_time)" data-tooltip="原始时间已保留，可查看原帖确认。" tabindex="0">来源日期待核实</span>
-                        <button
-                            type="button"
-                            class="detail-content-toggle"
-                            :class="{ expanded: detailTextExpanded }"
-                            @click="detailTextExpandable() ? toggleDetailText() : null"
-                            :aria-expanded="detailTextExpanded"
-                        >
-                            <span x-ref="detailContentText" x-text="detailContentText()"></span>
-                            <small x-show="detailTextExpandable()" x-text="detailTextExpanded ? '收起' : '查看全部'"></small>
-                        </button>
-                    </div>
-                    <div class="detail-head-actions detail-action-bar">
-                        <div class="detail-head-metrics">
-                            <span class="meta-chip accent" x-show="detail.folder?.image_count > 0" x-text="`${detail.folder?.image_count || 0} 张照片`"></span>
-                            <span class="meta-chip accent" x-show="detail.folder?.livephoto_count > 0" x-text="`${detail.folder?.livephoto_count || 0} 条 Live Photo`"></span>
+                            <span class="detail-delete-summary" x-show="pendingTrashFolder === detail.folder?.folder_name" role="status" x-text="folderTrashLabel(detail.folder, true)" x-cloak></span>
                         </div>
                         <label class="detail-density-control">
                             <span>密度</span>
                             <input type="range" min="1" max="8" step="1" :value="detailColumnCount" @input="setDetailColumnCount($event.target.value)">
                             <strong x-text="`${resolveDetailColumns()} 列`"></strong>
                         </label>
-                        <button class="favorite-button detail-favorite-button" :class="{ active: detail.folder?.is_favorite }" :aria-pressed="detail.folder?.is_favorite" :disabled="!!favoritePending[detail.folder?.folder_name]" @click.stop="toggleFavorite(detail.folder, $event)" aria-label="收藏">
+                        <button type="button" class="favorite-button detail-favorite-button" :class="{ active: detail.folder?.is_favorite }" :aria-pressed="detail.folder?.is_favorite" :disabled="!!favoritePending[detail.folder?.folder_name]" @click.stop="toggleFavorite(detail.folder, $event)" aria-label="收藏">
                             <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
                         </button>
-                        <button class="secondary-button detail-source-button" @click="openReviewSource(detail.folder, $event)" data-tooltip="查看原始动态" aria-label="查看原始动态">原帖</button>
-                        <div class="detail-trash-slot" :title="(immichCache.linked && !detail.folder?.waiting) ? '整帖移入 Immich 回收站' : '移除整组动态、阻止再次采集并清理本地文件，垃圾桶仅保留记录'">
+                        <button type="button" class="detail-post-nav detail-post-nav-left" :disabled="!canShowPreviousFolder()" @click.stop="showPreviousFolder()" aria-label="上一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-previous"></use></svg></button>
+                        <button type="button" class="detail-post-nav detail-post-nav-right" :disabled="!canShowNextFolder()" @click.stop="showNextFolder()" aria-label="下一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-next"></use></svg></button>
+                        <div class="media-source-slot">
+                            <button type="button" class="secondary-button detail-source-button" x-show="pendingTrashFolder !== detail.folder?.folder_name" @click="openReviewSource(detail.folder, $event)" data-tooltip="查看原始动态" aria-label="查看原始动态">原帖</button>
+                            <button type="button" class="secondary-button" x-show="pendingTrashFolder === detail.folder?.folder_name" @click="cancelTrashCurrentFolder()" aria-label="取消删除" x-cloak>取消</button>
+                        </div>
+                        <div class="detail-trash-slot" :title="folderTrashLabel(detail.folder)">
                             <template x-if="pendingTrashFolder !== detail.folder?.folder_name">
-                                <button class="secondary-button danger-button detail-trash-button" @click="askTrashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '移入 Immich 回收站' : '移入垃圾桶'"></button>
+                                <button type="button" class="secondary-button danger-button detail-trash-button" data-testid="detail-compact-delete" @click="askTrashCurrentFolder()" :aria-label="folderTrashLabel(detail.folder)" :data-tooltip="folderTrashLabel(detail.folder)">
+                                    <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+                                    <span x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : cardUsesImmichTrash(detail.folder) ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
+                                </button>
                             </template>
                             <template x-if="pendingTrashFolder === detail.folder?.folder_name">
-                                <div class="button-row confirm-row detail-trash-confirm">
-                                    <button class="primary-button danger-confirm confirm-anchor" @click="trashCurrentFolder()" x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '确认删除并取消点赞' : (immichCache.linked && !detail.folder?.waiting) ? '确认整帖移入回收站' : '确认移除整组并阻止重采'"></button>
+                                <div class="detail-trash-confirm detail-compact-delete-confirm">
+                                    <button type="button" class="primary-button danger-confirm confirm-anchor detail-compact-confirm" @click="trashCurrentFolder()" :aria-label="folderTrashLabel(detail.folder, true)" :data-tooltip="folderTrashLabel(detail.folder, true)">
+                                        确认<span x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : cardUsesImmichTrash(detail.folder) ? '移入回收站' : '移除整组并阻止重采'"></span>
+                                    </button>
                                 </div>
                             </template>
                         </div>
-            <button class="detail-post-nav detail-post-nav-left" x-show="canShowPreviousFolder()" @click.stop="showPreviousFolder()" aria-label="上一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-previous"></use></svg></button>
-            <button class="detail-post-nav detail-post-nav-right" x-show="canShowNextFolder()" @click.stop="showNextFolder()" aria-label="下一篇动态"><svg class="nav-icon" aria-hidden="true"><use href="#icon-next"></use></svg></button>
-                        <button class="secondary-button detail-close-button" data-modal-close @click="closeDetail()">关闭</button>
+                        <button type="button" class="secondary-button detail-close-button" data-modal-close @click="closeDetail()" aria-label="关闭动态详情"><svg class="nav-icon" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+                    </div>
+                </div>
+                <header class="detail-head">
+                    <div class="detail-head-copy">
+                        <p class="viewer-kicker" :title="detail.folder?.pub_time"><span x-text="displayDate(detail.folder?.pub_time)"></span><span> - </span><button type="button" class="creator-link detail-creator-link" :class="`source-${creatorSourceKind(detail.folder)}`" :disabled="!creatorSubscriptionUid(detail.folder)" @click="openCreatorSubscription(detail.folder)" :aria-label="`查看${creatorName(detail.folder)}的订阅瀑布流`" data-tooltip="查看对应订阅瀑布流" x-text="creatorName(detail.folder)"></button></p>
+                        <span class="date-warning" x-show="futureDate(detail.folder?.pub_time)" data-tooltip="原始时间已保留，可查看原帖确认。" tabindex="0">来源日期待核实</span>
+                        <div class="detail-text-line" :class="{ expanded: detailTextExpanded }">
+                            <label for="detail-text-toggle" class="detail-content-text" x-ref="detailContentText" x-text="detailContentText()"></label>
+                            <button type="button" id="detail-text-toggle" class="detail-content-toggle" x-show="detailTextExpandable()" @click="toggleDetailText()" :aria-expanded="detailTextExpanded" :aria-label="detailTextExpanded ? '收起正文' : '查看全部正文'" x-text="detailTextExpanded ? '收起' : '查看全部'"></button>
+                        </div>
                     </div>
                 </header>
                 <div class="detail-load-status" role="status" x-show="detailLoading" x-cloak>正在加载图片详情…</div>
@@ -2184,8 +2200,9 @@
                                         </button>
                                     </template>
                                     <template x-if="pairDeletePending(detail.folder?.folder_name, pair.pair_index)">
-                                        <div class="mini-confirm-row single-confirm">
-                                            <button class="mini-confirm-button danger" :disabled="!!pairDeletingKeys[pairDeleteKey(detail.folder?.folder_name, pair.pair_index)]" @click="confirmDeletePair(detail.folder?.folder_name, pair.pair_index)">确认</button>
+                                        <div class="media-mini-confirm">
+                                            <button type="button" class="mini-confirm-button danger" :aria-label="cardUsesImmichTrash(detail.folder) ? `确认第 ${pair.pair_index} 组移入回收站` : `确认永久删除第 ${pair.pair_index} 组图片`" :disabled="!!pairDeletingKeys[pairDeleteKey(detail.folder?.folder_name, pair.pair_index)]" @click="confirmDeletePair(detail.folder?.folder_name, pair.pair_index)">确认</button>
+                                            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelDeleteViewerPair()" aria-label="取消删除">取消</button>
                                         </div>
                                     </template>
                                 </div>
@@ -2211,12 +2228,15 @@
                     <div><h3 x-text="videoNote.folder?.title || '视频笔记'"></h3>
                         <p class="viewer-kicker"><span x-text="displayDate(videoNote.folder?.pub_time)"></span><span> - </span><a class="creator-link" x-show="creatorProfileUrl(videoNote.folder)" :href="creatorProfileUrl(videoNote.folder) || null" target="_blank" rel="noopener noreferrer" x-text="creatorName(videoNote.folder)"></a><span x-show="!creatorProfileUrl(videoNote.folder)" x-text="creatorName(videoNote.folder)"></span></p>
                     </div>
-                    <div class="xhs-video-head-actions" :class="{ 'confirming-trash': videoNote.folder && pendingTrashFolder === videoNote.folder.folder_name }">
+                    <div class="xhs-video-head-actions">
                         <button type="button" class="secondary-button video-note-favorite" data-testid="video-favorite" :class="{ active: videoNote.folder?.is_favorite }" :aria-pressed="!!videoNote.folder?.is_favorite" :aria-label="videoNote.folder?.is_favorite ? '取消收藏视频' : '收藏视频'" :disabled="!!(videoNote.loading || videoFeed.busy || !videoNote.folder || favoritePending[videoNote.folder?.folder_name])" @click="toggleFavorite(videoNote.folder, $event)">
                             <svg class="favorite-icon" aria-hidden="true"><use href="#icon-favorites"></use></svg>
                         </button>
-                        <button type="button" class="secondary-button" @click="openReviewSource(videoNote.folder, $event)" :disabled="!reviewSourceUrl(videoNote.folder)">原贴</button>
-                        <div class="video-delete-slot" @keydown.escape.stop="cancelTrashCurrentFolder()">
+                        <div class="media-source-slot">
+                            <button type="button" class="secondary-button" x-show="pendingTrashFolder !== videoNote.folder?.folder_name" @click="openReviewSource(videoNote.folder, $event)" :disabled="!reviewSourceUrl(videoNote.folder)">原帖</button>
+                            <button type="button" class="secondary-button" data-testid="video-delete-cancel" x-show="videoNote.folder && pendingTrashFolder === videoNote.folder.folder_name" @click="cancelTrashCurrentFolder()" aria-label="取消删除" x-cloak>取消</button>
+                        </div>
+                        <div class="video-delete-slot">
                             <template x-if="pendingTrashFolder !== videoNote.folder?.folder_name">
                                 <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :disabled="!videoNote.folder || videoNote.loading || videoFeed.busy || videoFeedAnimating" :aria-label="folderTrashLabel(videoNote.folder)" :title="folderTrashLabel(videoNote.folder)">
                                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
@@ -2224,12 +2244,12 @@
                             </template>
                             <template x-if="videoNote.folder && pendingTrashFolder === videoNote.folder.folder_name">
                                 <div class="video-trash-confirm">
-                                    <button type="button" class="secondary-button" data-testid="video-delete-cancel" @click="cancelTrashCurrentFolder()">取消</button>
-                                    <button type="button" class="primary-button danger-confirm" data-testid="video-delete-confirm" :disabled="videoNote.loading || videoFeed.busy || videoFeedAnimating" @click="trashFolderCard(videoNote.folder.folder_name, videoNote.folder)" :aria-label="folderTrashLabel(videoNote.folder, true)" x-text="videoNote.folder?.folder_name?.startsWith('xhs_') ? '删除整帖并取消点赞' : (immichCache.linked && !videoNote.folder?.waiting) ? '整帖移入回收站' : '整帖移入垃圾桶'"></button>
+                                    <button type="button" class="primary-button danger-confirm" data-testid="video-delete-confirm" :disabled="videoNote.loading || videoFeed.busy || videoFeedAnimating" @click="trashFolderCard(videoNote.folder.folder_name, videoNote.folder)" :aria-label="folderTrashLabel(videoNote.folder, true)">确认</button>
+                                    <span class="video-delete-summary" role="status" x-text="folderTrashLabel(videoNote.folder, true)"></span>
                                 </div>
                             </template>
                         </div>
-                        <button type="button" class="secondary-button" @click="toggleVideoNoteFullscreen()" :aria-label="videoNoteFullscreen ? '退出视频全屏' : '视频全屏（保留标题和序号）'" x-text="videoNoteFullscreen ? '退出全屏' : '全屏'"></button>
+                        <button type="button" class="secondary-button video-fullscreen-action" @click="toggleVideoNoteFullscreen()" :aria-label="videoNoteFullscreen ? '退出视频全屏' : '视频全屏（保留标题和序号）'" x-text="videoNoteFullscreen ? '退出全屏' : '全屏'"></button>
                         <button type="button" class="secondary-button" data-modal-close @click="closeVideoNote()">关闭</button>
                     </div>
                 </header>
@@ -2298,15 +2318,19 @@
                 <div class="viewer-floating viewer-floating-right" :class="{ 'toolbar-open': viewerToolbarOpen }" role="toolbar" aria-label="图片操作" aria-orientation="vertical" tabindex="0" data-gesture-ignore @pointerenter="if ($event.pointerType === 'mouse') revealViewerToolbar()" @focusin="revealViewerToolbar()" @focusout="$nextTick(() => { if (!$el.contains(document.activeElement)) scheduleViewerToolbarHide() })" @click.stop @wheel.stop @touchmove.stop>
                     <div class="viewer-toolbar-actions">
                         <button type="button" class="secondary-button viewer-icon-button original-action" x-show="canRequestOriginal()" :disabled="viewerImageReady || viewerImageLoading" @click="requestViewerOriginal()" :aria-label="viewerImageReady ? '已载入原图' : '查看原图'" :data-tooltip="viewerImageReady ? '已载入原图' : '查看原图'" >原图</button>
-                        <template x-if="deletePairConfirmStep < 1">
-                            <button type="button" class="secondary-button danger-button viewer-icon-button" @click="askDeleteViewerPair()" aria-label="删除当前图片" :data-tooltip="(immichCache.linked && !viewer.folder?.waiting) ? '移入 Immich 回收站' : '永久删除当前图片，不可恢复'"><svg class="viewer-control-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></button>
-                        </template>
-                        <template x-if="deletePairConfirmStep >= 1">
-                            <div class="button-row confirm-row viewer-action-row viewer-action-confirm">
-                                <button type="button" class="primary-button danger-confirm confirm-anchor" @click="confirmDeleteViewerPair()" x-text="(immichCache.linked && !viewer.folder?.waiting) ? '确认移入回收站' : '确认删除'"></button>
-                            </div>
-                        </template>
-                        <span class="viewer-toolbar-spacer" aria-hidden="true"></span>
+                        <div class="viewer-delete-slot">
+                            <template x-if="deletePairConfirmStep < 1">
+                                <button type="button" class="secondary-button danger-button viewer-icon-button" @click="askDeleteViewerPair()" aria-label="删除当前图片" :data-tooltip="(immichCache.linked && !viewer.folder?.waiting) ? '移入 Immich 回收站' : '永久删除当前图片，不可恢复'"><svg class="viewer-control-icon" aria-hidden="true"><use href="#icon-trash"></use></svg></button>
+                            </template>
+                            <template x-if="deletePairConfirmStep >= 1">
+                                <div class="viewer-action-confirm">
+                                    <button type="button" class="primary-button danger-confirm confirm-anchor" @click="confirmDeleteViewerPair()" x-text="(immichCache.linked && !viewer.folder?.waiting) ? '确认移入回收站' : '确认删除'"></button>
+                                </div>
+                            </template>
+                        </div>
+                        <div class="viewer-cancel-slot">
+                            <button class="secondary-button" type="button" x-show="deletePairConfirmStep >= 1" @click="cancelDeleteViewerPair()" aria-label="取消删除" x-cloak>取消</button>
+                        </div>
                         <div class="viewer-pagination" role="group" aria-label="图片翻页">
                             <button type="button" class="secondary-button viewer-icon-button" :disabled="!canShowPreviousPair()" @click="showPreviousPair()" aria-label="上一张" data-tooltip="上一张（↑）"><svg class="viewer-control-icon" aria-hidden="true"><use href="#icon-previous"></use></svg></button>
                             <span class="viewer-position" role="status" aria-label="当前图片序号" x-text="viewerPositionText()"></span>
@@ -2342,7 +2366,7 @@
                         </template>
                         <div class="viewer-current-frame">
                         <div class="viewer-stage-handoff" :style="viewerHandoffStyle()" x-show="viewerHandoff?.url" aria-hidden="true"></div>
-                        <template x-for="preview in viewer.pair && !viewerPreviewRetired && viewerPreviewUrl() ? [{ url: viewerPreviewUrl(), token: viewerToken }] : []" :key="preview.token + ':' + preview.url">
+                        <template x-for="preview in viewer.pair && !viewerPreviewRetired && (!viewerHandoff?.url || viewerHandoff.url !== viewerImageSource) && viewerPreviewUrl() ? [{ url: viewerPreviewUrl(), token: viewerToken }] : []" :key="preview.token + ':' + preview.url">
                             <img x-retire-image class="viewer-stage-preview" fetchpriority="high" :style="viewerMediaStyle()" :src="preview.url" :data-viewer-token="preview.token" alt="" decoding="async" loading="eager" draggable="false" @load="viewerPreviewLoaded($event)" @error="$el.dataset.previewReady = '0'">
                         </template>
                         <template x-for="original in viewer.pair?.image && viewerImageSource ? [{ url: viewerImageSource, token: viewerToken }] : []" :key="original.token + ':' + original.url">
@@ -2373,11 +2397,12 @@
 
         <div class="media-context-menu" data-modal-layer="media-menu" data-testid="media-context-menu" role="dialog" aria-label="内容操作" tabindex="-1" x-show="mediaContextMenu.open" @click.self="closeMediaContextMenu()" @wheel.prevent.stop @touchmove.prevent.stop x-cloak>
             <div class="media-context-menu-panel" x-ref="mediaContextPanel" role="menu" :style="{ left: `${mediaContextMenu.x}px`, top: `${mediaContextMenu.y}px`, visibility: mediaContextMenu.positioned ? 'visible' : 'hidden' }" @click.stop @wheel.stop @touchmove.stop>
-                <small x-text="mediaContextMenu.pairIndex ? '图片操作' : '动态操作'"></small>
-                <button type="button" role="menuitem" x-ref="mediaContextDelete" data-testid="media-menu-delete" @click="chooseMediaContextDelete()">
+                <small role="status" x-text="mediaContextMenu.confirming ? '请确认以下操作' : mediaContextMenu.pairIndex ? '图片操作' : '动态操作'"></small>
+                <button type="button" role="menuitem" x-ref="mediaContextDelete" data-testid="media-menu-delete" :data-confirming="String(!!mediaContextMenu.confirming)" @click="chooseMediaContextDelete()">
                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-                    <span x-text="mediaContextMenu.pairIndex ? '删除这组图片' : mediaContextMenu.folderName?.startsWith('xhs_') ? '删除并取消点赞' : linkedForFolder(mediaContextMenu.folderName) ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
+                    <span x-text="(mediaContextMenu.confirming ? '确认' : '') + mediaContextDeleteLabel()"></span>
                 </button>
+                <button type="button" role="menuitem" class="media-menu-cancel" data-testid="media-menu-cancel" @click="cancelMediaContextDelete()">取消</button>
             </div>
         </div>
 

@@ -25,15 +25,21 @@ test('gallery anchor excludes deleted/disconnected cards and uses a mounted fall
   assert.equal(app.captureGalleryAnchor(), null);
 });
 
-test('intersection promotion is constant per entry and ignores retired or replaced cards', () => {
-  const { app, cards, observers, counts } = setup(undefined, 100000);
-  app.observeGalleryCards();
-  const current = cards[0], replaced = { ...cards[1] }, disconnected = cards[2];
-  disconnected.isConnected = false;
-  counts.keys = 0;
-  observers[0].callback([current, replaced, disconnected].map(target => ({ target, isIntersecting: true })));
-  assert.deepEqual(Object.keys(app.galleryQualityUpdateQueue), [current.getAttribute()]);
-  assert.equal(counts.keys, 0, 'no full-history item lookup is needed to promote a known mounted key');
+test('scrolling a measured window needs no per-card query or second quality observer', () => {
+  const { app, observers, counts } = setup(undefined, 100000);
+  app.galleryGridColumns = 4;
+  app.galleryBlockSize = 12;
+  app.galleryRowPitch = 340;
+  app.galleryRenderStart = 0;
+  app.galleryRenderEnd = 24;
+  app.$refs = {galleryPage: { getBoundingClientRect() { return {top:-3400}; } }};
+  app.topOverlayLayer = () => null;
+  app.shiftGalleryWindowIfNeeded();
+  assert.equal(app.galleryRenderStart, 36);
+  assert.equal(app.galleryRenderEnd, 60);
+  assert.equal(counts.selectors, 0);
+  assert.equal(observers.length, 0);
+  assert.equal(counts.keys, 0);
 });
 
 test('indexed appends preserve first occurrences, placeholders, and existing item identities', () => {
@@ -60,9 +66,46 @@ test('indexed appends rebuild after replacement or an externally changed array l
   assert.deepEqual(Array.from(app.gallery.items, item => item.item_key), ['b', 'a', 'external', 'c']);
 });
 
+test('folder navigation and favorites share an index across appends and ignore deleted cards', () => {
+  const { app, counts } = setup(undefined, 0);
+  app.gallery.items = [
+    { folder_name: 'a', item_key: 'a::1' },
+    { folder_name: 'a', item_key: 'deleted:a', __deleted_placeholder: true },
+    { folder_name: 'b', item_key: 'b::1' },
+    { folder_name: 'a', item_key: 'a::2' },
+  ];
+  assert.equal(app.canShowNextFolder(), false);
+  assert.equal(counts.keys, 0, 'a closed detail never builds an index');
+  app.detail = { open: true, folder: { folder_name: 'b' } };
+  assert.deepEqual(Array.from(app.galleryFolderSequence()), ['a', 'b']);
+  assert.equal(app.canShowPreviousFolder(), true);
+  assert.equal(app.canShowNextFolder(), false);
+  app.appendGalleryItems([{ folder_name: 'c', item_key: 'c::1' }]);
+  assert.equal(app.canShowNextFolder(), true);
+  app.applyFolderFavorite('a', true);
+  assert.deepEqual(app.gallery.items.map(x => !!x.is_favorite), [true, false, false, true, false]);
+  assert.equal(counts.keys, 5, 'only the appended card was indexed after initial lookup');
+  app.gallery.items = app.gallery.items.slice(2);
+  assert.equal(app.currentDetailFolderIndex(), 0);
+  assert.equal(app.galleryFolderCard('a').item_key, 'a::2');
+});
+
+test('the displayed viewer position stays on the current image until the pending image commits', () => {
+  const { app } = setup(undefined, 0);
+  app.viewerSequence = Array.from({ length: 10000 }, (_, i) => ({ pair: { item_key: String(i) } }));
+  app.viewerIndex = 9998;
+  app.viewer = { open: true, ...app.viewerSequence[9998] };
+  app.viewerPendingEntry = app.viewerSequence[9999];
+  const key = app.viewerEntryKey;
+  let lookups = 0;
+  app.viewerEntryKey = entry => { lookups++; return key.call(app, entry); };
+  assert.equal(app.viewerPositionText(), '9999 / 10000');
+  assert.equal(app.currentViewerSequenceIndex(), 9999);
+  assert.ok(lookups <= 5, 'checking nearby images never scans from the beginning');
+});
+
 test('queued batches recheck deletions and cancel safely when a newer render takes over', () => {
   const { app, timers, drain } = setup(undefined, 0);
-  app.observeGalleryCards = () => {};
   const items = Array.from({ length: 30 }, (_, index) => ({ item_key: `next-${index}`, folder_name: `next-${index}` }));
   app.queueGalleryBatch(items, app.galleryRenderToken);
   assert.equal(app.gallery.items.length, 12);
@@ -81,7 +124,6 @@ test('queued batches recheck deletions and cancel safely when a newer render tak
 
 test('repeated batches do not re-key the loaded history for every append', () => {
   const { app, counts, drain } = setup(undefined, 10000);
-  app.observeGalleryCards = () => {};
   for (let page = 0; page < 30; page++) {
     app.queueGalleryBatch(Array.from({ length: 36 }, (_, index) => ({ item_key: `new-${page}-${index}` })), app.galleryRenderToken);
     drain();
@@ -102,10 +144,12 @@ test('Alpine observes appended visible items and array counts without replacing 
   initializing = false;
   const Alpine = context.window.Alpine;
   const app = Alpine.reactive(state.app);
-  app.galleryRenderEnd = 108;
-  let length, keys;
+  app.galleryBlockSize = 1;
+  app.galleryRenderEnd = 3;
+  let length, keys, renders = 0;
+  const sizeEffect = Alpine.effect(() => { length = app.gallery.items.length; });
   const effect = Alpine.effect(() => {
-    length = app.gallery.items.length;
+    renders++;
     keys = app.galleryWindowItems().map(item => item.item_key).join(',');
   });
   try {
@@ -115,7 +159,49 @@ test('Alpine observes appended visible items and array counts without replacing 
     assert.equal(length, 3);
     assert.equal(keys, 'item-0,item-1,new');
     assert.equal(app.gallery.items[0], existing);
-  } finally { Alpine.release(effect); }
+    const before = renders;
+    app.$refs = { galleryPage: {} };
+    app.applyGalleryPagePayload({ page_size: 36, items: [{ item_key: 'offscreen' }] }, 2, 'next');
+    await Promise.resolve();
+    assert.equal(length, 4);
+    assert.equal(app.gallery.items[3].__gallery_index, 36);
+    assert.equal(renders, before, 'offscreen pagination should not diff the mounted list');
+  } finally { Alpine.release(effect); Alpine.release(sizeEffect); }
+});
+
+test('a collapsed recent update mounts one row but archives every waiting post', async () => {
+  const { app, frames } = setup(undefined, 0);
+  const items = Array.from({ length: 1000 }, (_, i) => ({
+    folder_name: 'post-' + i, archive_state: i < 999 ? 'archived' : 'waiting',
+  }));
+  const group = { task_id: 7, items };
+  app.recentUpdates = { groups: [group] };
+  assert.equal(app.visibleRecentUpdateItems(group).length, 2);
+  app.recentUpdateColumns[7] = 4;
+  assert.equal(app.visibleRecentUpdateItems(group).length, 4);
+  app.expandRecentUpdate(group);
+  const state = { batches: 1 }, grid = { isConnected: true };
+  app.currentView = 'recent-updates';
+  app.advanceRecentBatches(grid, state, group);
+  assert.equal(app.visibleRecentUpdateItems(group).length, 12);
+  frames.get(1)();
+  assert.equal(state.batches, 2);
+  assert.equal(app.visibleRecentUpdateItems(group, 2)[0], items[12]);
+  app.advanceRecentBatches(grid, state, group);
+  app.collapseRecentUpdate(7);
+  frames.get(2)();
+  assert.equal(state.batches, 2, 'a pending callback cannot add cards after collapse');
+  app.advanceRecentBatches(grid, state, group);
+  assert.equal(state.batches, 1);
+  assert.equal(app.visibleRecentUpdateItems(group).length, 4);
+  assert.equal(app.groupArchiveSummary(group).waiting, 1);
+  let submission;
+  app.api = async (path, options) => { submission = JSON.parse(options.body); };
+  app.scheduleArchivePoll = () => {};
+  await app.archiveGroup(group);
+  assert.deepEqual(submission.folders, ['post-999']);
+  assert.equal(app.groupArchiveSummary(group).label, '归档中 999/1000');
+  assert.equal(app.groupArchiveSummary(group).canArchive, false);
 });
 
 test('subscription date sort computes one key per match and preserves equal-key order', () => {

@@ -184,11 +184,24 @@ test('global stream limits concurrent decodes and cancelled queued sources never
 test('offscreen gallery images release decoded sources and return without replaying fades', async () => {
   const h=harness({viewport:true});
   h.controller.setSource('visible'); assert.equal(h.requests.length,0);
-  h.expose(true); await h.loaded('visible'); h.animations.at(-1).onfinish();h.manager.flush();
+  h.controller.prioritize(true);
+  h.expose(true); await h.loaded('visible');
+  assert.equal(h.animations.at(-1).options.duration,110);
+  h.animations.at(-1).onfinish();h.manager.flush();
   h.expose(false); assert.equal(h.image.src,'');
   h.expose(true); await h.loaded('visible'); h.manager.flush();
   assert.equal(h.image.src,'visible'); assert.equal(h.animations.length,1);
   h.controller.dispose();h.manager.flush();assert.equal(h.timers.size,0);
+});
+
+test('prefetched gallery tiles do not create animation layers outside the viewport', async () => {
+  const h = harness({viewport:true});
+  h.controller.setSource('nearby');
+  h.expose(true);
+  await h.loaded('nearby');
+  assert.equal(h.image.src, 'nearby');
+  assert.equal(h.animations.length, 0);
+  h.manager.dispose();
 });
 
 test('atomic icon and QR replacement retains the old source until decode, without opacity animation', async () => {
@@ -224,6 +237,36 @@ test('an explicit viewer prepare starts while every passive slot is stalled', as
   assert.equal(h.requests.filter(node => node.onload).length, 5);
   h.manager.dispose();
   assert.equal(h.timers.size, 0);
+});
+
+test('the viewer can reuse a decoded mounted thumbnail until it leaves the page', async () => {
+  const h = harness();
+  await h.show('visible');
+  Object.assign(h.image, { isConnected: true, complete: true, naturalWidth: 100,
+    getAttribute(name) { return this.attrs[name]; } });
+  const previous = h.requests.length;
+  assert.equal(await h.manager.prepare('visible').promise, true);
+  assert.equal(await h.manager.warm('visible'), true);
+  assert.equal(h.requests.length, previous);
+  h.image.isConnected = false;
+  assert.equal(h.manager.ready('visible'), false);
+  h.controller.dispose();
+  h.image.isConnected = true;
+  assert.equal(h.manager.ready('visible'), false);
+});
+
+test('opening an already queued neighbor promotes one transfer into the reserved slot', async () => {
+  const h = harness();
+  for (let i = 0; i < 5; i++) h.manager.warm('block-' + i);
+  const neighbor = h.manager.warm('neighbor');
+  assert.equal(h.requests.length, 5);
+  const opened = h.manager.prepare('neighbor');
+  assert.equal(h.requests.length, 6);
+  await h.loaded('neighbor');
+  assert.equal(await opened.promise, true);
+  assert.equal(await neighbor, true);
+  assert.equal(h.requests.length, 6);
+  h.manager.dispose();
 });
 
 test('rapid neighbor warming deduplicates identical work and bounds obsolete requests', async () => {

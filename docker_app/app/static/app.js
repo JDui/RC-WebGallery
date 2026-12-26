@@ -209,9 +209,40 @@ function galleryApp(initialSettings = {}) {
     localStorage.setItem("livephoto_playback_mode", playbackMode);
   }
   // Keep native Window objects outside Alpine's reactive proxies.
-  let masonryObserver = null;
-  const masonryElements = new Set();
-  const galleryAppendIndexes = new WeakMap();
+  // A replacement (filter, delete, rollback) gets its own index. Appends extend
+  // it in place. Keep positions, not raw cards, so writes still go through Alpine.
+  const galleryIndexes = new WeakMap();
+  function indexGalleryFolder(index, item, offset) {
+    if (item?.__deleted_placeholder || !item?.folder_name) return;
+    const name = String(item.folder_name);
+    const existing = index.folders.get(name);
+    if (existing) {
+      (existing.more ??= []).push(offset);
+    } else {
+      index.folders.set(name, { position: index.names.length, offset });
+      index.names.push(name);
+    }
+  }
+  function galleryIndex(app, items) {
+    let index = galleryIndexes.get(items);
+    if (!index || index.length !== items.length) {
+      index = { length: items.length, keys: new Set(), names: [], folders: new Map() };
+      for (let offset = 0; offset < items.length; offset++) {
+        const item = items[offset];
+        const key = app.galleryItemKey(item);
+        if (key) index.keys.add(key);
+        indexGalleryFolder(index, item, offset);
+      }
+      galleryIndexes.set(items, index);
+    }
+    return index;
+  }
+  const monthLists = new WeakMap();
+  const recentBatchSize = 12;
+  const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+  const minuteFormat = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  });
   const subscriptionNameCollator = new Intl.Collator("zh-Hans-CN");
   const pendingSubscriptionUids = new Set();
   let detailResizeObserver = null;
@@ -219,6 +250,13 @@ function galleryApp(initialSettings = {}) {
   let detailFetchController = null;
   let videoFeedFetchController = null;
   const viewerSequenceCursors = new WeakMap();
+  const viewerDecodes = new WeakMap();
+  // Only keep recently displayed originals for the lifetime of this viewer.
+  const recentViewerOriginals = new Map();
+  const viewerHistoryByteLimit = 24 * 1024 * 1024;
+  const viewerHistoryPixelLimit = globalThis.navigator?.deviceMemory <= 4 || globalThis.window?.innerWidth <= 760
+    ? 8000000 : 28000000;
+  let activeViewerOriginal = null;
   const folderMutationQueues = new Map();
   const linkedWrites = Symbol("Immich trash writes");
   let linkedWriteGeneration = 0;
@@ -234,6 +272,9 @@ function galleryApp(initialSettings = {}) {
   let settingsGroupAnimation = null;
   let settingsGroupToken = 0;
   let galleryWindowShiftToken = 0;
+  let pendingGridResize = null;
+  let gridAtEnd = false;
+  let galleryRowGap = 0;
   const panelRequestTokens = {};
   const panelFetchControllers = new Map();
   const keyedIdleTasks = new Map();
@@ -282,7 +323,7 @@ function galleryApp(initialSettings = {}) {
     trackpadBackLayer: "",
     trackpadBackHintTimer: null,
     touchBackClickUntil: 0,
-    mediaContextMenu: { open: false, positioned: false, folderName: "", pairIndex: null, x: 12, y: 12 },
+    mediaContextMenu: { open: false, positioned: false, confirming: "", folderName: "", pairIndex: null, x: 12, y: 12 },
     category: "all",
     navItems: [
       { key: "all", label: "全部项目", short: "全", copy: "所有图片与动态内容" },
@@ -341,7 +382,10 @@ function galleryApp(initialSettings = {}) {
     galleryWindowShiftRaf: null,
     galleryWindowShiftLock: false,
     galleryWindowPageCount: 3,
-    galleryWindowMeasureRaf: null,
+    galleryBlockSize: 0,
+    galleryGridColumns: 0,
+    galleryGridWidth: 0,
+    galleryRowPitch: 0,
     galleryLoading: false,
     galleryFetching: false,
     galleryRandomSeed: /^[A-Za-z0-9_-]{1,128}$/.test(localStorage.getItem("gallery_random_seed") || "")
@@ -363,16 +407,10 @@ function galleryApp(initialSettings = {}) {
     galleryBatchTimer: null,
     galleryBatchQueue: [],
     gallerySkeletonCount: 0,
-    galleryCardQuality: {},
-    galleryQualityUpdateQueue: {},
-    galleryQualityUpdateRaf: null,
-    gallerySmallObserver: null,
-    galleryObservedCardElements: {},
     galleryLoadObserver: null,
     galleryLoadTimer: null,
     galleryScrollSettling: false,
     galleryScrollSettleTimer: null,
-    gallerySmallPromotionTimer: null,
     galleryColumnCache: null,
     galleryColumnCacheWidth: 0,
     galleryStageWidth: 0,
@@ -454,6 +492,7 @@ function galleryApp(initialSettings = {}) {
     duplicatePendingActions: {},
     duplicateIgnoreConfirmSignature: null,
     duplicateCleanupConfirmSignature: null,
+    duplicateTrashTarget: null,
     duplicateKeepSelections: {},
     duplicateKeepLabels: {},
     logs: [],
@@ -471,6 +510,7 @@ function galleryApp(initialSettings = {}) {
     xhsResetSteps: {},
     xhsNewSource: { name: "我的小红书点赞", owner_key: "", anchor_count: 3, initial_fetch_limit: 100, refresh_interval_minutes: 720, refresh_enabled: false },
     xhsCreateExpanded: false,
+    xhsRevokeConfirm: false,
     xhsNotes: {},
     xhsWorker: { state: 'NOT_CONFIGURED', owner_key: null },
     xhsAutomaticAvailable: false,
@@ -515,6 +555,8 @@ function galleryApp(initialSettings = {}) {
     siteRulesExpanded: false,
     siteLogsExpanded: false,
     siteLogsClearConfirm: false,
+    siteDeleteConfirmId: null,
+    subscriptionSubmitting: {},
     siteValidateConfirmId: null,
     siteValidateConfirmStep: 0,
     siteValidatePageDraftById: {},
@@ -659,8 +701,11 @@ function galleryApp(initialSettings = {}) {
     clearDataConfirmStep: 0,
     validateConfirmStep: 0,
     validateActionsRevealed: false,
+    validateContentSubmitting: false,
     rebuildIndexConfirmStep: 0,
+    rebuildIndexSubmitting: false,
     thumbnailRebuildConfirmLevel: null,
+    thumbnailRebuildSubmitting: false,
     immichCache: { enabled: initialSettings.immich_enabled === true, linked: initialSettings.immich_linked === true, trash_revision: "" },
     immichLinkConfirmed: false,
     immichProfile: { api: "", library: "", root: "/zzs", separate: false },
@@ -708,7 +753,9 @@ function galleryApp(initialSettings = {}) {
     themeResetConfirmStep: 0,
     fullReloadConfirmStep: 0,
     clearTaskLogsConfirmStep: 0,
+    taskLogsClearing: false,
     clearFilterLogsConfirmStep: 0,
+    filterLogsClearing: false,
     subscriptionReloadConfirmUid: null,
     subscriptionReloadConfirmStep: 0,
     subscriptionDeleteConfirmUid: null,
@@ -896,9 +943,8 @@ function galleryApp(initialSettings = {}) {
       this.layerMotionEngine()?.cancelAll?.();
       settingsGroupAnimation?.cancel();
       for (const record of [...cardLayoutAnimations.values()]) record.release();
-      for (const observer of [masonryObserver, detailResizeObserver, this.layoutResizeObserver,
-        this.gallerySmallObserver, this.galleryLoadObserver]) observer?.disconnect();
-      masonryElements.clear();
+      for (const observer of [detailResizeObserver, this.layoutResizeObserver,
+        this.galleryLoadObserver]) observer?.disconnect();
       for (const id of Object.keys(this.idleTaskHandles)) this.cancelIdleWork(id);
       for (const key of Object.keys(this)) {
         if (key.endsWith("Timer")) { window.clearTimeout(this[key]); this[key] = null; }
@@ -906,6 +952,18 @@ function galleryApp(initialSettings = {}) {
       }
       window.clearTimeout(this.deletedGalleryTimer);
       this.deletedGalleryTimer = null;
+    },
+
+    mountPanel(template) {
+      // Leave the shell in place for transitions, focus and navigation. Move
+      // the actual nodes once, preserving direct-child CSS and unsaved inputs.
+      const content = template.content;
+      if (!content.childElementCount) return;
+      const roots = Array.from(content.children);
+      window.Alpine.mutateDom(() => {
+        template.after(content);
+        for (const root of roots) window.Alpine.initTree(root);
+      });
     },
 
     async init() {
@@ -950,10 +1008,14 @@ function galleryApp(initialSettings = {}) {
       this.startPerformanceSampling();
       this.installMotionLifecycle();
       this.$watch("currentView", () => {
-        if (this.currentView !== "settings") this.discardImmichProfile();
-        this.immichLinkConfirmed = false;
-        this.immichCleanupPlan = null;
-        this.immichConfirmed = false;
+        if (this.currentView !== "settings") {
+          this.discardImmichProfile();
+          this.cancelSettingsConfirmations();
+        }
+        if (this.currentView !== "subscriptions") this.cancelSubscriptionConfirmations();
+        if (this.currentView !== "logs") this.cancelClearFilterLogs();
+        if (this.currentView !== "tasks") this.cancelTaskConfirmations();
+        if (this.currentView !== "trash") this.cancelRestoreTrash();
         this.cancelInactiveViewReads();
         this.scheduleQrStatusRefresh();
         this.scheduleDuplicateRefresh();
@@ -1090,7 +1152,7 @@ function galleryApp(initialSettings = {}) {
         window.clearTimeout(this.deferredGalleryRefreshTimer);
       }
       this.setInteracting(delay + 180);
-      this.gallerySkeletonCount = reset ? this.visibleGalleryBatchSize() : this.gallerySkeletonCount;
+      if (reset && !this.gallery.items.length) this.gallerySkeletonCount = this.visibleGalleryBatchSize();
       this.deferredGalleryRefreshTimer = window.setTimeout(() => {
         this.deferredGalleryRefreshTimer = null;
         this.refreshGallery(reset).catch(() => {});
@@ -1103,9 +1165,9 @@ function galleryApp(initialSettings = {}) {
         this.deferredGalleryRefreshTimer = null;
       }
       if (reset) {
-        // 不再预先清空 items 与 galleryCardQuality：数据未变时旧卡片原地保留、零重绘；
+        // 不再预先清空 items，数据未变时旧卡片原地保留、零重绘；
         // 数据变化时由 applyGalleryPagePayload 一次性替换。先清空只会让所有卡片
-        // 销毁重建，入场动画、渐进图淡入与质量预热整体重放（切页闪烁的来源）。
+        // 销毁重建，并重新加载已显示的封面。
         this.galleryEstimatedPageHeight = 980;
         this.gallery = {
           ...this.gallery,
@@ -1139,7 +1201,9 @@ function galleryApp(initialSettings = {}) {
       this.headerScrollRaf = window.requestAnimationFrame(() => {
         this.headerScrollRaf = null;
         this.updateHeaderState(this.lastScrollTop);
-        this.scheduleGalleryWindowShift();
+        if (!this.galleryWindowShiftRaf && this.galleryWindowCanShift()) {
+          this.shiftGalleryWindowIfNeeded();
+        }
         this.handleScroll();
       });
     },
@@ -1158,24 +1222,91 @@ function galleryApp(initialSettings = {}) {
     },
 
     recalculateGalleryExposure() {
-      this.promoteVisibleGallerySmall();
       this.scheduleGalleryWindowShift();
       this.handleScroll();
     },
 
     galleryWindowPageSize() {
-      return Math.max(1, Number(this.gallery.page_size || 36));
+      return this.galleryBlockSize || Math.max(1, Number(this.gallery.page_size || 36));
+    },
+
+    updateGalleryBlockSize() {
+      // Fetch pages independently of the viewport. Only mount complete rows,
+      // including one above and two below the visible area.
+      const columns = this.resolveGalleryColumns();
+      const width = this.$refs?.galleryPage?.clientWidth || this.galleryStageWidth || window.innerWidth || 1280;
+      const estimatedPitch = Math.max(1, (width / columns - 24) * 1.25 + 84);
+      const rows = Math.max(1, Math.ceil((window.innerHeight || 720) / estimatedPitch));
+      const size = columns * rows;
+      if (this.galleryBlockSize === size && this.galleryGridColumns === columns && this.galleryGridWidth === width) return;
+      // Anchor to the same item and fractional row under the toolbar, even
+      // if multiple resize notifications arrive before Alpine flushes.
+      const items = this.gallery.items;
+      const count = items.length;
+      const grid = this.$refs?.galleryPage;
+      const prior = pendingGridResize?.items === items ? pendingGridResize : null;
+      const offset = this.galleryRowPitch ? (window.scrollY || 0) / this.galleryRowPitch : 0;
+      // When the reference line falls in the gap, keep the next photo.
+      const visibleRow = this.galleryRowPitch ? Math.floor(offset + galleryRowGap / this.galleryRowPitch) : 0;
+      const anchor = prior || (grid && count && this.galleryGridColumns && offset > 0
+        && this.bodyLockTop === null && this.currentView === "gallery"
+        ? { index: Math.min(count - 1, visibleRow * this.galleryGridColumns),
+            fraction: Math.max(0, offset - visibleRow), atEnd: gridAtEnd } : null);
+      const resize = anchor ? { ...anchor, items } : null;
+      pendingGridResize = resize;
+      this.galleryGridColumns = columns;
+      this.galleryGridWidth = width;
+      this.galleryBlockSize = size;
+      this.galleryRowPitch = estimatedPitch;
+      if (!count) return;
+      const row = resize ? Math.floor(resize.index / columns) : 0;
+      const start = resize ? Math.max(0, row - 1) : Math.floor(this.galleryRenderStart / columns);
+      const last = Math.max(0, Math.ceil((count - this.galleryWindowSize()) / columns));
+      this.galleryRenderStart = (resize?.atEnd ? last : Math.min(start, last)) * columns;
+      this.galleryRenderEnd = Math.min(count, this.galleryRenderStart + this.galleryWindowSize());
+      this.$nextTick(() => {
+        if (resize !== pendingGridResize) return;
+        this.measureGalleryWindow();
+        if (!resize) return this.scheduleGalleryWindowShift();
+        // Let spacer bindings use the measured pitch before the browser
+        // clamps scrollTop against the new document height.
+        queueMicrotask(() => {
+          if (resize !== pendingGridResize) return;
+          pendingGridResize = null;
+          if (this.gallery.items !== items || this.currentView !== "gallery"
+              || this.bodyLockTop !== null || !grid.isConnected) return;
+          const top = resize.atEnd ? document.documentElement.scrollHeight : (row + resize.fraction) * this.galleryRowPitch;
+          window.scrollTo({top, behavior: "instant"});
+          this.scheduleGalleryWindowShift();
+        });
+      });
     },
 
     galleryWindowSize() {
-      return this.galleryWindowPageSize() * this.galleryWindowPageCount;
+      return this.galleryGridColumns && this.galleryBlockSize
+        ? this.galleryBlockSize + 3 * this.galleryGridColumns
+        : this.galleryWindowPageSize() * this.galleryWindowPageCount;
+    },
+
+    galleryWindowCanShift() {
+      // A resize can make the entire result fit while a top spacer is still present.
+      return this.galleryRenderStart > 0 || this.gallery.items.length > this.galleryWindowSize();
     },
 
     galleryWindowItems() {
       const items = this.gallery.items || [];
-      const start = Math.max(0, Math.min(this.galleryRenderStart || 0, Math.max(0, items.length - 1)));
-      const end = Math.min(items.length, Math.max(start, this.galleryRenderEnd || this.galleryWindowSize()));
-      return items.slice(start, end);
+      let start = Math.max(0, this.galleryRenderStart || 0);
+      if (start && !items[start]) start = Math.max(0, items.length - 1);
+      const end = this.galleryRenderEnd || this.galleryWindowSize();
+      // Array.slice reads length, subscribing Alpine's whole keyed list to
+      // every offscreen append. Track only the slots in the render window.
+      const visible = [];
+      for (let i = start; i < end; i++) {
+        const item = items[i];
+        if (!item) break;
+        visible.push(item);
+      }
+      return visible;
     },
 
     galleryVirtualSpacerStyle(position) {
@@ -1183,6 +1314,12 @@ function galleryApp(initialSettings = {}) {
       const pageSize = this.galleryWindowPageSize();
       const start = Math.max(0, this.galleryRenderStart || 0);
       const end = Math.min(items.length, Math.max(start, this.galleryRenderEnd || this.galleryWindowSize()));
+      const columns = this.galleryGridColumns;
+      if (columns && this.galleryRowPitch) {
+        const rows = position === "top" ? start / columns
+          : Math.ceil(items.length / columns) - Math.ceil(end / columns);
+        return rows > 0 ? `height: ${rows * this.galleryRowPitch}px;` : "display: none;";
+      }
       const pagesBefore = start / pageSize;
       const pagesAfter = Math.max(0, items.length - end) / pageSize;
       const estimate = Math.max(320, this.galleryEstimatedPageHeight || 980);
@@ -1190,41 +1327,34 @@ function galleryApp(initialSettings = {}) {
       return height > 0 ? `height: ${Math.round(height)}px;` : "display: none;";
     },
 
-    galleryWindowAnchor() {
-      const element = document.querySelector(".gallery-item-card[data-gallery-key]");
-      if (!element) {
-        return null;
-      }
-      return {
-        key: element.getAttribute("data-gallery-key"),
-        top: element.getBoundingClientRect().top,
-      };
-    },
-
     measureGalleryWindow() {
-      const element = document.querySelector(".gallery-page");
+      const element = this.$refs?.galleryPage || document.querySelector(".gallery-page");
       if (!element) {
         return;
       }
-      const renderedCount = this.galleryWindowItems().length;
+      const end = this.galleryRenderEnd || this.galleryWindowSize();
+      const renderedCount = Math.min(end, this.gallery.items.length) - this.galleryRenderStart;
       const pageSize = this.galleryWindowPageSize();
-      const pageCount = Math.max(1, Math.ceil(renderedCount / pageSize));
+      const columns = this.galleryGridColumns;
+      if (columns && renderedCount > 0 && element === this.$refs?.galleryPage) {
+        // The grid itself never animates. One read gives the row height even
+        // while individual cards are entering, hovered or still decoding.
+        const height = element.getBoundingClientRect().height;
+        if (!height) return;
+        const gap = parseFloat(window.getComputedStyle(element).rowGap) || 0;
+        galleryRowGap = gap;
+        this.galleryRowPitch = (height + gap) / Math.ceil(renderedCount / columns);
+        return;
+      }
+      const pageCount = Math.max(1, renderedCount / pageSize);
       const height = Number(element.getBoundingClientRect().height || 0) / pageCount;
       if (Number.isFinite(height) && height > 160) {
         this.galleryEstimatedPageHeight = Math.round(Math.max(320, Math.min(20000, height)));
       }
     },
 
-    pruneGalleryWindowCaches() {
-      const keys = new Set(this.galleryWindowItems().map((item) => this.galleryItemKey(item)).filter(Boolean));
-      this.galleryCardQuality = Object.fromEntries(Object.entries(this.galleryCardQuality || {})
-        .filter(([key], index, entries) => keys.has(key) || index >= entries.length - 512));
-      this.galleryQualityUpdateQueue = Object.fromEntries(Object.entries(this.galleryQualityUpdateQueue || {})
-        .filter(([key]) => keys.has(key)));
-    },
-
     scheduleGalleryWindowShift() {
-      if (this.galleryWindowShiftRaf || this.galleryWindowShiftLock || (this.gallery.items || []).length <= this.galleryWindowSize()) {
+      if (this.galleryWindowShiftRaf || this.galleryWindowShiftLock || !this.galleryWindowCanShift()) {
         return;
       }
       this.galleryWindowShiftRaf = window.requestAnimationFrame(() => {
@@ -1236,7 +1366,7 @@ function galleryApp(initialSettings = {}) {
     shiftGalleryWindowIfNeeded() {
       const canAnchor = () => this.currentView === "gallery" && this.bodyLockTop === null
         && !this.topOverlayLayer() && !this.sidebarDrawerOpen;
-      if (this.galleryWindowShiftLock || !canAnchor()) {
+      if (pendingGridResize || this.galleryWindowShiftLock || !canAnchor()) {
         return;
       }
       const items = this.gallery.items || [];
@@ -1244,12 +1374,31 @@ function galleryApp(initialSettings = {}) {
       const windowSize = this.galleryWindowSize();
       const start = Math.max(0, this.galleryRenderStart || 0);
       const end = Math.min(items.length, Math.max(start, this.galleryRenderEnd || windowSize));
-      const cards = Array.from(document.querySelectorAll(".gallery-item-card[data-gallery-key]"));
-      if (!cards.length) {
+      const grid = this.$refs?.galleryPage;
+      const columns = this.galleryGridColumns;
+      const pitch = this.galleryRowPitch;
+      if (grid && columns && pitch) {
+        // Capture bottom pinning before a breakpoint can shrink the document
+        // and cause the browser to clamp scrollY to a temporary height.
+        gridAtEnd = (window.scrollY || 0) > 0 &&
+          window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+        const offset = start / columns * pitch - grid.getBoundingClientRect().top;
+        const firstRow = Math.max(0, Math.floor(offset / pitch) - 1);
+        const lastStart = Math.max(0, Math.ceil((items.length - windowSize) / columns));
+        const nextStart = Math.min(firstRow, lastStart) * columns;
+        const nextEnd = Math.min(items.length, nextStart + windowSize);
+        if (nextStart === start && nextEnd === end) return;
+        // Both spacers and the keyed rows are committed in one Alpine flush.
+        // No per-card reads, scrollBy correction or nested ticks during scroll.
+        this.galleryRenderStart = nextStart;
+        this.galleryRenderEnd = nextEnd;
         return;
       }
-      const first = cards[0].getBoundingClientRect();
-      const last = cards[cards.length - 1].getBoundingClientRect();
+      const cards = grid ? null : document.querySelectorAll(".gallery-item-card[data-gallery-key]");
+      if (!grid && !cards.length) return;
+      const first = (grid || cards[0]).getBoundingClientRect();
+      const last = grid ? first : cards[cards.length - 1].getBoundingClientRect();
+      const maxStart = Math.max(0, Math.ceil((items.length - windowSize) / pageSize) * pageSize);
       const preload = this.galleryPreloadDistance();
       let nextStart = start;
       let direction = "";
@@ -1258,14 +1407,17 @@ function galleryApp(initialSettings = {}) {
       if (atTop && start > 0) {
         nextStart = 0;
         direction = "previous";
+      } else if (start > maxStart) {
+        nextStart = maxStart;
+        direction = "previous";
       } else if (viewportMissesWindow) {
         const virtual = document.querySelector(".gallery-virtual-page");
         const offset = virtual ? Math.max(0, -virtual.getBoundingClientRect().top) : 0;
         const targetPage = Math.floor(offset / Math.max(320, this.galleryEstimatedPageHeight));
-        nextStart = Math.min(Math.max(0, (targetPage - 1) * pageSize), Math.max(0, items.length - windowSize));
+        nextStart = Math.min(Math.max(0, (targetPage - 1) * pageSize), maxStart);
         direction = nextStart > start ? "next" : "previous";
       } else if (this.scrollDirection === "down" && end < items.length && last.bottom <= window.innerHeight + preload) {
-        nextStart = Math.min(start + pageSize, Math.max(0, items.length - windowSize));
+        nextStart = Math.min(start + pageSize, maxStart);
         direction = "next";
       } else if (this.scrollDirection === "up" && start > 0 && first.top >= -preload) {
         nextStart = Math.max(0, start - pageSize);
@@ -1294,7 +1446,7 @@ function galleryApp(initialSettings = {}) {
       this.galleryWindowShiftLock = true;
       // Freeze the measured distance above the window. Scaling it by the
       // newest page average causes increasingly large jumps deep in the feed.
-      const spacer = this.narrowViewport ? document.querySelector("[data-gallery-virtual-top]") : null;
+      const spacer = document.querySelector("[data-gallery-virtual-top]");
       const priorHeight = spacer?.getBoundingClientRect().height || 0;
       if (spacer) {
         this.galleryTopPixels = nextStart === 0 ? 0 : Math.max(0, viewportMissesWindow
@@ -1303,13 +1455,12 @@ function galleryApp(initialSettings = {}) {
       }
       this.galleryRenderStart = nextStart;
       this.galleryRenderEnd = nextEnd;
-      this.pruneGalleryWindowCaches();
       this.$nextTick(() => {
         if (!current()) { release(); return; }
-        this.observeGalleryCards();
         if (spacer && nextStart && anchorTop !== null && anchorElement.isConnected) {
           const distance = (window.scrollY || 0) - scrollTop;
-          this.galleryTopPixels = Math.max(0, this.galleryTopPixels + anchorElement.getBoundingClientRect().top - anchorTop + distance);
+          const drift = anchorElement.getBoundingClientRect().top - anchorTop + distance;
+          this.galleryTopPixels = Math.max(0, this.galleryTopPixels - drift);
         }
         this.measureGalleryWindow();
         this.observeGalleryLoadSentinel();
@@ -1318,16 +1469,17 @@ function galleryApp(initialSettings = {}) {
         this.$nextTick().then(() => {
           if (!current()) { release(); return; }
           const unchangedScroll = Math.abs((window.scrollY || window.pageYOffset || 0) - scrollTop) <= 1;
-          const nextAnchor = unchangedScroll && anchorKey
+          const nextAnchor = unchangedScroll && anchorKey && (!spacer || !nextStart)
             ? document.querySelector(`[data-gallery-key="${this.cssEscape(anchorKey)}"]`)
             : null;
-          if (!spacer && nextAnchor && anchorTop !== null) {
+          if (nextAnchor && anchorTop !== null) {
             const delta = nextAnchor.getBoundingClientRect().top - anchorTop;
             if (Math.abs(delta) > 1) {
               window.scrollBy({ top: delta, left: 0, behavior: "instant" });
             }
           }
-          window.setTimeout(release, 80);
+          release();
+          if (!unchangedScroll) this.scheduleGalleryWindowShift();
         }, release);
       });
     },
@@ -1367,9 +1519,10 @@ function galleryApp(initialSettings = {}) {
       this.galleryColumnCache = null;
       this.detailColumnCache = null;
       this.galleryStageWidth = this.$refs?.galleryStage?.clientWidth || window.innerWidth;
+      this.updateGalleryBlockSize();
       this.$nextTick(() => {
         this.galleryStageWidth = this.$refs?.galleryStage?.clientWidth || window.innerWidth;
-        this.observeGalleryCards();
+        this.updateGalleryBlockSize();
         this.observeGalleryLoadSentinel();
         this.scheduleFixedLayoutMetrics();
         this.refreshDetailTextOverflow();
@@ -1391,9 +1544,12 @@ function galleryApp(initialSettings = {}) {
     },
 
     currentFullscreenElement() {
-      return document.fullscreenElement || document.webkitFullscreenElement
-        || (webkitFullscreenVideo?.webkitDisplayingFullscreen ? webkitFullscreenVideo : null)
-        || (this.currentVideoNotePlayer()?.webkitDisplayingFullscreen ? this.currentVideoNotePlayer() : null);
+      const active = document.fullscreenElement || document.webkitFullscreenElement;
+      if (active) return active;
+      if (webkitFullscreenVideo?.webkitDisplayingFullscreen) return webkitFullscreenVideo;
+      if (!this.videoNote.open && !this.videoNoteClosing) return null;
+      const player = this.currentVideoNotePlayer();
+      return player?.webkitDisplayingFullscreen ? player : null;
     },
 
     exitCurrentFullscreen() {
@@ -1508,7 +1664,21 @@ function galleryApp(initialSettings = {}) {
         this.cancelVideoFeedGesture();
         this.releaseVideoFeedTouchContact();
       });
-      this.listenLifecycle(document, "wheel", event => this.compactTrackpadWheel(event), { capture: true, passive: false });
+      // Normal desktop browsing has no back/pull gesture to intercept. A
+      // non-passive root listener would make every wheel tick wait for JS.
+      const wheel = event => this.compactTrackpadWheel(event);
+      let listening = false;
+      const syncWheel = () => {
+        const needed = this.compactViewport || this.narrowViewport || this.sidebarCollapsed
+          || this.bodyLockTop !== null || this.mediaContextMenu.open;
+        if (appDestroyed || needed === listening) return;
+        listening = needed;
+        if (needed) document.addEventListener("wheel", wheel, { capture: true, passive: false });
+        else document.removeEventListener("wheel", wheel, true);
+      };
+      syncWheel();
+      this.$watch?.("compactViewport || narrowViewport || sidebarCollapsed || bodyLockTop !== null || mediaContextMenu.open", syncWheel);
+      lifecycleCleanups.push(() => { if (listening) document.removeEventListener?.("wheel", wheel, true); });
       this.listenLifecycle(document, "touchstart", event => this.startRandomPull(event), { capture: true, passive: true });
       this.listenLifecycle(document, "touchmove", event => this.moveRandomPull(event), { capture: true, passive: false });
       this.listenLifecycle(document, "touchend", event => this.endRandomPull(event), { capture: true, passive: false });
@@ -1859,7 +2029,9 @@ function galleryApp(initialSettings = {}) {
       this.touchBackClickUntil = Date.now() + 800;
       mediaMenuAnchor = element;
       const rect = element.getBoundingClientRect();
-      this.mediaContextMenu = { open: true, positioned: false, folderName: element.dataset.mediaMenuFolder,
+      this.cancelDeleteViewerPair();
+      this.cancelTrashCurrentFolder();
+      this.mediaContextMenu = { open: true, positioned: false, confirming: "", folderName: element.dataset.mediaMenuFolder,
         pairIndex: Number(element.dataset.mediaMenuPair) || null,
         x: Number.isFinite(x) ? x : rect.left + 16,
         y: Number.isFinite(y) ? y : rect.top + 16 };
@@ -1903,23 +2075,63 @@ function galleryApp(initialSettings = {}) {
       this.cancelMediaLongPress();
       this.mediaContextMenu.open = false;
       this.mediaContextMenu.positioned = false;
+      this.mediaContextMenu.confirming = "";
       mediaMenuAnchor = null;
     },
 
+    cancelMediaContextDelete() {
+      if (!this.mediaContextMenu.confirming) return this.closeMediaContextMenu();
+      this.mediaContextMenu.confirming = "";
+      this.$refs.mediaContextDelete?.focus({ preventScroll: true });
+    },
+
+    mediaContextFolder() {
+      const name = this.mediaContextMenu.folderName;
+      if (mediaMenuAnchor?.matches?.(".recent-update-card")) {
+        for (const group of this.recentUpdates.groups || []) {
+          const item = group.items?.find(card => card.folder_name === name);
+          if (item) return item;
+        }
+        return null;
+      }
+      if (this.videoNote.open && this.videoNote.folder?.folder_name === name) return this.videoNote.folder;
+      if (this.detail.open && this.detail.folder?.folder_name === name) return this.detail.folder;
+      return this.galleryFolderCard(name);
+    },
+
+    mediaContextDeleteLabel() {
+      const { open, folderName, pairIndex } = this.mediaContextMenu;
+      if (!open) return "";
+      if (!pairIndex) return this.folderTrashLabel(this.mediaContextFolder());
+      return this.linkedForFolder(folderName) ? "这组图片移入 Immich 回收站" : "永久删除这组图片";
+    },
+
     chooseMediaContextDelete() {
-      const { folderName, pairIndex } = this.mediaContextMenu;
+      const menu = this.mediaContextMenu;
+      const { folderName, pairIndex } = menu;
       const element = mediaMenuAnchor;
-      this.closeMediaContextMenu();
       // A virtualized card may have disappeared or been reused while the menu was open.
-      if (!element?.isConnected || element.dataset.mediaMenuFolder !== folderName
-          || (Number(element.dataset.mediaMenuPair) || null) !== pairIndex) return;
-      if (pairIndex) this.askDeletePair(folderName, pairIndex);
-      else this.askTrashFolder(folderName);
-      this.$nextTick(() => {
-        const confirmation = element.querySelector(pairIndex ? ".mini-confirm-button" : ".detail-trash-confirm button, .card-trash-zone .mini-confirm-button, [data-testid='video-delete-confirm']");
-        confirmation?.scrollIntoView({ block: "nearest", inline: "nearest" });
-        confirmation?.focus({ preventScroll: true });
-      });
+      if (!menu.open || !element?.isConnected || element.dataset.mediaMenuFolder !== folderName
+          || (Number(element.dataset.mediaMenuPair) || null) !== pairIndex) return this.closeMediaContextMenu();
+      const card = this.mediaContextFolder();
+      if (!card || card.archive_state === "archiving" || this.deletedFolders[folderName]
+          || (this.videoNote.open && (this.videoNote.loading || this.videoFeed.busy || this.videoFeedAnimating))) {
+        return this.closeMediaContextMenu();
+      }
+      // Confirm in the open menu. Only arm the underlying mutation after the
+      // second tap, and require a fresh confirmation if the destination changed.
+      const action = this.mediaContextDeleteLabel();
+      if (menu.confirming !== action) {
+        menu.confirming = action;
+        return;
+      }
+      this.closeMediaContextMenu();
+      if (pairIndex) {
+        this.askDeletePair(folderName, pairIndex);
+        return this.confirmDeletePair(folderName, pairIndex);
+      }
+      this.askTrashFolder(folderName);
+      return this.trashFolderCard(folderName, card);
     },
 
     layerMotionEngine() {
@@ -1941,16 +2153,17 @@ function galleryApp(initialSettings = {}) {
     visibleMotionSource(selector, matches, preferred = null) {
       const width = window.innerWidth || document.documentElement?.clientWidth || 0;
       const height = window.innerHeight || document.documentElement?.clientHeight || 0;
-      const elements = [...(document.querySelectorAll?.(selector) || [])];
-      if (preferred) elements.unshift(preferred);
-      for (const element of elements) {
-        if (!matches(element) || element.isConnected === false) continue;
+      const visible = element => {
+        if (!matches(element) || element.isConnected === false) return false;
         const rect = element.getBoundingClientRect?.();
         if (!rect || rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0
-            || (width && rect.left >= width) || (height && rect.top >= height)) continue;
+            || (width && rect.left >= width) || (height && rect.top >= height)) return false;
         const style = window.getComputedStyle?.(element);
-        if (style?.visibility === "hidden" || style?.display === "none") continue;
-        return element;
+        return style?.visibility !== "hidden" && style?.display !== "none";
+      };
+      if (preferred && visible(preferred)) return preferred;
+      for (const element of document.querySelectorAll?.(selector) || []) {
+        if (element !== preferred && visible(element)) return element;
       }
       return null;
     },
@@ -2099,6 +2312,8 @@ function galleryApp(initialSettings = {}) {
     },
 
     resetGalleryWindowToTop() {
+      gridAtEnd = false;
+      pendingGridResize = null;
       const token = ++galleryWindowShiftToken;
       this.galleryWindowShiftLock = false;
       if (this.galleryWindowShiftRaf) {
@@ -2115,10 +2330,8 @@ function galleryApp(initialSettings = {}) {
       this.galleryTopPixels = null;
       this.galleryRenderStart = 0;
       this.galleryRenderEnd = nextEnd;
-      this.pruneGalleryWindowCaches();
       this.$nextTick(() => {
         if (token !== galleryWindowShiftToken || this.currentView !== "gallery") return;
-        this.observeGalleryCards();
         this.observeGalleryLoadSentinel();
       });
     },
@@ -2206,6 +2419,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     cancelInactiveViewReads() {
+      if (this.currentView !== "duplicates") this.cancelDuplicateConfirmations();
       if (this.currentView !== "gallery") this.cancelGalleryRead();
       if (this.currentView !== "recent-updates") this.cancelRecentUpdatesRead();
       if (this.currentView !== "settings") {
@@ -2329,6 +2543,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     handleKeydown(event) {
+      // Holding Enter must not advance through multiple steps on a persistent button.
+      if (event.repeat && event.key === "Enter" && event.target?.closest?.("button")) {
+        event.preventDefault();
+        return;
+      }
       if (this.handleSpaceBack(event)) return;
       this.trapModalTab(event);
       if (event.key === "Escape") {
@@ -2347,23 +2566,33 @@ function galleryApp(initialSettings = {}) {
       }
       if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) event.preventDefault();
-      if (event.key === "ArrowUp") this.showPreviousPair();
-      if (event.key === "ArrowDown") this.showNextPair();
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        // Coalesce key auto-repeat only. Distinct clicks and key presses are
+        // deliberate navigation and should supersede even a very recent frame.
+        const now = Date.now();
+        if (event.repeat && now < this.viewerNavigationLockedUntil) return;
+        this.viewerNavigationLockedUntil = now + 80;
+        if (event.key === "ArrowUp") this.showPreviousPair(); else this.showNextPair();
+      }
       if (event.key === "ArrowRight" && !event.repeat) this.closeViewer();
       if (event.key === "ArrowLeft") this.revealViewerToolbar();
     },
 
     handleEscape() {
-      if (this.pendingTrashFolder && !this.mediaContextMenu.open) {
+      if (this.mediaContextMenu.open) {
+        this.cancelMediaContextDelete();
+        return;
+      }
+      if (this.deletePairConfirmStep) {
+        this.cancelDeleteViewerPair();
+        return;
+      }
+      if (this.pendingTrashFolder) {
         this.cancelTrashCurrentFolder();
         return;
       }
       if (this.currentFullscreenElement()) {
         this.exitCurrentFullscreen();
-        return;
-      }
-      if (this.mediaContextMenu.open) {
-        this.closeMediaContextMenu();
         return;
       }
       if (this.viewer.open || this.viewerPendingEntry) {
@@ -2384,14 +2613,6 @@ function galleryApp(initialSettings = {}) {
         this.resetXhsIconsConfirmStep = 0;
         return;
       }
-      if (this.duplicateCleanupConfirmSignature) {
-        this.duplicateCleanupConfirmSignature = null;
-        return;
-      }
-      if (this.duplicateIgnoreConfirmSignature) {
-        this.duplicateIgnoreConfirmSignature = null;
-        return;
-      }
       if (this.taskInspector.open) {
         this.closeTaskInspector();
         return;
@@ -2404,6 +2625,16 @@ function galleryApp(initialSettings = {}) {
         this.closeSidebarDrawer();
         return;
       }
+      if (this.duplicateTrashTarget || this.duplicateCleanupConfirmSignature || this.duplicateIgnoreConfirmSignature
+          || Object.keys(this.duplicateKeepSelections).length) {
+        this.cancelDuplicateConfirmations();
+        return;
+      }
+      if (this.currentView === "subscriptions") this.cancelSubscriptionConfirmations();
+      if (this.currentView === "settings") this.cancelSettingsConfirmations();
+      if (this.currentView === "logs") this.cancelClearFilterLogs();
+      if (this.currentView === "tasks") this.cancelTaskConfirmations();
+      if (this.currentView === "trash") this.cancelRestoreTrash();
       this.closeToast();
     },
 
@@ -2549,12 +2780,7 @@ function galleryApp(initialSettings = {}) {
     displayDate(value, dateOnly = false) {
       const date = this.parseDateValue(value);
       if (!date) return "暂无记录";
-      const options = { year: "numeric", month: "2-digit", day: "2-digit" };
-      if (!dateOnly && !/00:00:00(?:[+Z]|$)/.test(String(value))) {
-        options.hour = "2-digit";
-        options.minute = "2-digit";
-      }
-      return new Intl.DateTimeFormat("zh-CN", options).format(date);
+      return (dateOnly || /00:00:00(?:[+Z]|$)/.test(String(value)) ? dayFormat : minuteFormat).format(date);
     },
 
     futureDate(value) {
@@ -2576,7 +2802,8 @@ function galleryApp(initialSettings = {}) {
 
     viewerPositionText() {
       const sequence = this.resolvedViewerSequence();
-      const index = sequence.findIndex(entry => this.viewerEntryKey(entry) === this.currentViewerEntryKey());
+      // The displayed frame may still be the previous one during a swipe.
+      const index = this.viewerSequenceIndexForKey(this.currentViewerEntryKey(), sequence);
       return `${Math.max(0, index) + 1} / ${sequence.length}`;
     },
 
@@ -2832,7 +3059,7 @@ function galleryApp(initialSettings = {}) {
       if (!this.immichCache?.linked || !name) return false;
       const card = [this.detail.folder, this.viewer.folder, this.videoNote?.folder,
         this.detailCache[name]?.folder].find(item => item?.folder_name === name)
-        || this.gallery.items?.find(item => item.folder_name === name && !item.__deleted_placeholder);
+        || this.galleryFolderCard(name);
       return !card?.waiting;
     },
 
@@ -2892,7 +3119,6 @@ function galleryApp(initialSettings = {}) {
         restored += 1;
       });
       this.gallery = { ...this.gallery, items, total: Number(this.gallery.total || 0) + restored };
-      this.$nextTick(() => this.observeGalleryCards());
     },
 
     restoreDeletedDetailPair(payload, pair, delta) {
@@ -2926,7 +3152,10 @@ function galleryApp(initialSettings = {}) {
       if (typeof ResizeObserver === "function") {
         this.layoutResizeObserver = new ResizeObserver(() => {
           const width = this.$refs.galleryStage?.clientWidth || 0;
-          if (width > 0 && width !== this.galleryStageWidth) this.galleryStageWidth = width;
+          if (width > 0 && width !== this.galleryStageWidth) {
+            this.galleryStageWidth = width;
+            this.updateGalleryBlockSize();
+          }
           this.scheduleFixedLayoutMetrics();
           this.scheduleRecentUpdatesMeasure();
         });
@@ -2955,13 +3184,13 @@ function galleryApp(initialSettings = {}) {
     updateFixedLayoutMetrics() {
       const root = document.documentElement;
       const header = this.$refs.topbar;
-      if (header) {
-        const top = Number.parseFloat(getComputedStyle(header).top) || 0;
-        this.setRootStyleVar('--page-toolbar-top', `${Math.ceil(header.getBoundingClientRect().height + top + 6)}px`);
-      }
       const pinned = window.matchMedia("(min-width: 1101px) and (min-aspect-ratio: 11/10)").matches;
       if (!pinned) {
         root.classList.remove("layout-pinned");
+        if (header) {
+          const top = Number.parseFloat(getComputedStyle(header).top) || 0;
+          this.setRootStyleVar('--page-toolbar-top', `${Math.ceil(header.getBoundingClientRect().height + top + 6)}px`);
+        }
         this.layoutTopbarReserve = 0;
         [
           "--layout-sidebar-left",
@@ -3007,6 +3236,7 @@ function galleryApp(initialSettings = {}) {
         ? workspaceRect.left : insetLeft + sidebarWidth + columnGap;
       const topbarWidth = Math.max(0, workspaceRect.width
         || shellRect.left + shellRect.width - insetRight - topbarLeft);
+      const topbarHeight = Math.ceil(topbar.getBoundingClientRect().height || 0);
 
       this.setRootStyleVar("--layout-sidebar-left", `${insetLeft}px`);
       this.setRootStyleVar("--layout-sidebar-top", `${insetTop}px`);
@@ -3017,7 +3247,6 @@ function galleryApp(initialSettings = {}) {
       this.setRootStyleVar("--layout-topbar-width", `${topbarWidth}px`);
       root.classList.add("layout-pinned");
 
-      const topbarHeight = Math.ceil(topbar.getBoundingClientRect().height || 0);
       this.setRootStyleVar("--page-toolbar-top", `${insetTop + topbarHeight + 6}px`);
       const measuredReserve = Math.max(44, topbarHeight + 10);
       const reserve = this.headerCompact && this.layoutTopbarReserve
@@ -3089,14 +3318,15 @@ function galleryApp(initialSettings = {}) {
 
     detailWindowItems() {
       const pairs = this.detail.pairs || [];
-      const size = this.detailWindowSize();
+      if (pairs.length <= this.detailWindowRowCount) return pairs;
       const start = Math.max(0, Math.min(this.detailRenderStart || 0, Math.max(0, pairs.length - 1)));
-      const end = Math.min(pairs.length, Math.max(start, this.detailRenderEnd || start + size));
+      const end = Math.min(pairs.length, Math.max(start, this.detailRenderEnd || start + this.detailWindowSize()));
       return pairs.slice(start, end);
     },
 
     detailVirtualSpacerStyle(position) {
       const pairs = this.detail.pairs || [];
+      if (pairs.length <= this.detailWindowRowCount) return "display: none;";
       const columns = Math.max(1, this.resolveDetailColumns());
       const start = Math.max(0, this.detailRenderStart || 0);
       const end = Math.min(pairs.length, Math.max(start, this.detailRenderEnd || start + this.detailWindowSize()));
@@ -3120,7 +3350,10 @@ function galleryApp(initialSettings = {}) {
 
     resetDetailWindow() {
       this.detailRenderStart = 0;
-      this.detailRenderEnd = Math.min((this.detail.pairs || []).length, this.detailWindowSize());
+      // Small posts fit even with a single column. Avoid measuring a drawer
+      // that has not opened yet while the background page is being locked.
+      const count = this.detail.pairs?.length || 0;
+      this.detailRenderEnd = count <= this.detailWindowRowCount ? count : Math.min(count, this.detailWindowSize());
       this.detailEstimatedRowHeight = 270;
       this.detailGridGap = 14;
       this.detailWindowShiftLock = false;
@@ -3180,15 +3413,13 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       const shell = this.$refs?.detailShell || document.querySelector(".detail-shell");
-      const cards = Array.from(document.querySelectorAll(".detail-card[data-detail-key]"));
-      if (!shell || !cards.length) {
-        return;
-      }
       const pairs = this.detail.pairs || [];
+      if (!shell || !pairs.length) return;
       const columns = Math.max(1, this.resolveDetailColumns());
       const size = this.detailWindowSize();
       const start = Math.max(0, this.detailRenderStart || 0);
       const end = Math.min(pairs.length, Math.max(start, this.detailRenderEnd || start + size));
+      if (!start && end === pairs.length && pairs.length <= size) return;
       const shellRect = shell.getBoundingClientRect();
       const grid = this.$refs?.detailGrid || document.querySelector(".detail-grid");
       if (!grid) return;
@@ -3224,76 +3455,12 @@ function galleryApp(initialSettings = {}) {
       return `background-image: url("${value.replace(/["\\\n\r]/g, "\\$&")}");`;
     },
 
-    galleryQualityFor(item) {
-      const key = this.galleryItemKey(item);
-      return key && this.galleryCardQuality[key] === "small" ? "small" : "pending";
-    },
-
-    galleryQualityRank(quality) {
-      return { pending: 0, small: 1, thumb: 2 }[quality] ?? 0;
-    },
-
-    promoteGalleryQuality(key, quality) {
-      if (!key) {
-        return;
-      }
-      const current = this.galleryQualityUpdateQueue[key] || this.galleryCardQuality[key] || "pending";
-      if (this.galleryQualityRank(current) >= this.galleryQualityRank(quality)) {
-        return;
-      }
-      this.galleryQualityUpdateQueue[key] = quality;
-      if (this.galleryQualityUpdateRaf) {
-        return;
-      }
-      // 仅做同帧合批、下一帧立即落地：此前附加的 120ms 防抖计时器会在首次加载/
-      // 快速翻页时让质量类迟迟不更新，卡片灰框久留、图片随后集中突现。
-      this.galleryQualityUpdateRaf = window.requestAnimationFrame(() => this.flushGalleryQualityUpdates());
-    },
-
-    flushGalleryQualityUpdates() {
-      if (this.galleryQualityUpdateRaf) {
-        window.cancelAnimationFrame(this.galleryQualityUpdateRaf);
-        this.galleryQualityUpdateRaf = null;
-      }
-      const updates = this.galleryQualityUpdateQueue;
-      this.galleryQualityUpdateQueue = {};
-      if (Object.keys(updates).length) {
-        for (const key of Object.keys(updates)) this.galleryCardQuality[key] = updates[key];
-      }
-    },
-
     galleryTileUrl(tile) {
       return pickThumbUrl([tile]);
     },
 
     galleryPairImageUrl(item) {
       return pickThumbUrl([item, item?.image, item?.livephoto]);
-    },
-
-    gallerySmallUrlsForItem(item) {
-      const urls = new Set();
-      const tiles = this.galleryPreviewTiles(item);
-      if (tiles.length) {
-        for (const tile of tiles.slice(0, 4)) {
-          const url = this.galleryTileUrl(tile);
-          if (url) {
-            urls.add(url);
-          }
-        }
-      } else {
-        const url = this.galleryPairImageUrl(item);
-        if (url) {
-          urls.add(url);
-        }
-      }
-      return Array.from(urls);
-    },
-
-    queueGallerySmallItem(item) {
-      const key = this.galleryItemKey(item);
-      if (!key || this.galleryCardQuality[key] === "small") return false;
-      this.promoteGalleryQuality(key, "small");
-      return true;
     },
 
     assetVisualStyle(item) {
@@ -3360,7 +3527,7 @@ function galleryApp(initialSettings = {}) {
         this.detailTextOverflowing = false;
         return;
       }
-      const element = this.$refs?.detailContentText || document.querySelector(".detail-content-toggle > span");
+      const element = this.$refs?.detailContentText || document.querySelector(".detail-content-text");
       if (!element || this.detailTextExpanded) {
         return;
       }
@@ -3380,12 +3547,9 @@ function galleryApp(initialSettings = {}) {
     setGalleryColumnCount(value) {
       this.galleryColumnCount = Number(value);
       this.galleryColumnCache = null;
+      this.updateGalleryBlockSize();
       this.setInteracting(220);
       this.scheduleIdleWork(() => localStorage.setItem("gallery_column_count", String(this.galleryColumnCount)), 500, "gallery-columns");
-      this.$nextTick(() => {
-        this.observeGalleryCards();
-        this.scheduleGallerySmallPromotion(120);
-      });
     },
 
     setDetailColumnCount(value) {
@@ -3501,13 +3665,34 @@ function galleryApp(initialSettings = {}) {
       return (this.subscriptions || []).filter((item) => (item.is_site || String(item.uid || "").startsWith("site:")) && item.source_type !== 'xhs_likes');
     },
 
+    async submitSubscriptionAction(key, submit) {
+      if (this.subscriptionSubmitting[key]) return;
+      this.subscriptionSubmitting[key] = true;
+      try {
+        await submit();
+      } finally {
+        delete this.subscriptionSubmitting[key];
+      }
+    },
+
+    cancelSubscriptionConfirmations() {
+      this.cancelFullReload();
+      this.cancelSubscriptionReload();
+      this.cancelSubscriptionDelete();
+      this.cancelSiteValidate();
+      this.cancelSiteClearDelete();
+      this.cancelClearSiteLogs();
+      this.siteDeleteConfirmId = null;
+      this.xhsRevokeConfirm = false;
+      this.xhsResetSteps = {};
+    },
+
     setSubscriptionPanel(panel) {
       if (!["overview", "up", "site", "xhs"].includes(panel) || this.subscriptionPanel === panel) {
         return;
       }
       this.subscriptionPanel = panel;
-      if (!this.unsubscribingUid) this.cancelSubscriptionDelete();
-      this.xhsResetSteps = {};
+      this.cancelSubscriptionConfirmations();
       localStorage.setItem("subscription_panel", panel);
       this.scrollViewTop();
       if (panel === "xhs") {
@@ -3525,7 +3710,29 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
+    cancelSettingsConfirmations() {
+      this.cancelValidateContent();
+      this.cancelClearAllData();
+      this.cancelRebuildGalleryIndex();
+      this.cancelThumbnailRebuild();
+      this.cancelResetSubscriptionIcons();
+      this.cancelResetSiteIcons();
+      this.cancelResetXhsIcons();
+      this.cancelResetTheme();
+      this.immichProfileReset = false;
+      this.immichLinkConfirmed = false;
+      this.immichConfirmed = false;
+      this.immichCleanupPlan = null;
+    },
+
+    cancelTaskConfirmations() {
+      this.cancelClearTaskLogs();
+      this.cancelQueuedTaskPrompt();
+      this.cancelRunningKey = "";
+    },
+
     async setSettingsGroup(group) {
+      if (this.settingsGroup !== group) this.cancelSettingsConfirmations();
       if (group === "media") this.readImmichProfile();
       if (group !== "media") {
         this.discardImmichProfile();
@@ -3753,9 +3960,15 @@ function galleryApp(initialSettings = {}) {
       return !!this.subscriptionExpanded[String(uid)];
     },
 
-    toggleSubscriptionExpanded(uid) {
+    cancelUpConfirmation(uid) {
       const key = String(uid);
       if (this.subscriptionDeleteConfirmUid === key && !this.unsubscribingUid) this.cancelSubscriptionDelete();
+      if (this.subscriptionReloadConfirmUid === key) this.cancelSubscriptionReload();
+    },
+
+    toggleSubscriptionExpanded(uid) {
+      const key = String(uid);
+      this.cancelUpConfirmation(uid);
       this.subscriptionExpanded = {
         ...this.subscriptionExpanded,
         [key]: !this.subscriptionExpanded[key],
@@ -3841,8 +4054,8 @@ function galleryApp(initialSettings = {}) {
         : (Number(this.gallery.page_size) || this.preferredGalleryPageSize());
       const page = Math.max(1, Number(targetPage || (reset ? 1 : this.gallery.page) || 1));
       if (reset) {
-        this.lockGalleryMinHeight();
-        this.gallerySkeletonCount = (this.gallery.items || []).length ? 0 : Math.max(8, Math.min(12, pageSize));
+        if (this.gallery.items.length) this.lockGalleryMinHeight();
+        this.gallerySkeletonCount = 0;
         this.galleryEstimatedPageHeight = 980;
         this.gallery = { ...this.gallery, page: 1, page_size: pageSize, total_pages: 1 };
       } else if (direction === "next") {
@@ -3890,6 +4103,13 @@ function galleryApp(initialSettings = {}) {
           this.galleryLoading = false;
         }
       }
+      // A cache hit or a quick LAN response should paint cards directly.
+      // Only build skeletons if there is still no content after a short wait.
+      const skeletonTimer = reset && this.galleryLoading && !this.gallery.items.length
+        ? window.setTimeout(() => {
+          if (appDestroyed || requestId !== this.galleryRequestId || !this.galleryLoading || this.gallery.items.length) return;
+          this.gallerySkeletonCount = Math.min(pageSize, this.galleryBlockSize || 12);
+        }, 120) : null;
       try {
         const payload = await this.api(`/api/gallery/items?${params.toString()}`, { signal: fetchSignal });
         if (appDestroyed || requestId !== this.galleryRequestId || (this.galleryHasLocalEdits && mutationRevision !== this.galleryMutationRevision)) {
@@ -3899,7 +4119,9 @@ function galleryApp(initialSettings = {}) {
           this.searchResultSignature = searchSignature;
           this.searchResultCount = Number(payload.total || 0);
         }
-        this.writeLocalGalleryCache(localCacheKey, payload);
+        // Only the first page is ever restored. Caching later pages evicts
+        // useful filters and repeatedly parses large localStorage entries.
+        if (page === 1) this.writeLocalGalleryCache(localCacheKey, payload);
         this.applyGalleryPagePayload(payload, page, reset ? "replace" : direction, renderToken);
         this.$nextTick(() => {
           if (anchor && direction !== "next") {
@@ -3913,13 +4135,12 @@ function galleryApp(initialSettings = {}) {
         if (error.randomFeedExpired && requestId === this.galleryRequestId) this.galleryRandomExpired = true;
         if (error.name !== "AbortError") throw error;
       } finally {
+        if (skeletonTimer !== null) window.clearTimeout(skeletonTimer);
         if (requestId === this.galleryRequestId) {
           galleryFetchController = null;
           this.galleryLoading = false;
           this.galleryFetching = false;
-          if (reset) {
-            this.releaseGalleryMinHeight();
-          }
+          if (reset && this.galleryMinHeight) this.releaseGalleryMinHeight();
           if (!this.galleryBatchQueue.length) {
             this.gallerySkeletonCount = 0;
           }
@@ -3954,28 +4175,18 @@ function galleryApp(initialSettings = {}) {
     appendGalleryItems(incomingItems) {
       if (!this.gallery.items) this.gallery.items = [];
       let items = this.gallery.items;
-      let index = galleryAppendIndexes.get(items);
-      if (!index || index.length !== items.length) {
-        const keys = new Set();
-        const unique = [];
-        for (const item of items) {
-          const key = this.galleryItemKey(item);
-          if (!key || keys.has(key)) continue;
-          keys.add(key);
-          unique.push(item);
-        }
-        if (unique.length !== items.length) {
-          this.gallery.items = unique;
-          items = this.gallery.items;
-        }
-        index = { length: items.length, keys };
-        galleryAppendIndexes.set(items, index);
+      let index = galleryIndex(this, items);
+      if (index.keys.size !== items.length) {
+        this.gallery.items = this.mergeGalleryItems([], items);
+        items = this.gallery.items;
+        index = galleryIndex(this, items);
       }
       const additions = [];
       for (const item of incomingItems || []) {
         const key = this.galleryItemKey(item);
         if (!key || index.keys.has(key)) continue;
         index.keys.add(key);
+        indexGalleryFolder(index, item, items.length + additions.length);
         additions.push(item);
       }
       // Alpine tracks array length/index writes. Retain existing item objects and
@@ -4027,13 +4238,12 @@ function galleryApp(initialSettings = {}) {
       this.galleryBatchQueue = [];
     },
 
-    prepareGalleryItems(items, page, appearingKeys = null) {
-      const pageSize = this.galleryWindowPageSize();
+    prepareGalleryItems(items, page) {
+      const pageSize = Math.max(1, Number(this.gallery.page_size || 36));
       return (items || []).map((item, index) => ({
         ...item,
         __gallery_page: page,
         __gallery_index: Math.max(0, (Number(page) - 1) * pageSize + index),
-        __appearing: !this.galleryCardQuality[this.galleryItemKey(item)] && !(appearingKeys && appearingKeys.has(this.galleryItemKey(item))),
       }));
     },
 
@@ -4055,20 +4265,21 @@ function galleryApp(initialSettings = {}) {
           this.galleryBatchTimer = null;
           return;
         }
-        const batch = this.filterDeletedGalleryItems(this.galleryBatchQueue.splice(0, this.visibleGalleryBatchSize()));
         const oldEnd = this.galleryRenderEnd;
+        const windowEnd = this.galleryRenderStart + this.galleryWindowSize();
+        const batchSize = oldEnd >= windowEnd ? this.galleryBatchQueue.length : this.visibleGalleryBatchSize();
+        const batch = this.filterDeletedGalleryItems(this.galleryBatchQueue.splice(0, batchSize));
         if (batch.length) {
           this.appendGalleryItems(batch);
-          this.galleryRenderEnd = Math.min(this.gallery.items.length, this.galleryRenderStart + this.galleryWindowSize());
+          this.galleryRenderEnd = Math.min(this.gallery.items.length, windowEnd);
         }
-        if (this.galleryRenderEnd !== oldEnd || !masonryElements.size) this.$nextTick(() => {
-          this.observeGalleryCards();
+        if (this.galleryRenderEnd !== oldEnd || !this.$refs?.galleryPage) this.$nextTick(() => {
           this.measureGalleryWindow();
           this.observeGalleryLoadSentinel();
         });
-        else this.scheduleGalleryWindowShift();
+        this.scheduleGalleryWindowShift();
         if (this.galleryBatchQueue.length) {
-          this.galleryBatchTimer = window.setTimeout(flush, 70);
+          this.galleryBatchTimer = window.setTimeout(flush, 16);
         } else {
           this.galleryBatchTimer = null;
         }
@@ -4079,37 +4290,28 @@ function galleryApp(initialSettings = {}) {
     applyGalleryPagePayload(payload, page, direction, token = this.galleryRenderToken) {
       const incomingItems = this.filterDeletedGalleryItems(payload.items);
       const sameMode = this.displayedGalleryViewMode === this.galleryViewMode;
-      if (direction !== "next") {
-        const fingerprint = JSON.stringify(incomingItems);
-        const currentItems = this.gallery.items || [];
-        if (
-          sameMode && fingerprint
-          && fingerprint === this.galleryPayloadFingerprint
-          && (currentItems.length === incomingItems.length || this.galleryBatchQueue.length)
-        ) {
-          // 与当前正在渲染（或分批渲染中）的内容完全一致——典型场景是本地缓存先绘制、
-          // 网络随后返回同样数据。保持 DOM 与图片质量进度原地不动，避免整批卡片
-          // 销毁重建导致入场动画、渐进图淡入与质量预热整体重放（切页闪烁）。
-          this.gallery = { ...this.gallery, ...payload, items: currentItems, page };
-          return;
-        }
-        this.galleryPayloadFingerprint = fingerprint;
+      const { items: _items, ...metadata } = payload;
+      const updatePage = () => Object.assign(this.gallery, metadata, { page, cache_pending_refresh: !!payload.cache_pending_refresh });
+      if (direction === "next" && sameMode) {
+        // Preserve the reactive root as well as the items. Pagination and the
+        // bottom spacer can change without diffing an unchanged visible grid.
+        this.cancelGalleryBatchWork();
+        updatePage();
+        this.queueGalleryBatch(this.prepareGalleryItems(incomingItems, page), token);
+        return;
       }
+      const fingerprint = JSON.stringify(incomingItems);
+      const currentItems = this.gallery.items || [];
+      if (sameMode && fingerprint && fingerprint === this.galleryPayloadFingerprint
+          && (currentItems.length === incomingItems.length || this.galleryBatchQueue.length)) {
+        // An identical network refresh must leave cached cards and in-flight fades intact.
+        updatePage();
+        return;
+      }
+      this.galleryPayloadFingerprint = fingerprint;
       this.cancelGalleryBatchWork();
-      const previousItems = sameMode ? (this.gallery.items || []) : [];
-      const existingItems = direction === "next" ? previousItems : [];
-      const previousByKey = direction === "next" ? null
-        : new Map(previousItems.map(item => [this.galleryItemKey(item), item]));
-      const prevKeys = direction === "next" ? null
-        : new Set((this.gallery.items || []).map((item) => this.galleryItemKey(item)).filter(Boolean));
-      const preparedItems = this.prepareGalleryItems(incomingItems, page, prevKeys).map(item => {
-        const previous = previousByKey?.get(this.galleryItemKey(item));
-        if (!previous) return item;
-        // Existing keys retain their DOM while metadata and changed media are updated.
-        return { ...item, __appearing: false };
-      });
       // Replace a page in one keyed update. Clearing first destroys Alpine nodes and replays image fades.
-      const initialItems = direction === "next" ? existingItems : preparedItems;
+      const initialItems = this.prepareGalleryItems(incomingItems, page);
       this.gallery = {
         ...payload,
         page,
@@ -4117,16 +4319,13 @@ function galleryApp(initialSettings = {}) {
         total_pages: payload.total_pages || this.gallery.total_pages || 1,
         items: initialItems,
       };
-      if (direction !== "next") {
-        this.displayedGalleryViewMode = this.galleryViewMode;
-        this.galleryTopPixels = null;
-        this.galleryRenderStart = 0;
-      }
-      this.galleryRenderEnd = Math.min(initialItems.length, this.galleryRenderStart + this.galleryWindowSize());
-      if (direction === "next") this.queueGalleryBatch(preparedItems, token);
-      this.pruneGalleryWindowCaches();
+      this.displayedGalleryViewMode = this.galleryViewMode;
+      gridAtEnd = false;
+      pendingGridResize = null;
+      this.galleryTopPixels = null;
+      this.galleryRenderStart = 0;
+      this.galleryRenderEnd = Math.min(initialItems.length, this.galleryWindowSize());
       this.$nextTick(() => {
-        this.observeGalleryCards();
         this.measureGalleryWindow();
         this.observeGalleryLoadSentinel();
       });
@@ -4233,116 +4432,6 @@ function galleryApp(initialSettings = {}) {
       });
     },
 
-    gallerySkeletonItems() {
-      const count = Math.max(0, Number(this.gallerySkeletonCount || 0));
-      return Array.from({ length: count }, (_item, index) => index + 1);
-    },
-
-    gallerySkeletonStyle(index) {
-      const ratios = this.displayedGalleryViewMode === "pair" ? ["1 / 1", "4 / 5", "3 / 4"] : ["4 / 5", "1 / 1", "5 / 4"];
-      return `aspect-ratio: ${ratios[(Number(index) - 1) % ratios.length]};`;
-    },
-
-    galleryPlaceholderStyle(item) {
-      const height = Math.max(120, Number(item?.__placeholder_height || 0));
-      const ratio = item?.display_ratio || "4 / 5";
-      return { minHeight: `${height}px`, aspectRatio: ratio };
-    },
-
-    observeGalleryCards() {
-      this.observeNarrowMasonry();
-      if (typeof IntersectionObserver === "undefined") {
-        const quality = {};
-        this.galleryWindowItems().forEach((item) => {
-          quality[this.galleryItemKey(item)] = "small";
-        });
-        this.galleryCardQuality = quality;
-        return;
-      }
-      if (!this.gallerySmallObserver) {
-        this.gallerySmallObserver = new IntersectionObserver((entries) => {
-          entries.forEach((entry) => {
-            if (!entry.isIntersecting) {
-              return;
-            }
-            const key = entry.target.getAttribute("data-gallery-key");
-            if (!key || this.galleryObservedCardElements[key] !== entry.target
-                || entry.target.isConnected === false || entry.target.classList.contains("deleted-placeholder-card")) {
-              return;
-            }
-            const current = this.galleryCardQuality[key] || "pending";
-            if (this.galleryQualityRank(current) < this.galleryQualityRank("small")) {
-              this.promoteGalleryQuality(key, "small");
-            }
-          });
-        }, { root: null, rootMargin: "100% 0px", threshold: 0 });
-      }
-      const nextQuality = this.galleryCardQuality;
-      const nextObserved = {};
-      document.querySelectorAll(".gallery-item-card[data-gallery-key]").forEach((element) => {
-        const key = element.getAttribute("data-gallery-key");
-        if (!key) {
-          return;
-        }
-        nextObserved[key] = element;
-        if (nextQuality[key] === undefined) {
-          nextQuality[key] = "pending";
-        }
-        const previous = this.galleryObservedCardElements[key];
-        if (previous === element) {
-          return;
-        }
-        if (previous) {
-          this.gallerySmallObserver.unobserve(previous);
-        }
-        this.gallerySmallObserver.observe(element);
-      });
-      Object.entries(this.galleryObservedCardElements).forEach(([key, element]) => {
-        if (nextObserved[key]) {
-          return;
-        }
-        this.gallerySmallObserver.unobserve(element);
-      });
-      this.galleryObservedCardElements = nextObserved;
-      this.scheduleGallerySmallPromotion(160);
-    },
-
-    scheduleGallerySmallPromotion(delay = 220) {
-      if (this.gallerySmallPromotionTimer) {
-        return;
-      }
-      this.gallerySmallPromotionTimer = window.setTimeout(() => {
-        this.gallerySmallPromotionTimer = null;
-        if (this.galleryScrollSettling) {
-          this.scheduleGallerySmallPromotion(80);
-          return;
-        }
-        this.promoteVisibleGallerySmall();
-      }, delay);
-    },
-
-    promoteVisibleGallerySmall() {
-      if (this.currentView !== "gallery" || this.detail.open || this.viewer.open) {
-        return;
-      }
-      const viewportHeight = window.innerHeight || 720;
-      const topLimit = -viewportHeight * 1.1;
-      const bottomLimit = viewportHeight * 2.1;
-      document.querySelectorAll(".gallery-item-card[data-gallery-key]").forEach((element) => {
-        const key = element.getAttribute("data-gallery-key");
-        if (!key || element.classList.contains("deleted-placeholder-card")) {
-          return;
-        }
-        const rect = element.getBoundingClientRect();
-        if (rect.bottom >= topLimit && rect.top <= bottomLimit) {
-          const current = this.galleryCardQuality[key] || "pending";
-          if (this.galleryQualityRank(current) < this.galleryQualityRank("small")) {
-            this.promoteGalleryQuality(key, "small");
-          }
-        }
-      });
-    },
-
     observeGalleryLoadSentinel() {
       if (typeof IntersectionObserver === "undefined") {
         return;
@@ -4367,13 +4456,14 @@ function galleryApp(initialSettings = {}) {
       if (this.galleryLoadTimer || this.loadingMore) {
         return;
       }
+      const requestId = this.galleryRequestId;
       this.galleryLoadTimer = window.setTimeout(() => {
         this.galleryLoadTimer = null;
-        if (!this.autoLoadEnabled() || !this.galleryReadyForLoad() || !this.hasMoreItems()) {
+        if (requestId !== this.galleryRequestId || !this.autoLoadEnabled() || !this.galleryReadyForLoad() || !this.hasMoreItems()) {
           return;
         }
         this.loadMore().catch(() => {});
-      }, 90);
+      }, 0);
     },
 
     async loadMore() {
@@ -4414,6 +4504,7 @@ function galleryApp(initialSettings = {}) {
 
     openSubscriptions(panel = null) {
       this.closeGalleryLayers();
+      this.cancelSubscriptionConfirmations();
       this.currentView = "subscriptions";
       if (["overview", "up", "site", "xhs"].includes(panel)) {
         this.subscriptionPanel = panel;
@@ -4564,7 +4655,7 @@ function galleryApp(initialSettings = {}) {
       if (typeof document === "undefined" || !document.querySelector) {
         return null;
       }
-      return document.querySelector(".gallery-virtual-page") || document.querySelector(".gallery-page");
+      return this.$refs?.galleryPage?.parentElement || document.querySelector(".gallery-virtual-page") || document.querySelector(".gallery-page");
     },
 
     isNearLoadedBottom() {
@@ -4730,52 +4821,55 @@ function galleryApp(initialSettings = {}) {
       return tiles.slice(0, 1);
     },
 
-    galleryCoverStyle(item) {
-      if (!this.narrowViewport && !this.settings.wide_single_cover) return null;
-      const tile = this.galleryPreviewTiles(item)[0];
-      const ratio = tile?.width > 0 && tile?.height > 0 ? tile.width / tile.height : 3 / 4;
-      return `aspect-ratio: ${Math.max(.65, Math.min(1.3, ratio))};`;
+    galleryCoverData(item, title = item.title) {
+      const tiles = item.__deleted_placeholder ? [] : this.galleryPreviewTiles(item);
+      return {
+        title: title || "",
+        tiles: tiles.map(tile => ({
+          url: this.galleryTileUrl(tile), thumbhash: tile.thumbhash, width: tile.width, height: tile.height,
+        })),
+      };
     },
 
-    observeNarrowMasonry() {
-      if (typeof document === 'undefined') return;
-      const cards = document.querySelectorAll('.gallery-page .gallery-item-card');
-      if (!this.narrowViewport || typeof ResizeObserver === "undefined") {
-        masonryObserver?.disconnect();
-        masonryElements.clear();
-        cards.forEach(card => {
-          if (card.style.gridRowEnd) card.style.removeProperty('grid-row-end');
-          if (card.hasAttribute('data-masonry-measured')) card.removeAttribute('data-masonry-measured');
-        });
-        return;
-      }
-      const measure = elements => {
-        // Read every border box before changing any row span. Interleaving these
-        // phases forces layout once per card, especially when new rows mount.
-        const measurements = Array.from(elements, card => {
-          const width = card.offsetWidth;
-          const height = width ? card.offsetHeight : 0;
-          return height > 0 ? { card, span: `span ${Math.ceil((height + 8) / 12)}` } : null;
-        }).filter(Boolean);
-        measurements.forEach(({ card, span }) => {
-          if (card.style.gridRowEnd !== span) card.style.gridRowEnd = span;
-          if (!card.hasAttribute('data-masonry-measured')) card.setAttribute('data-masonry-measured', '');
-        });
+    renderGalleryCard(card, item) {
+      // Bind the read-only metadata in one effect. Favorite, confirmation and
+      // image changes have independent lifetimes and do not rebuild the card.
+      const attr = (name, value) => {
+        if (value == null) card.removeAttribute(name);
+        else card.setAttribute(name, value);
       };
-      if (!masonryObserver) masonryObserver = new ResizeObserver(entries => {
-        if (!this.narrowViewport) return;
-        measure(entries.map(entry => entry.target).filter(card => card.isConnected !== false && masonryElements.has(card)));
-      });
-      const nextElements = new Set(cards);
-      // Existing cards are already watched. Reading all their layout boxes on
-      // every append forced a synchronous layout even for an unchanged window.
-      measure(Array.from(cards).filter(card => !masonryElements.has(card)));
-      cards.forEach(card => {
-        if (!masonryElements.has(card)) masonryObserver.observe(card, { box: 'border-box' });
-      });
-      for (const content of masonryElements) if (!nextElements.has(content)) masonryObserver.unobserve(content);
-      masonryElements.clear();
-      nextElements.forEach(content => masonryElements.add(content));
+      const folder = item.__deleted_placeholder ? null : item.folder_name;
+      attr("data-motion-folder", folder);
+      attr("data-media-menu-folder", folder);
+      attr("data-gallery-index", item.__gallery_index ?? "");
+      attr("data-year-key", item.year_key);
+      attr("data-month-key", item.month_key);
+      if (item.__deleted_placeholder) return;
+
+      const find = selector => card.querySelector(selector);
+      card.classList.toggle("no-cover", !item.preview_tiles?.length);
+      find(".date-warning").style.display = this.futureDate(item.pub_time) ? "" : "none";
+      const heading = find(".photo-meta h4");
+      heading.title = item.title || item.text_prefix || "";
+      heading.textContent = this.cardPrimaryText(item);
+      const open = find(".card-open-button");
+      open.setAttribute("aria-label", `打开动态：${heading.title || folder}`);
+      const creator = find(".card-creator");
+      creator.title = creator.textContent = this.creatorName(item);
+      const date = find(".card-date");
+      date.title = item.pub_time || "未知时间";
+      date.setAttribute("aria-label", date.title);
+      this.cardDateFormats(item.pub_time).forEach((label, index) => { date.children[index].textContent = label; });
+      const counts = [];
+      if (item.image_count) counts.push(`${item.image_count} 张照片`);
+      if (item.video_count) counts.push(`${item.video_count} 条视频`);
+      if (item.livephoto_count) counts.push(`${item.livephoto_count} 条 Live Photo`);
+      const badge = find(".photo-count-badge");
+      badge.style.display = item.asset_count > 1 ? "" : "none";
+      const summary = counts.join(" · ");
+      badge.setAttribute("aria-label", summary);
+      open.title = [heading.title, summary].filter(Boolean).join("\n");
+      badge.lastElementChild.textContent = item.asset_count || "";
     },
 
     prepareVideoFeed(folder) {
@@ -5209,7 +5303,7 @@ function galleryApp(initialSettings = {}) {
       this.detailRequestId += 1;
       const requestId = this.detailRequestId;
       const previewFolder = previewOverride
-        || (this.gallery.items || []).find((item) => item.folder_name === folderName)
+        || this.galleryFolderCard(folderName)
         || (this.recentUpdates.groups || []).flatMap((group) => group.items || []).find((item) => item.folder_name === folderName)
         || (this.duplicateGroups || []).flatMap((group) => group.items || []).find((item) => item.folder_name === folderName)
         || (this.detail.folder?.folder_name === folderName ? this.detail.folder : null);
@@ -5444,6 +5538,12 @@ function galleryApp(initialSettings = {}) {
       this.syncBodyLock();
     },
 
+    galleryFolderCard(name) {
+      const items = this.gallery.items || [];
+      const record = galleryIndex(this, items).folders.get(name);
+      return record && items[record.offset];
+    },
+
     galleryFolderSequence() {
       if (this.currentView === "duplicates") {
         return [...new Set(
@@ -5453,17 +5553,7 @@ function galleryApp(initialSettings = {}) {
             .filter(Boolean),
         )];
       }
-      const output = [];
-      const seen = new Set();
-      for (const item of this.gallery.items || []) {
-        const folderName = String(item?.folder_name || "");
-        if (!folderName || item.__deleted_placeholder || seen.has(folderName)) {
-          continue;
-        }
-        seen.add(folderName);
-        output.push(folderName);
-      }
-      return output;
+      return galleryIndex(this, this.gallery.items || []).names;
     },
 
     currentDetailFolderIndex(sequence = this.galleryFolderSequence()) {
@@ -5471,7 +5561,11 @@ function galleryApp(initialSettings = {}) {
       if (!folderName) {
         return -1;
       }
-      return (sequence || []).findIndex((item) => item === folderName);
+      if (this.currentView !== "duplicates") {
+        const index = galleryIndex(this, this.gallery.items || []);
+        if (sequence === index.names) return index.folders.get(folderName)?.position ?? -1;
+      }
+      return sequence.indexOf(folderName);
     },
 
     canShowPreviousFolder() {
@@ -5479,9 +5573,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     canShowNextFolder() {
+      if (!this.detail.open || this.detailLoading) return false;
       const sequence = this.galleryFolderSequence();
       const index = this.currentDetailFolderIndex(sequence);
-      return this.detail.open && !this.detailLoading && index >= 0 && index < sequence.length - 1;
+      return index >= 0 && index < sequence.length - 1;
     },
 
     showPreviousFolder() {
@@ -5609,7 +5704,8 @@ function galleryApp(initialSettings = {}) {
 
     openPair(pairIndex) {
       const sequence = this.buildDetailViewerSequence();
-      const index = sequence.findIndex((item) => this.viewerEntryKey(item) === `${this.detail.folder?.folder_name}::${pairIndex}`);
+      const key = `${this.detail.folder?.folder_name || ""}::${pairIndex}`;
+      const index = sequence.findIndex(item => item.pair.item_key === key);
       if (index < 0) return;
       this.viewerSource = "detail";
       if (!this.viewer.open) this.rememberViewerMotionOrigin(sequence[index]);
@@ -5626,8 +5722,14 @@ function galleryApp(initialSettings = {}) {
       const resources = typeof window !== "undefined" ? window.galleryImageResources : null;
       const previews = this.viewerImageCandidates(entry.pair);
       const videoUrl = entry.pair.livephoto?.url;
-      let readyUrl = "";
-      if (resources?.prepare && (previews.length || videoUrl)) {
+      // Reuse actual decoded pixels before publishing a pending entry to Alpine.
+      // A warm switch can update the whole stage in the same input turn.
+      const recent = recentViewerOriginals.get(entry.pair.image?.url);
+      const sizes = globalThis.window?.immichImages;
+      const canReuseOriginal = recent && (sizes?.mode === "original"
+        || !sizes?.managed?.(this.detailPairPreviewUrl(entry.pair)));
+      let readyUrl = canReuseOriginal ? recent.src : previews.find(url => resources?.ready?.(url)) || "";
+      if (!readyUrl && resources?.prepare && (previews.length || videoUrl)) {
         this.viewerPendingEntry = entry;
         // Keep the displayed nodes and blob URL alive while preparing the next frame.
         for (const url of previews) {
@@ -5666,6 +5768,9 @@ function galleryApp(initialSettings = {}) {
         }
       }
       if (swipeDirection && readyUrl) {
+        // A second pointer can settle this animated handoff synchronously,
+        // including when the neighbor was already decoded at release.
+        this.viewerPendingEntry = entry;
         this.viewerEntryCancel = () => this.cancelViewerSwipe();
         await this.animatePreparedViewerSwipe(swipeDirection, readyUrl);
         if (requestId !== this.viewerEntryRequestId) return;
@@ -5684,8 +5789,11 @@ function galleryApp(initialSettings = {}) {
       const videoUrl = pair?.livephoto?.url;
       const url = this.detailPairPreviewUrl(pair);
       const sizes = typeof window !== "undefined" && window.immichImages;
-      const ready = sizes?.managed?.(url) && !sizes.economical() && (this.viewer.open || this.detail?.open);
-      return [...new Set([ready ? sizes.large(url) : url, url, pair?.preview_url, pair?.image?.url]
+      const large = sizes?.managed?.(url) && !sizes.economical() ? sizes.large(url) : url;
+      const resources = typeof window !== "undefined" && window.galleryImageResources;
+      const first = large !== url && !resources?.ready?.(large)
+        && (resources?.ready?.(url) || !(this.viewer.open || this.detail?.open)) ? url : large;
+      return [...new Set([first, large, url, pair?.preview_url, pair?.image?.url]
         .filter(url => url && url !== videoUrl && !/\.(mp4|webm|mov|m4v)(?:[?#]|$)/i.test(url)))];
     },
 
@@ -5732,6 +5840,7 @@ function galleryApp(initialSettings = {}) {
       const opening = !this.viewer.open;
       const layerMotion = opening ? this.prepareLayerEntrance("viewer") : 0;
       if (opening) {
+        this.cancelTrashCurrentFolder();
         this.viewerToolbarOpen = false;
         if (!layerMotionOrigins.has("viewer")) this.rememberViewerMotionOrigin(entry);
       }
@@ -5750,10 +5859,11 @@ function galleryApp(initialSettings = {}) {
       this.viewerImageReady = !pair.image;
       const sizes = window.immichImages;
       const preview = this.detailPairPreviewUrl(pair);
-      const adaptive = sizes?.managed(preview) && pair.image && sizes.mode !== "original";
+      const adaptive = sizes?.managed(preview) && pair.image && sizes.mode !== "original"
+        && this.viewerPreparedPreview !== pair.image.url;
       this.loadViewerOriginal(adaptive ? "" : pair.image?.url || "");
       if (adaptive && !sizes.economical() && this.viewerPreparedPreview !== sizes.large(preview)
-          && this.viewerPreparedPreview !== pair.image.url && window.galleryImageResources?.prepare) {
+          && window.galleryImageResources?.prepare) {
         const token = this.viewerToken;
         const task = window.galleryImageResources.prepare(sizes.large(preview));
         this.viewerPreviewCancel = task.cancel;
@@ -5772,19 +5882,18 @@ function galleryApp(initialSettings = {}) {
       }
       this.viewerSwapPending = false;
       this.viewerPendingDirection = "";
-      this.viewerNavigationLockedUntil = switchDirection ? Date.now() + 80 : 0;
       this.viewer = { open: true, pair, folder: entry.folder, showVideo: false };
       this.showViewerPositionHint();
       this.cancelDeleteViewerPair();
       // playbackMode already defaults to once. Keep the user's loop/pause choice.
       this.resetViewerTransform();
       this.setInteracting(320);
-      this.syncBodyLock();
+      if (opening) this.syncBodyLock();
       this.enterGalleryLayer("viewer", layerMotion);
+      if (switchDirection) this.animateViewerSwitch(switchDirection);
       const viewerToken = this.viewerToken;
       this.$nextTick(() => {
         if (!this.viewer.open || viewerToken !== this.viewerToken) return;
-        if (switchDirection) this.animateViewerSwitch(switchDirection);
         const image = document.querySelector(".viewer-stage-image");
         if (pair.image && image?.complete && image.naturalWidth > 0
             && image.dataset.viewerToken === String(this.viewerToken)) {
@@ -5796,10 +5905,10 @@ function galleryApp(initialSettings = {}) {
           this.scheduleViewerPlaybackStart(260);
         }
         // Warm one neighbor on each side. Never speculate on original files.
-        for (const direction of [-1, 1]) {
-          const url = this.viewerNeighborUrl(direction);
-          if (url) window.galleryImageResources?.warm(url);
-        }
+        const resources = window.galleryImageResources;
+        const neighbors = [-1, 1].map(direction => this.viewerNeighborUrl(direction)).filter(Boolean);
+        if (resources?.setNeighbors) resources.setNeighbors(neighbors);
+        else for (const url of neighbors) resources?.warm?.(url);
       });
     },
 
@@ -5868,17 +5977,23 @@ function galleryApp(initialSettings = {}) {
     },
 
     buildDetailViewerSequence() {
-      return (this.detail.pairs || []).map((pair) => ({
+      // Build a snapshot without creating reactive proxies for every offscreen
+      // asset. Alpine still observes the published sequence and active entry.
+      const pairs = this.detail.pairs || [];
+      const folder = this.detail.folder;
+      const folderName = folder?.folder_name || "";
+      return (globalThis.window?.Alpine?.raw?.(pairs) || pairs).map((pair) => ({
         pair: {
           ...pair,
-          item_key: `${this.detail.folder?.folder_name || ""}::${pair.pair_index}`,
+          item_key: `${folderName}::${pair.pair_index}`,
         },
-        folder: this.detail.folder,
+        folder,
       }));
     },
 
     buildGalleryViewerSequence() {
-      return (this.gallery.items || [])
+      const items = this.gallery.items || [];
+      return (globalThis.window?.Alpine?.raw?.(items) || items)
         .filter((galleryItem) => !galleryItem.__deleted_placeholder && (galleryItem.image || galleryItem.livephoto))
         .map((galleryItem) => ({
           pair: {
@@ -5943,6 +6058,8 @@ function galleryApp(initialSettings = {}) {
         this.layerMotionEngine()?.cancel("detail");
         return;
       }
+      this.cancelTrashCurrentFolder();
+      this.cancelDeleteViewerPair();
       if (this.detailCloseTimer) {
         window.clearTimeout(this.detailCloseTimer);
         this.detailCloseTimer = null;
@@ -6015,6 +6132,8 @@ function galleryApp(initialSettings = {}) {
         if (this.viewer.open || layerMotionGenerations.viewer !== motionGeneration) return;
         const pendingReopen = this.viewerEntryRequestId !== entryRequestId && !!this.viewerPendingEntry;
         this.viewerImageReady = false;
+        this.viewerImageSource = "";
+        this.viewerImageProgress = null;
         this.viewerPreparedPreview = "";
         this.viewerHandoff = null;
         this.pauseCurrentViewerMedia(true);
@@ -6043,6 +6162,9 @@ function galleryApp(initialSettings = {}) {
       const locked = this.videoNote.open || this.videoNoteClosing || this.detail.open || this.viewer.open || this.detailClosing || this.viewerClosing || this.taskInspector.open || this.taskInspectorClosing || this.sourcePreview.open || this.sourcePreviewClosing;
       const html = document.documentElement;
       const body = document.body;
+      const locking = locked && this.bodyLockTop === null;
+      const layoutWidth = locking ? body.getBoundingClientRect().width : 0;
+      const lockTop = locking ? (window.scrollY || window.pageYOffset || 0) : 0;
       body.classList.toggle("detail-layer-open", this.detail.open || this.detailClosing || this.taskInspector.open || this.taskInspectorClosing || this.sourcePreview.open || this.sourcePreviewClosing);
       body.classList.toggle("viewer-layer-open", this.videoNote.open || this.videoNoteClosing || this.viewer.open || this.viewerClosing);
       body.classList.toggle("overlay-locked", locked);
@@ -6050,9 +6172,7 @@ function galleryApp(initialSettings = {}) {
         if (this.bodyLockTop !== null) {
           return;
         }
-        const scrollTop = window.scrollY || window.pageYOffset || 0;
-        const layoutWidth = body.getBoundingClientRect().width;
-        this.bodyLockTop = scrollTop;
+        this.bodyLockTop = lockTop;
         this.bodyLockPaddingRight = body.style.paddingRight || "";
         this.bodyLockStyles = {
           htmlOverflow: html.style.overflow || "",
@@ -6071,7 +6191,7 @@ function galleryApp(initialSettings = {}) {
         body.style.scrollbarGutter = "auto";
         body.style.overflow = "hidden";
         body.style.position = "fixed";
-        body.style.top = `-${scrollTop}px`;
+        body.style.top = `-${lockTop}px`;
         body.style.left = "0";
         body.style.right = "auto";
         // Keep the original scrollbar allowance without freezing the viewport
@@ -6386,8 +6506,15 @@ function galleryApp(initialSettings = {}) {
     availableMonths() {
       // The metadata endpoint returns descending months, while year keys may
       // enumerate in ascending order. Both controls need one chronological scale.
-      return Object.values(this.meta.years || {}).flat()
-        .filter(month => /^\d{4}-(0[1-9]|1[0-2])$/.test(month)).sort();
+      const years = this.meta.years;
+      if (!years) return [];
+      // refreshMeta replaces the years object. Pointer moves and labels share
+      // one sorted scale until that happens.
+      if (!monthLists.has(years)) {
+        monthLists.set(years, Object.values(years).flat()
+          .filter(month => /^\d{4}-(0[1-9]|1[0-2])$/.test(month)).sort());
+      }
+      return monthLists.get(years);
     },
 
     currentMonthLabel(month) {
@@ -7018,7 +7145,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     showPreviousPair(fromSwipe = false) {
-      if (this.viewerSwapPending || (!fromSwipe && Date.now() < this.viewerNavigationLockedUntil)) {
+      if (this.viewerSwapPending) {
         return;
       }
       const sequence = this.resolvedViewerSequence();
@@ -7031,7 +7158,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     showNextPair(fromSwipe = false) {
-      if (this.viewerSwapPending || (!fromSwipe && Date.now() < this.viewerNavigationLockedUntil)) {
+      if (this.viewerSwapPending) {
         return;
       }
       const sequence = this.resolvedViewerSequence();
@@ -7140,21 +7267,61 @@ function galleryApp(initialSettings = {}) {
       this.loadViewerOriginal(this.viewer.pair.image.url);
     },
 
-    cancelViewerOriginal() {
+    cancelViewerOriginal(keepHistory = false) {
       this.viewerPreviewCancel?.();
       this.viewerPreviewCancel = null;
       if (this.viewerImageCancel) this.viewerImageCancel();
       this.viewerImageCancel = null;
+      const old = activeViewerOriginal;
+      activeViewerOriginal = null;
+      if (keepHistory && old?.pixels > 0 && old.pixels <= viewerHistoryPixelLimit && old.bytes > 0
+          && old.bytes <= viewerHistoryByteLimit && !recentViewerOriginals.has(old.url) && old.src === this.viewerImageObjectUrl) {
+        // Transfer a successfully displayed URL, never a pending/failed load.
+        // Limit both compressed bytes and potential decoded surface area.
+        let bytes = old.bytes, pixels = old.pixels;
+        for (const cached of recentViewerOriginals.values()) {
+          bytes += cached.bytes;
+          pixels += cached.pixels;
+        }
+        while (recentViewerOriginals.size >= 2 || bytes > viewerHistoryByteLimit || pixels > viewerHistoryPixelLimit) {
+          const oldest = recentViewerOriginals.values().next().value;
+          recentViewerOriginals.delete(oldest.url);
+          URL.revokeObjectURL(oldest.src);
+          bytes -= oldest.bytes;
+          pixels -= oldest.pixels;
+        }
+        recentViewerOriginals.set(old.url, old);
+        this.viewerImageObjectUrl = "";
+      }
       if (this.viewerImageObjectUrl) URL.revokeObjectURL(this.viewerImageObjectUrl);
       this.viewerImageObjectUrl = "";
+      if (!keepHistory) {
+        globalThis.window?.galleryImageResources?.setNeighbors?.([]);
+        for (const cached of recentViewerOriginals.values()) URL.revokeObjectURL(cached.src);
+        recentViewerOriginals.clear();
+      }
     },
 
     loadViewerOriginal(url) {
-      this.cancelViewerOriginal();
+      const cached = recentViewerOriginals.get(url);
+      if (cached) recentViewerOriginals.delete(url);
+      this.cancelViewerOriginal(true);
       this.viewerImageSource = "";
       this.viewerImageProgress = null;
       this.viewerImageLoading = !!url;
       if (!url) return;
+      if (cached) {
+        activeViewerOriginal = cached;
+        this.viewerImageObjectUrl = this.viewerImageSource = cached.src;
+        this.viewerImageProgress = 100;
+        return;
+      }
+      // If the fallback preview was the original, the browser already decoded
+      // that URL. The mounted image still has to complete its own reveal.
+      if (url === this.viewerPreparedPreview || globalThis.window?.galleryImageResources?.ready?.(url)) {
+        this.viewerImageSource = url;
+        return;
+      }
       const token = this.viewerToken;
       const request = new XMLHttpRequest();
       let cancelled = false;
@@ -7179,6 +7346,7 @@ function galleryApp(initialSettings = {}) {
         this.viewerImageCancel = null;
         this.viewerImageProgress = 100;
         this.viewerImageObjectUrl = URL.createObjectURL(request.response);
+        activeViewerOriginal = {url, src: this.viewerImageObjectUrl, bytes: request.response.size, pixels: 0};
         this.viewerImageSource = this.viewerImageObjectUrl;
       };
       request.onerror = fallback;
@@ -7210,9 +7378,15 @@ function galleryApp(initialSettings = {}) {
       }
       if (kind === "image") {
         const imageToken = this.viewerToken;
+        // Both @load and the cached-image complete check may see this node.
+        if (viewerDecodes.get(target) === imageToken) return;
+        viewerDecodes.set(target, imageToken);
         const reveal = () => {
           if (!this.viewer.open || imageToken !== this.viewerToken || target.dataset.viewerToken !== String(this.viewerToken)) {
             return;
+          }
+          if (activeViewerOriginal && activeViewerOriginal.src === this.viewerImageSource) {
+            activeViewerOriginal.pixels = target.naturalWidth * target.naturalHeight;
           }
           this.viewerImageProgress = 100;
           this.viewerImageReady = true;
@@ -7227,8 +7401,8 @@ function galleryApp(initialSettings = {}) {
         };
         const scheduleReveal = () => {
           if (!this.viewer.open || imageToken !== this.viewerToken) return;
-          // Establish the transparent original before starting its overlap with the preview.
-          target.getBoundingClientRect?.();
+          // Establish the starting opacity without asking for stage geometry.
+          if (target.isConnected) void window.getComputedStyle?.(target)?.opacity;
           const waitMs = Math.max(0, Number(this.viewerImageRevealAfter || 0) - Date.now());
           if (this.viewerImageRevealTimer) window.clearTimeout(this.viewerImageRevealTimer);
           this.viewerImageRevealTimer = window.setTimeout(reveal, waitMs);
@@ -7369,9 +7543,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     scheduleViewerToolbarHide() {
-      if (!this.viewerToolbarOpen || this.viewerToolbarHideTimer) return;
+      if (!this.viewerToolbarOpen || this.viewerToolbarHideTimer || this.deletePairConfirmStep) return;
       this.viewerToolbarHideTimer = window.setTimeout(() => {
         this.viewerToolbarHideTimer = null;
+        if (this.deletePairConfirmStep) return;
         const toolbar = document.querySelector(".viewer-floating-right");
         if (!toolbar?.matches(":focus-visible") && !toolbar?.querySelector(":focus-visible")) this.viewerToolbarOpen = false;
       }, 1000);
@@ -7415,7 +7590,9 @@ function galleryApp(initialSettings = {}) {
 
     viewerNeighborUrl(direction) {
       if (this.viewerSwipePreview?.direction === direction) return this.viewerSwipePreview.url;
-      const url = this.detailPairPreviewUrl(this.viewerNeighbor(direction));
+      const pair = this.viewerNeighbor(direction);
+      const url = this.detailPairPreviewUrl(pair);
+      if (!url || url === pair?.image?.url || url === pair?.livephoto?.url) return "";
       const sizes = window.immichImages;
       return sizes && !sizes.economical() ? sizes.large(url) : url;
     },
@@ -8035,6 +8212,7 @@ function galleryApp(initialSettings = {}) {
       const limit = this.duplicateMemberPageSize(group);
       const nextOffset = Math.max(0, currentOffset + Math.sign(direction) * limit);
       if (nextOffset === currentOffset || nextOffset >= this.duplicateMemberTotal(group)) return;
+      if (this.duplicateTrashTarget?.signature === signature) this.duplicateTrashTarget = null;
       const token = ++duplicateMemberRequestId;
       duplicateMemberTokens.set(signature, token);
       const generation = this.duplicateGeneration;
@@ -8084,6 +8262,7 @@ function galleryApp(initialSettings = {}) {
       this.duplicateTotal = Math.max(0, Number(payload?.total ?? payload?.active_total) || 0);
       this.duplicateHasMore = !!payload?.has_more;
       if (generation !== this.duplicateGeneration) {
+        this.duplicateTrashTarget = null;
         duplicateMemberTokens.clear();
         this.duplicateGroupLoading = {};
         this.duplicateGroupErrors = {};
@@ -8116,6 +8295,9 @@ function galleryApp(initialSettings = {}) {
       if (this.duplicateCleanupConfirmSignature && !signatures.has(this.duplicateCleanupConfirmSignature)) {
         this.duplicateCleanupConfirmSignature = null;
       }
+      const target = this.duplicateTrashTarget;
+      if (target && !this.duplicateGroups.some(group => group.signature === target.signature
+          && group.items.some(item => item.folder_name === target.folder))) this.duplicateTrashTarget = null;
     },
 
     removeFoldersFromLocalGallery(folderNames) {
@@ -8138,6 +8320,75 @@ function galleryApp(initialSettings = {}) {
 
     duplicateKeepSelection(signature) {
       return this.duplicateKeepSelections[String(signature)] || "";
+    },
+
+    cancelDuplicateConfirmations() {
+      this.duplicateTrashTarget = null;
+      this.duplicateCleanupConfirmSignature = null;
+      this.duplicateIgnoreConfirmSignature = null;
+      if (Object.keys(this.duplicateKeepSelections).length) {
+        this.duplicateKeepSelections = {};
+        this.duplicateKeepLabels = {};
+      }
+    },
+
+    duplicateKeeperOffPage(group) {
+      const keep = this.duplicateKeepSelection(group.signature);
+      return !!keep && !group.items.some(item => item.folder_name === keep);
+    },
+
+    duplicateGroupConfirmation(group) {
+      if (this.duplicateCleanupConfirmSignature === group.signature) return "cleanup";
+      if (this.duplicateIgnoreConfirmSignature === group.signature) return "ignore";
+      return "";
+    },
+
+    duplicateGroupAction(group, action) {
+      if (this.duplicateGroupPending(group.signature)) return;
+      const pending = this.duplicateGroupConfirmation(group);
+      // Keep each primary action in its own grid cell. The adjacent cell
+      // cancels the choice, except when cleanup only reports an empty result.
+      if (pending === "ignore") return action === "ignore" ? this.confirmIgnoreDuplicate(group) : this.cancelIgnoreDuplicate();
+      if (pending === "cleanup") {
+        if (group.cleanup_candidate_count) return action === "cleanup" ? this.confirmCleanupDuplicate(group) : this.cancelCleanupDuplicate();
+        if (action === "cleanup") return this.cancelCleanupDuplicate();
+      }
+      this.cancelDuplicatePostAction(group.signature);
+      return action === "cleanup" ? this.askCleanupDuplicate(group.signature) : this.askIgnoreDuplicate(group.signature);
+    },
+
+    duplicatePostConfirmation(group, item) {
+      if (this.duplicateKeepSelection(group.signature) === item.folder_name) return "keep";
+      const target = this.duplicateTrashTarget;
+      return target?.signature === group.signature && target.folder === item.folder_name ? "trash" : "";
+    },
+
+    duplicatePostWarning(group, action) {
+      if (!action) return "";
+      const bin = this.immichCache.linked ? "Immich 回收站" : "垃圾桶";
+      if (action === "trash") return `将此贴文移入${bin}。`;
+      return `仅保留此贴文，其余 ${Math.max(0, group.post_count - 1)} 条将移入${bin}${this.duplicateMemberTotal(group) > group.items.length ? "（含其他批次）" : ""}。`;
+    },
+
+    cancelDuplicatePostAction(signature) {
+      this.duplicateTrashTarget = null;
+      if (this.duplicateKeepSelection(signature)) this.cancelDuplicateKeep(signature);
+    },
+
+    duplicatePostAction(group, item, action) {
+      const signature = group.signature;
+      if (!signature || !item.folder_name || this.duplicateGroupPending(signature)) return;
+      const pending = this.duplicatePostConfirmation(group, item);
+      if (pending && pending !== action) return this.cancelDuplicatePostAction(signature);
+      if (action === "keep") {
+        if (!item.can_keep_only || this.duplicateCacheStale) return;
+        return pending ? this.resolveDuplicateGroup(group) : this.selectDuplicateKeep(group, item);
+      }
+      if (pending === "trash") return this.deleteDuplicateFolder(group, item);
+      this.cancelDuplicateKeep(signature);
+      this.duplicateCleanupConfirmSignature = null;
+      this.duplicateIgnoreConfirmSignature = null;
+      this.duplicateTrashTarget = {signature, folder: item.folder_name};
     },
 
     duplicatePendingKey(kind, signature, suffix = "") {
@@ -8250,6 +8501,7 @@ function galleryApp(initialSettings = {}) {
       if (!group?.signature || !item?.folder_name || this.duplicateGroupPending(group.signature)) {
         return;
       }
+      this.duplicateTrashTarget = null;
       this.duplicateKeepSelections = {
         ...this.duplicateKeepSelections,
         [String(group.signature)]: String(item.folder_name),
@@ -8377,9 +8629,11 @@ function galleryApp(initialSettings = {}) {
     async deleteDuplicateFolder(group, item) {
       const signature = String(group?.signature || "");
       const folderName = String(item?.folder_name || "");
-      if (!signature || !folderName || this.duplicateGroupPending(signature)) {
+      if (!signature || !folderName || this.duplicateGroupPending(signature)
+          || this.duplicateTrashTarget?.signature !== signature || this.duplicateTrashTarget.folder !== folderName) {
         return;
       }
+      this.duplicateTrashTarget = null;
       const snapshot = this.duplicateMutationSnapshot(signature);
       this.invalidateDuplicateReads();
       this.setDuplicateActionPending("trash", signature, folderName, true);
@@ -8421,19 +8675,24 @@ function galleryApp(initialSettings = {}) {
       this.recentUpdatesPendingRefresh = false;
     },
 
-    groupArchiveState(group) {
-      if (group.items.some(item => item.archive_state === "archiving")) return "archiving";
-      return group.items.some(item => item.archive_state === "waiting") ? "waiting" : "archived";
-    },
-
-    groupArchiveLabel(group) {
-      if (this.groupArchiveState(group) !== "archiving") return "已归档";
-      const done = group.items.filter(item => item.archive_state === "archived").length;
-      return `归档中 ${done}/${group.items.length}`;
+    groupArchiveSummary(group) {
+      // Count the full batch once, including posts outside the collapsed row.
+      let active = false, retry = false, waiting = 0, done = 0;
+      for (const item of group.items) {
+        const state = item.archive_state;
+        if (state === "archiving") active = true;
+        else if (state === "waiting") waiting++;
+        else if (state === "archived") done++;
+        if (item.archive_error) retry = true;
+      }
+      return {
+        canArchive: !active && waiting > 0, waiting, retry,
+        label: active ? `归档中 ${done}/${group.items.length}` : "已归档",
+      };
     },
 
     async archiveGroup(group) {
-      if (this.groupArchiveState(group) !== "waiting") return;
+      if (!this.groupArchiveSummary(group).canArchive) return;
       // Use the whole group, including the cards hidden by the collapsed grid.
       const targets = new Set(group.items.filter(item => item.archive_state === "waiting")
         .map(item => item.folder_name));
@@ -8591,12 +8850,35 @@ function galleryApp(initialSettings = {}) {
       return !!this.recentUpdateExpanded[this.recentUpdateGroupKey(group)];
     },
 
-    isRecentUpdateExpandable(group) {
-      return group.items.length > (this.recentUpdateColumns[this.recentUpdateGroupKey(group)] ?? Infinity);
+    recentUpdateRowSize(group) {
+      // Until CSS grid reports its actual track count, start with a mobile row.
+      return this.recentUpdateColumns[this.recentUpdateGroupKey(group)] ?? 2;
     },
 
-    isRecentUpdateCardVisible(group, index) {
-      return this.isRecentUpdateExpanded(group) || index < (this.recentUpdateColumns[this.recentUpdateGroupKey(group)] ?? Infinity);
+    isRecentUpdateExpandable(group) {
+      return group.items.length > this.recentUpdateRowSize(group);
+    },
+
+    visibleRecentUpdateItems(group, batch = 1) {
+      if (!this.isRecentUpdateExpanded(group)) {
+        return batch === 1 ? group.items.slice(0, this.recentUpdateRowSize(group)) : [];
+      }
+      const start = (batch - 1) * recentBatchSize;
+      return group.items.slice(start, start + recentBatchSize);
+    },
+
+    advanceRecentBatches(grid, state, group) {
+      // Each batch owns a small keyed loop. Adding a new one leaves all
+      // previously painted cards alone, even for a very large import.
+      const target = this.isRecentUpdateExpanded(group) ? Math.ceil(group.items.length / recentBatchSize) : 1;
+      if (state.batches > target) state.batches = Math.max(1, target);
+      if (state.batches >= target || this.currentView !== "recent-updates") return;
+      const rendered = state.batches;
+      window.requestAnimationFrame(() => {
+        if (appDestroyed || !grid.isConnected || this.currentView !== "recent-updates"
+            || !this.isRecentUpdateExpanded(group) || state.batches !== rendered) return;
+        state.batches++;
+      });
     },
 
     resetRecentUpdateDisclosure() {
@@ -8613,10 +8895,17 @@ function galleryApp(initialSettings = {}) {
       this.recentUpdateColumns = filterActive(this.recentUpdateColumns);
     },
 
-    expandRecentUpdate(group) {
+    expandRecentUpdate(group, trigger = null) {
       const key = this.recentUpdateGroupKey(group);
       if (!this.isRecentUpdateExpandable(group) || this.isRecentUpdateExpanded(group)) {
         return;
+      }
+      // The collapsed grid contains one fully laid-out row. Use its height for
+      // offscreen cards so the scrollbar keeps the same scale as they appear.
+      const grid = trigger?.closest(".recent-update-group")?.querySelector("[data-recent-update-grid]");
+      if (grid && group.items.length > recentBatchSize) {
+        const height = grid.offsetHeight;
+        if (height > 0) grid.style.setProperty("--recent-row-height", `${height}px`);
       }
       this.recentUpdateExpanded = {
         ...this.recentUpdateExpanded,
@@ -8624,10 +8913,18 @@ function galleryApp(initialSettings = {}) {
       };
     },
 
-    collapseRecentUpdate(taskId) {
+    collapseRecentUpdate(taskId, trigger = null) {
       const key = this.recentUpdateTaskKey(taskId);
       if (!this.recentUpdateExpanded[key]) {
         return;
+      }
+      // A pinned toolbar may be hundreds of rows below its natural position.
+      // Bring the group's first row back under it before unmounting the rest.
+      const actions = trigger?.closest(".recent-update-actions");
+      const heading = actions?.previousElementSibling;
+      if (heading) {
+        const pinned = actions.getBoundingClientRect().top - heading.getBoundingClientRect().bottom;
+        if (pinned > 1) window.scrollBy({top: -pinned, behavior: "instant"});
       }
       const nextExpanded = { ...this.recentUpdateExpanded };
       delete nextExpanded[key];
@@ -8803,8 +9100,9 @@ function galleryApp(initialSettings = {}) {
       }
       const attention = runs.filter((item) => item.status !== "success");
       const recentSuccess = runs.filter((item) => item.status === "success").slice(0, 3);
+      const seen = new Set();
       return [...attention, ...recentSuccess]
-        .filter((item, index, items) => items.findIndex((candidate) => candidate.id === item.id) === index)
+        .filter(item => !seen.has(item.id) && seen.add(item.id))
         .sort((left, right) => Number(right.id || 0) - Number(left.id || 0));
     },
 
@@ -9227,11 +9525,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     clearTaskLogsButtonLabel() {
-      return this.clearTaskLogsConfirmStep === 0 ? "清理已结束日志" : "再次确认清理";
+      return this.taskLogsClearing ? "清理中…" : this.clearTaskLogsConfirmStep ? "确认清理" : "清理日志";
     },
 
     askClearTaskLogs() {
-      this.clearTaskLogsConfirmStep = Math.min(this.clearTaskLogsConfirmStep + 1, 1);
+      if (!this.taskLogsClearing && this.taskRuns.length) this.clearTaskLogsConfirmStep = 1;
     },
 
     cancelClearTaskLogs() {
@@ -9239,7 +9537,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmClearTaskLogs() {
-      if (this.clearTaskLogsConfirmStep < 1) {
+      if (this.taskLogsClearing || this.clearTaskLogsConfirmStep < 1) {
         return;
       }
       const previousTaskRuns = [...(this.taskRuns || [])];
@@ -9248,6 +9546,7 @@ function galleryApp(initialSettings = {}) {
       this.taskRuns = (this.taskRuns || []).filter((item) => item.status === "running");
       this.clearTaskLogsConfirmStep = 0;
       this.notify("info", "正在清理任务日志", "页面已先更新，后台正在处理。");
+      this.taskLogsClearing = true;
       try {
         const result = await this.api("/api/tasks/clear-finished", { method: "POST" });
         await Promise.all([
@@ -9260,6 +9559,8 @@ function galleryApp(initialSettings = {}) {
         this.recentUpdates = previousRecentUpdates;
         this.restoreRecentUpdateDisclosure(previousRecentUpdateDisclosure);
         this.notify("error", "清理失败", error.message || "任务日志已恢复。");
+      } finally {
+        this.taskLogsClearing = false;
       }
     },
 
@@ -9356,6 +9657,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     toggleTrashGroup(key) {
+      this.cancelRestoreTrash();
       const normalized = String(key);
       this.trashGroupExpanded = {
         ...this.trashGroupExpanded,
@@ -9413,6 +9715,7 @@ function galleryApp(initialSettings = {}) {
       if (!key) {
         return;
       }
+      this.cancelTrashCurrentFolder();
       this.deletePairConfirmKey = key;
       this.deletePairConfirmStep = 1;
     },
@@ -9805,7 +10108,14 @@ function galleryApp(initialSettings = {}) {
       if (this.subscriptionReloadConfirmUid !== String(uid)) {
         return "全量校验拉取";
       }
-      return "再次确认";
+      return this.subscriptionReloadConfirmStep >= 2 ? "确认全量校验拉取" : "再次确认拉取";
+    },
+
+    subscriptionDeleteLabel(uid) {
+      const key = String(uid);
+      if (this.unsubscribingUid === key) return "正在提交…";
+      if (this.subscriptionDeleteConfirmUid !== key) return "退订并删除内容";
+      return this.subscriptionDeleteConfirmStep === 1 ? "继续退订" : "确认退订并删除";
     },
 
     async toggleSubscriptionStatus(uid) {
@@ -9826,8 +10136,14 @@ function galleryApp(initialSettings = {}) {
     },
 
     applyFolderFavorite(folderName, favorite) {
-      const folders = [...(this.gallery.items || []), ...(this.videoFeed.items || []), this.detail.folder, this.videoNote.folder];
-      for (const folder of folders) {
+      for (const items of [this.gallery.items, this.videoFeed.items]) {
+        if (!items?.length) continue;
+        const record = galleryIndex(this, items).folders.get(folderName);
+        if (!record) continue;
+        items[record.offset].is_favorite = !!favorite;
+        for (const offset of record.more || []) items[offset].is_favorite = !!favorite;
+      }
+      for (const folder of [this.detail.folder, this.videoNote.folder]) {
         if (folder?.folder_name === folderName) folder.is_favorite = !!favorite;
       }
       this.updateCachedDetailFavorite(folderName, !!favorite);
@@ -10058,11 +10374,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     clearFilterLogsButtonLabel() {
-      return this.clearFilterLogsConfirmStep === 0 ? "清理已结束日志" : "再次确认清理";
+      return this.filterLogsClearing ? "清理中…" : this.clearFilterLogsConfirmStep ? "确认清理" : "清理日志";
     },
 
     askClearFilterLogs() {
-      this.clearFilterLogsConfirmStep = Math.min(this.clearFilterLogsConfirmStep + 1, 1);
+      if (!this.filterLogsClearing && this.logs.length) this.clearFilterLogsConfirmStep = 1;
     },
 
     cancelClearFilterLogs() {
@@ -10070,13 +10386,14 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmClearFilterLogs() {
-      if (this.clearFilterLogsConfirmStep < 1) {
+      if (this.filterLogsClearing || this.clearFilterLogsConfirmStep < 1) {
         return;
       }
       const previousLogs = [...(this.logs || [])];
       this.logs = [];
       this.clearFilterLogsConfirmStep = 0;
       this.notify("info", "正在清理过滤日志", "页面已先更新，后台正在处理。");
+      this.filterLogsClearing = true;
       try {
         const result = await this.api("/api/filter/logs/clear", { method: "POST" });
         await this.refreshLogs();
@@ -10084,6 +10401,8 @@ function galleryApp(initialSettings = {}) {
       } catch (error) {
         this.logs = previousLogs;
         this.notify("error", "清理失败", error.message || "过滤日志已恢复。");
+      } finally {
+        this.filterLogsClearing = false;
       }
     },
 
@@ -10362,17 +10681,20 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmValidateContent() {
-      if (this.validateConfirmStep < 1) {
+      if (this.validateConfirmStep < 1 || this.validateContentSubmitting) {
         return;
       }
-      this.setImmediateTaskFeedback("正在提交内容校验任务...");
-      const result = await this.api("/api/settings/validate-content", { method: "POST" });
-      this.validateConfirmStep = 0;
-      // 校验可能整条删除补不齐的贴文，提交后重新收起，避免被连续误点。
-      this.validateActionsRevealed = false;
-      await this.refreshStatus();
-      await this.refreshTasks();
-      this.notify("info", "校验任务已提交", result.message);
+      this.validateContentSubmitting = true;
+      try {
+        this.setImmediateTaskFeedback("正在提交内容校验任务...");
+        const result = await this.api("/api/settings/validate-content", { method: "POST" });
+        this.cancelValidateContent();
+        await this.refreshStatus();
+        await this.refreshTasks();
+        this.notify("info", "校验任务已提交", result.message);
+      } finally {
+        this.validateContentSubmitting = false;
+      }
     },
 
     // 危险操作总抽屉：收起时连同内部抽屉一起合上，并丢掉未完成的两步/三步确认，
@@ -10511,14 +10833,19 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmRebuildGalleryIndex() {
-      if (this.rebuildIndexConfirmStep < 1) {
+      if (this.rebuildIndexConfirmStep < 1 || this.rebuildIndexSubmitting) {
         return;
       }
-      this.setImmediateTaskFeedback("正在提交页面索引重建任务...");
-      const result = await this.api("/api/settings/rebuild-gallery-index", { method: "POST" });
-      this.rebuildIndexConfirmStep = 0;
-      await Promise.all([this.refreshStatus(), this.refreshTasks(), this.loadSettings()]);
-      this.notify("info", "索引任务已提交", result.message);
+      this.rebuildIndexSubmitting = true;
+      try {
+        this.setImmediateTaskFeedback("正在提交页面索引重建任务...");
+        const result = await this.api("/api/settings/rebuild-gallery-index", { method: "POST" });
+        this.cancelRebuildGalleryIndex();
+        await Promise.all([this.refreshStatus(), this.refreshTasks(), this.loadSettings()]);
+        this.notify("info", "索引任务已提交", result.message);
+      } finally {
+        this.rebuildIndexSubmitting = false;
+      }
     },
 
     immichTaskMessage() {
@@ -10689,14 +11016,19 @@ function galleryApp(initialSettings = {}) {
     },
 
     async confirmThumbnailRebuild(level) {
-      if (this.thumbnailRebuildConfirmLevel !== level) {
+      if (this.thumbnailRebuildConfirmLevel !== level || this.thumbnailRebuildSubmitting) {
         return;
       }
-      this.setImmediateTaskFeedback(`正在提交 ${level} 缩略图重建任务...`);
-      const result = await this.api(`/api/settings/rebuild-thumbnails/${encodeURIComponent(level)}`, { method: "POST" });
-      this.thumbnailRebuildConfirmLevel = null;
-      await Promise.all([this.refreshStatus(), this.refreshTasks(), this.loadSettings()]);
-      this.notify("info", "缩略图任务已提交", result.message);
+      this.thumbnailRebuildSubmitting = true;
+      try {
+        this.setImmediateTaskFeedback(`正在提交 ${level} 缩略图重建任务...`);
+        const result = await this.api(`/api/settings/rebuild-thumbnails/${encodeURIComponent(level)}`, { method: "POST" });
+        this.cancelThumbnailRebuild();
+        await Promise.all([this.refreshStatus(), this.refreshTasks(), this.loadSettings()]);
+        this.notify("info", "缩略图任务已提交", result.message);
+      } finally {
+        this.thumbnailRebuildSubmitting = false;
+      }
     },
 
     askResetSubscriptionIcons() {
@@ -10985,13 +11317,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     fullReloadButtonLabel() {
-      if (this.fullReloadConfirmStep === 0) {
-        return "全量拉取当前所有动态";
-      }
-      if (this.fullReloadConfirmStep === 1) {
-        return "再次确认全量拉取";
-      }
-      return "最后确认并开始全量拉取";
+      return ["全量拉取", "确认拉取 1/3", "确认拉取 2/3", "确认全量拉取"][this.fullReloadConfirmStep];
     },
 
     askFullReload() {
@@ -11014,13 +11340,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     clearDataButtonLabel() {
-      if (this.clearDataConfirmStep === 0) {
-        return "清空所有内容数据";
-      }
-      if (this.clearDataConfirmStep === 1) {
-        return "再次确认清空";
-      }
-      return "最后确认并清空";
+      return ["清空所有内容数据", "确认清空 1/3", "确认清空 2/3", "确认清空全部内容"][this.clearDataConfirmStep];
     },
 
     askClearAllData() {
@@ -11072,8 +11392,7 @@ function galleryApp(initialSettings = {}) {
       this.trashItems = [];
       this.duplicateGroups = [];
       this.invalidateDuplicateReads();
-      this.duplicateKeepSelections = {};
-      this.duplicateKeepLabels = {};
+      this.cancelDuplicateConfirmations();
       this.duplicateGroupLoading = {};
       this.duplicateGroupErrors = {};
       this.duplicateTotal = 0;
@@ -11232,10 +11551,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     askTrashCurrentFolder() {
-      this.pendingTrashFolder = this.detail.folder?.folder_name || null;
+      this.askTrashFolder(this.detail.folder?.folder_name);
     },
 
     askTrashFolder(folderName) {
+      this.cancelDeleteViewerPair();
       this.pendingTrashFolder = folderName || null;
     },
 
@@ -11315,7 +11635,6 @@ function galleryApp(initialSettings = {}) {
         if (cardLayoutGenerations[group] !== generation || this.currentView !== view
             || request !== (group === 'detail' ? this.detailRequestId : this.galleryRenderToken)) return;
         if (group === "gallery") {
-          this.observeGalleryCards();
           // Compensate before measuring animation deltas, even with reduced motion.
           if (anchor && this.bodyLockTop === null && Math.abs(window.scrollY - scrollTop) <= 1) {
             const card = document.querySelector(`[data-gallery-key="${this.cssEscape(anchor.key)}"]`);
@@ -11421,7 +11740,10 @@ function galleryApp(initialSettings = {}) {
         this.animateGalleryReflow(() => {
           const items = this.gallery.items.filter(item => !item.__deleted_placeholder);
           const removedBefore = this.gallery.items.slice(0, this.galleryRenderStart).filter(item => item.__deleted_placeholder).length;
-          this.galleryRenderStart -= removedBefore;
+          const columns = this.galleryGridColumns || 1;
+          const remaining = Math.max(0, this.galleryRenderStart - removedBefore);
+          const last = Math.max(0, Math.ceil((items.length - this.galleryWindowSize()) / columns));
+          this.galleryRenderStart = Math.min(last, Math.floor(remaining / columns)) * columns;
           this.galleryRenderEnd = Math.min(items.length, this.galleryRenderStart + this.galleryWindowSize());
           this.gallery = { ...this.gallery, items };
         });
@@ -11497,7 +11819,6 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
-        this.$nextTick(() => this.observeGalleryCards());
         this.schedulePlaceholderCollapse();
       }
     },
@@ -11526,7 +11847,6 @@ function galleryApp(initialSettings = {}) {
         total: Math.max(0, (this.gallery.total || 0) - removedCount),
       };
       if (options.placeholder) {
-        this.$nextTick(() => this.observeGalleryCards());
         this.schedulePlaceholderCollapse();
       }
     },
@@ -11812,7 +12132,11 @@ function galleryApp(initialSettings = {}) {
 
     async xhsLogin(action) {
       if (this.xhsBusy) return;
-      if (action === 'revoke' && !window.confirm('确认注销小红书浏览器登录态？对应订阅会停用，已归档媒体保留。')) return;
+      if (action === 'revoke' && !this.xhsRevokeConfirm) {
+        this.xhsRevokeConfirm = true;
+        return;
+      }
+      this.xhsRevokeConfirm = false;
       this.xhsLoginRevision += 1;
       if (action === 'start') {
         // 二维码直接在页面展示，登录检测失败时保留会话供重试。
@@ -11918,6 +12242,7 @@ function galleryApp(initialSettings = {}) {
         await this.api("/api/xhs/sources", { method: "POST", body: JSON.stringify(payload) });
         this.xhsNewSource.owner_key = "";
         this.xhsCreateExpanded = false;
+        this.xhsRevokeConfirm = false;
         await Promise.all([this.loadXhsSources(), this.loadSubscriptions()]);
         this.notify("success", "小红书来源已创建", "可导入与该账号标识匹配的净化 JSON 清单。");
       } catch (error) {
@@ -11989,6 +12314,17 @@ function galleryApp(initialSettings = {}) {
           reviewId: null,
         }, trigger);
       }
+    },
+
+    cancelXhsReset(sourceId) {
+      if (this.xhsBusy) return;
+      this.xhsResetSteps = { ...this.xhsResetSteps, [sourceId]: 0 };
+    },
+
+    xhsResetLabel(sourceId) {
+      const step = this.xhsResetSteps[sourceId] || 0;
+      if (step === 3 && this.xhsBusy) return "正在重置…";
+      return ["完全重置抓取", "清空历史 1/3", "不可撤销 2/3", "确认重置 3/3"][step];
     },
 
     async confirmXhsReset(source) {
@@ -12130,8 +12466,16 @@ function galleryApp(initialSettings = {}) {
       return !!this.siteSourceExpanded[String(sourceId)];
     },
 
+    cancelSiteSourceConfirmation(sourceId) {
+      const id = Number(sourceId);
+      if (this.siteValidateConfirmId === id) this.cancelSiteValidate();
+      if (this.siteClearDeleteConfirmId === id) this.cancelSiteClearDelete();
+      if (this.siteDeleteConfirmId === id) this.siteDeleteConfirmId = null;
+    },
+
     toggleSiteSourceExpanded(sourceId) {
       const key = String(sourceId);
+      this.cancelSiteSourceConfirmation(sourceId);
       this.siteSourceExpanded = {
         ...this.siteSourceExpanded,
         [key]: !this.siteSourceExpanded[key],
@@ -12253,9 +12597,14 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
+    askSiteDelete(sourceId) {
+      this.cancelSiteSourceConfirmation(sourceId);
+      this.siteDeleteConfirmId = Number(sourceId);
+    },
+
     async deleteSiteSource(source) {
-      const confirmed = window.confirm(`删除站点来源：${source.name}`);
-      if (!confirmed) return;
+      if (this.siteDeleteConfirmId !== Number(source.id)) return;
+      this.siteDeleteConfirmId = null;
       const result = await this.api(`/api/site-sources/${encodeURIComponent(source.id)}`, { method: "DELETE" });
       this.notify("success", "站点来源已删除", result.message || "来源已删除。");
       await Promise.all([this.loadSiteSources(), this.refreshStatus()]);
@@ -12310,6 +12659,7 @@ function galleryApp(initialSettings = {}) {
     askSiteValidate(sourceId) {
       const normalized = Number(sourceId);
       if (this.siteValidateConfirmId !== normalized) {
+        this.cancelSiteSourceConfirmation(sourceId);
         const source = (this.siteSources || []).find((item) => Number(item.id) === normalized);
         this.siteValidateConfirmId = normalized;
         this.siteValidateConfirmStep = 1;
@@ -12349,12 +12699,13 @@ function galleryApp(initialSettings = {}) {
       if (this.siteValidateConfirmId !== Number(sourceId)) {
         return "全量校验";
       }
-      return "再次确认校验";
+      return this.siteValidateConfirmStep >= 2 ? "确认全量校验" : "再次确认校验";
     },
 
     askSiteClearDelete(sourceId) {
       const normalized = Number(sourceId);
       if (this.siteClearDeleteConfirmId !== normalized) {
+        this.cancelSiteSourceConfirmation(sourceId);
         this.siteClearDeleteConfirmId = normalized;
         this.siteClearDeleteConfirmStep = 1;
         return;
@@ -12371,10 +12722,7 @@ function galleryApp(initialSettings = {}) {
       if (this.siteClearDeleteConfirmId !== Number(sourceId)) {
         return "清空并删除";
       }
-      if (this.siteClearDeleteConfirmStep === 1) {
-        return "再次确认";
-      }
-      return "最后确认";
+      return this.siteClearDeleteConfirmStep >= 3 ? "确认清空并删除" : `确认清空 ${this.siteClearDeleteConfirmStep}/3`;
     },
 
     async confirmSiteClearDelete(sourceId) {

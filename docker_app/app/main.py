@@ -9,7 +9,6 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Request
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -29,6 +28,7 @@ from app.services.cleanup import CleanupService
 from app.services.duplicates import DuplicateService
 from app.services.waiting import WaitingPool
 from app.services.gallery import GalleryService
+from app.services.http_compression import GalleryCompressionMiddleware
 from app.services.creators import attach_creators
 from app.services.random_browse import RandomBrowseError, RandomFeedExpired
 from app.services.legacy_import import LegacyImporter
@@ -186,7 +186,7 @@ app.include_router(create_xhs_router(lambda: XhsSyncService(db), lambda: schedul
                                    browser_gateway=xhs_browser))
 app.include_router(create_browser_router(xhs_browser, lambda: xhs_manager.worker))
 app.add_middleware(TaskPriorityMiddleware, coordinator=task_priority)
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(GalleryCompressionMiddleware)
 
 
 app.add_middleware(DataUpgradeMiddleware, upgrade=data_upgrade, templates=templates, app_title=APP_NAME)

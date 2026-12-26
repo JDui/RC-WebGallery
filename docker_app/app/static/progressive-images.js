@@ -37,6 +37,19 @@
     const seenUrls = new Map();
     const jobs = new Set();
     const warmTasks = new Map();
+    const cardLoads = new Map();
+    const neighbors = new Set();
+    const decodedNeighbors = new Map();
+    const displayed = new Map();
+    function ready(url) {
+      if (decodedNeighbors.has(url)) return true;
+      const images = displayed.get(url);
+      if (!images) return false;
+      for (const image of images) {
+        if (image.isConnected && image.complete && image.naturalWidth && image.getAttribute("src") === url) return true;
+      }
+      return false;
+    }
     let inflight = 0, passiveInflight = 0;
     function pump() {
       if (managerDisposed) return;
@@ -61,7 +74,7 @@
     function preload(url, priority = false) {
       if (managerDisposed) return { promise: Promise.resolve(null), cancel() {} };
       const image = new env.Image();
-      let resolve, settled = false, started = false, timer = null;
+      let resolve, settled = false, started = false, aborted = false, timer = null;
       const promise = new Promise((done) => { resolve = done; });
       const finish = (ok) => {
         if (settled) return;
@@ -90,18 +103,31 @@
         if (!priority) passiveInflight++;
         timer = env.setTimeout(() => finish(false), 8000);
         image.decoding = "async";
+        if (priority || job.visible) image.fetchPriority = "high";
         image.onload = async () => {
+          // Cached sources may also deliver a queued load event after complete.
+          image.onload = null;
           try { if (image.decode) await image.decode(); finish(image.naturalWidth > 0); }
           catch (_) { finish(false); }
         };
         image.onerror = () => finish(false);
         image.src = url;
-        if (image.complete && image.naturalWidth > 0) image.onload();
+        if (image.complete && image.naturalWidth > 0) image.onload?.();
       }};
       jobs.add(job);
       if (priority) waiting.unshift(job); else waiting.push(job);
       pump();
-      return {promise, cancel: () => finish(false), setVisible(value) {
+      return {promise, get aborted() { return aborted; }, cancel() { aborted = true; finish(false); }, promote() {
+        if (priority || settled) return;
+        priority = job.priority = true;
+        image.fetchPriority = "high";
+        if (started) passiveInflight--;
+        else {
+          waiting.splice(waiting.indexOf(job), 1);
+          waiting.unshift(job);
+        }
+        pump();
+      }, setVisible(value) {
         job.visible = value;
         if (started && !settled && !priority) image.fetchPriority = value ? "high" : "auto";
       }};
@@ -114,11 +140,24 @@
       for (const entry of entries) controllers.get(entry.target)?.setVisible(entry.isIntersecting);
     }, {rootMargin: env.matchMedia?.("(max-width: 760px)").matches ? "60% 0px" : "100% 0px", threshold: 0}) : null;
     function attach(image, {transition = true} = {}) {
+      // Gallery rows mount while scrolling. Reveal only the decoded image,
+      // and reserve the longer crossfade for a genuine cover replacement.
+      const cover = !!image.closest?.(".gallery-item-card");
       let latest = "", committed = "", failed = "", epoch = 0, disposed = false, suspended = false, committing = false;
       let loading = false, pending = null, old = null, animation = null, finishTimer = null;
       let decodeCancel = null;
       let visible = true, pageHidden = false, onScreen = false;
       let retryTimer = null, attempts = 0;
+      function commit(url) {
+        if (committed === url) return;
+        const prior = displayed.get(committed);
+        if (prior && prior.delete(image) && !prior.size) displayed.delete(committed);
+        committed = url;
+        if (url) {
+          if (!displayed.has(url)) displayed.set(url, new Set());
+          displayed.get(url).add(image);
+        }
+      }
       function clearRetry() {
         if (retryTimer !== null) env.clearTimeout(retryTimer);
         retryTimer = null;
@@ -175,8 +214,10 @@
         const token = ++epoch;
         const url = latest;
         const task = pending = preload(url);
+        cardLoads.set(url, task);
         task.setVisible?.(onScreen);
         const candidate = await task.promise;
+        if (cardLoads.get(url) === task) cardLoads.delete(url);
         if (pending === task) pending = null;
         if (disposed || token !== epoch || suspended) { if (candidate) retire(candidate); return; }
         if (!candidate) {
@@ -232,14 +273,15 @@
         }
         retire(candidate);
         if (disposed || token !== epoch || suspended) return;
-        committed = url;
+        commit(url);
         attempts = 0;
         loading = false;
         image.dataset.progressiveReady = "1";
         if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-ready"));
         image.style.removeProperty("opacity");
         const duration = !transition || env.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-          || (!previous && seenUrls.has(url)) ? 0 : 260;
+          || (!previous && seenUrls.has(url)) ? 0
+          : cover && !previous ? (onScreen ? 110 : 0) : 260;
         remember(url);
         const surface = old || image;
         if (!duration || !surface.animate) { finishFade(); return; }
@@ -270,7 +312,7 @@
             decodeCancel?.();
             loading = false;
             if (!url) {
-              committed = "";
+              commit("");
               finishFade();
               clearImage(image);
               delete image.dataset.progressiveReady;
@@ -304,7 +346,7 @@
             }
             finishFade();
             if (release) {
-              committed = "";
+              commit("");
               clearImage(image);
               delete image.dataset.progressiveReady;
             }
@@ -319,6 +361,7 @@
           decodeCancel?.();
           loading = false;
           finishFade();
+          commit("");
           clearImage(image);
           image.removeAttribute("data-progressive-image");
           delete image.dataset.progressiveReady;
@@ -339,16 +382,40 @@
     }
     function dispose() {
       managerDisposed = true;
+      setNeighbors([]);
       for (const controller of active) controller.dispose();
       for (const job of [...jobs]) job.cancel();
+      cardLoads.clear();
       warmTasks.clear();
       viewport?.disconnect();
       exposure?.disconnect();
       flush();
     }
+    function setNeighbors(urls) {
+      const next = new Set(urls.filter(Boolean).slice(0, 2));
+      for (const url of neighbors) {
+        if (next.has(url)) continue;
+        neighbors.delete(url);
+        // An explicit prepare() takes ownership by removing its task from
+        // warmTasks. Only speculative work is cancelled when the cursor moves.
+        warmTasks.get(url)?.cancel();
+        warmTasks.delete(url);
+        const image = decodedNeighbors.get(url);
+        if (image) retire(image);
+        decodedNeighbors.delete(url);
+      }
+      if (managerDisposed) return;
+      for (const url of next) {
+        neighbors.add(url);
+        warm(url);
+      }
+    }
     function warm(url) {
       if (!url || managerDisposed) return Promise.resolve(false);
+      if (ready(url)) return Promise.resolve(true);
       if (warmTasks.has(url)) return warmTasks.get(url).promise;
+      const card = cardLoads.get(url);
+      if (card) return card.promise.then(Boolean);
       // A fast sequence of gestures should warm only a small neighborhood,
       // never enqueue an unbounded trail of obsolete speculative thumbnails.
       while (warmTasks.size >= 8) {
@@ -357,34 +424,112 @@
         oldest.cancel();
       }
       const task = preload(url);
-      const warming = { cancel: task.cancel, promise: task.promise.then(candidate => {
+      const warming = { cancel: task.cancel, promote: task.promote, promise: task.promise.then(candidate => {
         if (warmTasks.get(url) === warming) warmTasks.delete(url);
-        if (candidate) retire(candidate);
+        if (candidate) {
+          // Keep at most two thumbnail decodes alive, never arbitrary originals.
+          if (neighbors.has(url) && !managerDisposed && candidate.naturalWidth * candidate.naturalHeight <= 6000000) {
+            decodedNeighbors.set(url, candidate);
+          } else retire(candidate);
+        }
         return !!candidate;
       }) };
       warmTasks.set(url, warming);
       return warming.promise;
     }
     function prepare(url) {
+      // A visible, decoded thumbnail already satisfies the handoff. If a
+      // neighbor is still warming, give its transfer to the viewer instead of
+      // making a second request or waiting behind passive work.
+      if (ready(url)) return {promise: Promise.resolve(true), cancel() {}};
+      const warming = warmTasks.get(url);
+      if (warming) {
+        warmTasks.delete(url);
+        warming.promote();
+        return warming;
+      }
+      const card = cardLoads.get(url);
+      if (card) {
+        // The card owns its request. A viewer cancellation must not blank it,
+        // and a virtualized card disappearing must not abort an explicit open.
+        card.promote();
+        let cancelled = false, retry, settle;
+        const promise = new Promise(resolve => { settle = resolve; });
+        card.promise.then(candidate => {
+          if (cancelled || managerDisposed) return settle(false);
+          if (candidate || !card.aborted) return settle(!!candidate);
+          // A card leaving the viewport may cancel its own transfer.
+          retry = prepare(url);
+          retry.promise.then(settle);
+        });
+        return {promise, cancel() { cancelled = true; retry?.cancel(); settle(false); }};
+      }
       const task = preload(url, true);
       return {cancel: task.cancel, promise: task.promise.then(candidate => {
         if (candidate) retire(candidate);
         return !!candidate;
       })};
     }
-    return {attach, retire, warm, prepare, flush, dispose, dirty, active};
+    return {attach, retire, warm, setNeighbors, prepare, ready, flush, dispose, dirty, active};
   }
   if (typeof module !== "undefined" && module.exports) { module.exports = {createManager}; return; }
   const manager = createManager(root);
-  root.galleryImageResources = {warm: manager.warm, prepare: manager.prepare};
+  root.galleryImageResources = {warm: manager.warm, setNeighbors: manager.setNeighbors, prepare: manager.prepare, ready: manager.ready};
   document.addEventListener("alpine:init", () => {
+    function bindImage(element, transition = true) {
+      const controller = manager.attach(element, {transition});
+      const adaptive = root.immichImages?.attach(element, controller);
+      return {
+        setSource: url => (adaptive || controller).setSource(url),
+        dispose() { adaptive?.dispose(); controller.dispose(); },
+      };
+    }
     root.Alpine.directive("progressive-src", (element, {expression, modifiers}, {evaluateLater, effect, cleanup}) => {
       // Small icons/QR codes keep their existing layout and swap decoded pixels atomically.
-      const controller = manager.attach(element, {transition: !modifiers.includes("swap")});
+      const binding = bindImage(element, !modifiers.includes("swap"));
       const evaluate = evaluateLater(expression);
-      const adaptive = root.immichImages?.attach(element, controller);
-      effect(() => evaluate((url) => (adaptive || controller).setSource(url)));
-      cleanup(() => { adaptive?.dispose(); controller.dispose(); });
+      effect(() => evaluate(url => binding.setSource(url)));
+      cleanup(() => binding.dispose());
+    });
+    root.Alpine.directive("gallery-cover", (element, {expression}, {evaluateLater, effect, cleanup}) => {
+      // A collage has at most four stable slots. Keep decoded pixels and the
+      // same Immich/progressive controller when metadata or a cover changes.
+      const slots = [];
+      const evaluate = evaluateLater(expression);
+      const trim = count => {
+        while (slots.length > count) {
+          const slot = slots.pop();
+          slot.binding.dispose();
+          slot.tile.remove();
+        }
+      };
+      const set = (image, key, value) => {
+        if (!value) image.removeAttribute(key);
+        else if (image.getAttribute(key) !== String(value)) image.setAttribute(key, value);
+      };
+      effect(() => evaluate(({tiles, title}) => root.Alpine.mutateDom(() => {
+        trim(tiles.length);
+        element.className = "photo-collage tiles-" + (tiles.length || 1);
+        tiles.forEach((data, index) => {
+          if (!slots[index]) {
+            const tile = document.createElement("div");
+            tile.className = "photo-collage-tile";
+            const image = document.createElement("img");
+            image.loading = "lazy";
+            image.decoding = "async";
+            tile.append(image);
+            element.append(tile);
+            slots.push({tile, image, binding: bindImage(image)});
+          }
+          const {image, binding} = slots[index];
+          image.alt = title;
+          set(image, "data-thumbhash", data.thumbhash);
+          set(image, "width", data.width);
+          set(image, "height", data.height);
+          binding.setSource(data.url);
+        });
+      })));
+      cleanup(() => trim(0));
     });
     root.Alpine.directive("retire-video", (element, _, {cleanup}) => {
       cleanup(() => {
@@ -404,9 +549,10 @@
   });
   document.addEventListener("visibilitychange", () => {
     for (const controller of manager.active) controller.suspend(document.hidden);
-    if (document.hidden) manager.flush();
+    if (document.hidden) { manager.setNeighbors([]); manager.flush(); }
   });
   root.addEventListener("pagehide", () => {
+    manager.setNeighbors([]);
     for (const controller of manager.active) controller.suspend(true);
     manager.flush();
   });

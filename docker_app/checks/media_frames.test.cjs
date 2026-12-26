@@ -41,7 +41,7 @@ test('media identity loads after theme and layout sheets without theme color rew
   assert.ok(stylesheetUrls.indexOf('/static/responsive-layout.css') < stylesheetUrls.indexOf('/static/media-frames.css'));
 });
 
-test('glass and compact layout rules cannot flatten media frames or cancel the normal video flow', () => {
+test('glass and compact layout rules cannot flatten media frames or change the media identity', () => {
   for (const url of stylesheetUrls.filter(url => url !== '/static/media-frames.css')) {
     const source = fs.readFileSync(path.join(appRoot, 'static', path.basename(url)), 'utf8');
     for (const rule of leafRules(source)) {
@@ -52,31 +52,30 @@ test('glass and compact layout rules cannot flatten media frames or cancel the n
   }
 });
 
-test('blue-violet and orange-white frames retain distinct palettes, 3.2px width and hover visibility', () => {
-  const live = ruleFor('.detail-card.live');
-  const video = ruleFor('.photo-card.video');
-  assert.match(live, /#20bce0, #4282f5, #7253ee, #a44de0, #d386f4/);
-  assert.match(video, /#f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed/);
-  for (const declarations of [live, video]) {
-    assert.match(declarations, /linear-gradient\(var\(--surface-strong\), var\(--surface-strong\)\) padding-box/);
-    assert.match(declarations, /border-box/);
-    assert.match(declarations, /border:\s*3\.2px solid transparent/);
+test('the same hairline and print geometry frame every media type, including missing covers', () => {
+  const frame = ruleFor('.shell .workspace .photo-card');
+  assert.match(frame, /border:\s*1px solid/);
+  assert.match(ruleFor('.shell .workspace .gallery-page'), /grid-auto-rows:\s*1fr/);
+  assert.match(ruleFor('.shell .workspace .gallery-item-card .photo-visual'), /aspect-ratio:\s*4 \/ 5/);
+  assert.match(ruleFor('.shell .workspace .gallery-item-card .photo-collage-tile img'), /object-fit:\s*cover/);
+  assert.match(css, /\.no-cover \.photo-collage::before/);
+  assert.match(ruleFor('.shell .workspace .duplicate-post-card.selected'), /outline:/);
+  assert.match(ruleFor('.detail-card.live'), /--media-accent:/);
+  assert.notEqual(ruleFor('.photo-card.live'), ruleFor('.photo-card.video'));
+  for (const type of ['live', 'video']) {
+    assert.doesNotMatch(ruleFor('.photo-card.' + type), /(?:^|;)\s*(?:border|padding|animation):/);
+    assert.match(html, new RegExp('class="photo-badge ' + type + ' photo-badge-corner"'));
   }
-  assert.match(video, /animation:\s*video-border-flow 8s ease-in-out infinite alternate/);
-  assert.match(ruleFor('.photo-card.video.is-appearing'), /card-fade-in[^;]+video-border-flow 8s ease-in-out infinite alternate/);
-  for (const selector of ['.photo-card.live:hover', '.photo-card.video:hover', '.detail-card.live:hover',
-    '.duplicate-post-card.selected.live', '.duplicate-post-card.selected.video']) {
-    assert.match(ruleFor(selector), /border-color:\s*transparent/);
-  }
+  assert.equal((html.match(/\{\{ media_marker\(\) \}\}/g) || []).length, 3);
 });
 
-test('explicit low power and reduced motion stop movement while leaving both colored frame layers intact', () => {
-  const low = ruleFor('html[data-performance-preference="low"] .photo-card.video');
+test('edge shine runs only on pointer hover, once, and respects motion preferences', () => {
+  assert.doesNotMatch(css, /\binfinite\b|video-border-flow/);
+  const hover = blockFor('@media (hover: hover) and (pointer: fine)');
+  const selector = 'html:not([data-performance-mode="low"]) .shell .workspace .photo-card:hover .photo-visual::before';
+  assert.match(ruleFor(selector, hover), /animation:\s*gallery-edge-glint/);
   const reduced = blockFor('@media (prefers-reduced-motion: reduce)');
-  for (const declarations of [low, ruleFor('.photo-card.video', reduced), ruleFor('.photo-card.video.is-appearing', reduced)]) {
-    assert.match(declarations, /animation:\s*none/);
-    assert.doesNotMatch(declarations, /(?:background|border)(?:-[a-z-]+)?\s*:/);
-  }
+  assert.match(ruleFor('.shell .workspace .photo-card:hover .photo-visual::before', reduced), /animation:\s*none/);
 });
 
 test('gallery, recent updates, duplicates and detail use media flags independently of source kind', () => {

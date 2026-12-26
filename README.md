@@ -9,7 +9,7 @@ RC-WebGallery 是一个面向个人收藏与自托管场景的多平台媒体采
 - **动态与媒体采集**：支持 B 站九图动态和 Live Photo 拉取，保留动态正文、发布时间及来源信息；根目录的 <code>bili_9pics_downloader.py</code> 与 <code>LivePhoto/</code> 目录保留对应的采集脚本。
 - **相簿浏览**：按动态或图片视图浏览图库，支持按时间、年份、月份、来源类型和订阅筛选；可按标题、正文或订阅源搜索，并将动态加入收藏。
 - **触屏浏览**：图片和视频支持上下滑动切换、短距离快速甩动与取消回位；图片支持围绕双指中心缩放，放大后单指平移。Live Photo 单击仍立即播放／暂停。交互约定与验证范围见 [移动端触屏审查](docs/mobile-touch-review.md)。
-- **连续操作响应**：图库追加与查看器游标避免反复扫描全部已加载内容；主动查看预留图片加载通道，来源切换取消过期读取。性能基线、回归范围和未验证项见 [前端响应审查](docs/frontend-responsiveness-review.md)。
+- **连续浏览时**，图库按屏幕大小挂载附近卡片，最近更新折叠时只渲染首行。打开图片可复用已显示的缩略图或接管预加载请求。浏览器实测与适用范围见[图库交互性能对照](docs/gallery-interaction-performance.md)和[此前的前端响应审查](docs/frontend-responsiveness-review.md)。
 - **最近更新**：把近期新增内容按动态聚合，直接查看本次同步带来的文件、图片和 Live Photo 变化。
 - **重复检测**：对图库图片进行相似内容检测，支持查看重复组、忽略重复组、选择保留项，以及将不需要的动态放入垃圾桶。
 - **审核与过滤**：对命中过滤规则的动态进入待审核列表，并保留过滤日志；审核项可以查看原始动态、放行下载或永久忽略。关键词和长图等规则可在设置中调整。
@@ -21,7 +21,7 @@ RC-WebGallery 是一个面向个人收藏与自托管场景的多平台媒体采
 
 ## 效果展示
 
-以下图片均由 <code>docker_app/scripts/seed_review_data.py</code> 生成隔离的占位图片、视频和 SQLite 数据后截取。它们不读取仓库中的 <code>storage/</code>，也不包含真实账号、二维码、订阅或外部服务内容。
+图库首页用本地模拟数据和示例插画，在项目页面中截取。其余截图使用 <code>docker_app/scripts/seed_review_data.py</code> 生成的隔离数据。截图不包含真实账号、二维码或个人媒体。
 
 ![图库浏览与筛选](docs/images/gallery.png)
 
@@ -83,22 +83,22 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
-v12.42 修复小红书视频被通用二进制响应类型误拦的问题，分开统计新增下载与历史重试。v12.41 兼容小红书「赞过」和「点赞」页签，等待首屏数据后再翻页。Chromium 启动和退出时自动检查失效锁，保留登录数据。v12.40 退订 UP 主时同时删除相关内容。联动时，已归档贴文移入 Immich 回收站，待审贴文在本地清理。v12.39 修复退订后重启和定时拉取自动补回默认订阅的问题。v12.38 修正最近更新中的视频图标和数量，补齐视频卡片与手机播放器的整帖删除、确认和取消按钮。v12.37 将定时、手动和升级数据库备份统一限制为最新两份有效快照，修复图库硬链接缺少 Immich 映射时无法移入回收站的问题。v12.36 支持按更新组一键归档，所有组迁移结束后合并通知 Immich 扫描。任务队列新增状态筛选、历史搜索与移动端紧凑布局。v12.35 新帖先进入待审区，在「最近更新」点击「已阅」后后台归档。启用 Immich 缩略图时停用图库查重。站点同步跳过已删除素材和 MJK 推荐小图。v12.34 优先使用文章发布日期，重启后延续站点同步计划，复用实况原封面并清理旧倒放与空目录。v12.33 精简离线镜像，修复联动删除后返回贴文列表时的闪烁与跳位。v12.32 修复 Immich 联动删除时预览映射与原件不一致的问题。v12.31 修正 Live Photo 播放时机。缩略图保持静止，打开或切换大图时沿用已选播放模式。v12.30 新增 Rust 缩略图头部检查和订阅新增后自动请求 Immich 扫描，改进实况自动播放、瀑布流滚动、连续删除与预览图重试。v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
+v12.43 优化图库首屏滚动、大图预览与相邻图片切换，统一卡片封面和多步确认按钮的位置，更新抓取图标。v12.42 修复小红书视频被通用二进制响应类型误拦的问题，分开统计新增下载与历史重试。v12.41 兼容小红书「赞过」和「点赞」页签，等待首屏数据后再翻页。Chromium 启动和退出时自动检查失效锁，保留登录数据。v12.40 退订 UP 主时同时删除相关内容。联动时，已归档贴文移入 Immich 回收站，待审贴文在本地清理。v12.39 修复退订后重启和定时拉取自动补回默认订阅的问题。v12.38 修正最近更新中的视频图标和数量，补齐视频卡片与手机播放器的整帖删除、确认和取消按钮。v12.37 将定时、手动和升级数据库备份统一限制为最新两份有效快照，修复图库硬链接缺少 Immich 映射时无法移入回收站的问题。v12.36 支持按更新组一键归档，所有组迁移结束后合并通知 Immich 扫描。任务队列新增状态筛选、历史搜索与移动端紧凑布局。v12.35 新帖先进入待审区，在「最近更新」点击「已阅」后后台归档。启用 Immich 缩略图时停用图库查重。站点同步跳过已删除素材和 MJK 推荐小图。v12.34 优先使用文章发布日期，重启后延续站点同步计划，复用实况原封面并清理旧倒放与空目录。v12.33 精简离线镜像，修复联动删除后返回贴文列表时的闪烁与跳位。v12.32 修复 Immich 联动删除时预览映射与原件不一致的问题。v12.31 修正 Live Photo 播放时机。缩略图保持静止，打开或切换大图时沿用已选播放模式。v12.30 新增 Rust 缩略图头部检查和订阅新增后自动请求 Immich 扫描，改进实况自动播放、瀑布流滚动、连续删除与预览图重试。v12.29 精简手机顶栏和右滑菜单，增加贴文进出时的标题栏过渡。v12.28 修复详情背景、缩略图清晰度切换和上下翻图时的闪烁。手机顶栏贴合安全区，可从图库中部右滑打开侧栏。主进程新增 Rust 内存管理。v12.27 为 Immich 自动堆叠加入 Rust 流式处理。v12.26 新增 Immich 连接设置、缩略图缓存和回收站同步，支持本地回退。此前版本将小红书短视频封面放在视频目录的 `.covers` 中，保留图文和实况照片，修正多种实况标识冲突。首次启动会备份数据库，核对并合并旧副本，详情见下方「小红书个人点赞」。图库引用变化时自动重新核对待清理文件，查重操作按分组校验，并包含移动端导航和查看器触控修复，以及连续浏览与资源加载的响应优化。验证范围见[移动端触控审查](docs/mobile-touch-review.md)与[前端响应审查](docs/frontend-responsiveness-review.md)。使用以下命令构建 Linux amd64 镜像及 tar：
 
 ~~~bash
 docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:runtime-amd64 .
 mkdir -p dist
-docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.42-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.42_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
-docker load -i dist/zzs-bili-gallery_v12.42_amd64.tar
+docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.43-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.43_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
+docker load -i dist/zzs-bili-gallery_v12.43_amd64.tar
 ~~~
 
-精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.34-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
+精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.42-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.42_amd64.tar
-docker image inspect zzs-bili-gallery:12.42-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.43_amd64.tar
+docker image inspect zzs-bili-gallery:12.43-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -126,7 +126,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.42_amd64.tar
+docker load -i zzs-bili-gallery_v12.43_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -186,7 +186,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.42-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.43-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -196,7 +196,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.42"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.42-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.42_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.43"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.43-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.43_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -216,7 +216,7 @@ Immich 按路径收录文件。保留 `/zzs/sites`、`/zzs/images` 和实况目�
 
 1. 展开 **连接设置**，填写 ZZS 可访问的服务器地址（例如 `http://immich-server:2283`，可省略 `/api`）和外部库所有者的 API 密钥。缓存引用需要 `asset.read`、`asset.view`。
 2. 点击 **自动识别并保存**。ZZS 会从图库和站点原文件中抽样，通过 [Immich 的媒体搜索接口](https://github.com/immich-app/immich/blob/main/server/src/controllers/search.controller.ts) 核对相对路径、媒体类型和可用的文件大小，自动确定外部库及挂载路径。只有一个匹配位置时直接保存，有多个时点选对应位置。无需修改 Compose 或重启。
-3. 勾选“我确认项目图库已接入 Immich”，点击“检测并启用”。ZZS 会核对库、路径和媒体类型，识别普通站点硬链接、实况配对和小红书视频封面。至少匹配一项且试读成功才切换。查看匹配数和总数，未覆盖的图片暂时显示原图，视频可使用已有封面。首次全量匹配，之后约每 5 分钟按 Immich 的更新时间增量同步。拉取本身不会通知 Immich。点击更新组右下角的「已阅」后，ZZS 在所有排队组迁移和清理结束、且至少有一条归档成功时，统一请求[扫描已绑定的外部库](https://github.com/immich-app/immich/blob/main/server/src/controllers/library.controller.ts)。这一步需要管理员密钥具备 `library.update` 权限。扫描由 Immich 异步执行。ZZS 在提交后约 15、60、180 秒补查增量，随后沿用常规同步。未启用缓存或没有新增时不请求扫描。手动“重新检测”和卸载缩略图前仍会核对全库，设置页匹配数和可清理量以最近一次全量检测为准。
+3. 勾选“我确认项目图库已接入 Immich”，点击“检测并启用”。ZZS 会核对库、路径和媒体类型，识别普通站点硬链接、实况配对和小红书视频封面。至少匹配一项且试读成功才切换。查看匹配数和总数，未覆盖的图片暂时显示原图，视频可使用已有封面。首次全量匹配，之后约每 5 分钟按 Immich 的更新时间增量同步。拉取本身不会通知 Immich。点击更新组顶部操作栏的「已阅」后，ZZS 在所有排队组迁移和清理结束、且至少有一条归档成功时，统一请求[扫描已绑定的外部库](https://github.com/immich-app/immich/blob/main/server/src/controllers/library.controller.ts)。这一步需要管理员密钥具备 `library.update` 权限。扫描由 Immich 异步执行。ZZS 在提交后约 15、60、180 秒补查增量，随后沿用常规同步。未启用缓存或没有新增时不请求扫描。手动“重新检测”和卸载缩略图前仍会核对全库，设置页匹配数和可清理量以最近一次全量检测为准。
 4. 需要释放空间时，核对文件数和估算大小，点击“卸载本地缩略图”并再次确认。后台重新比对两边的索引，逐个下载并解码对应的 Immich 缩略图，只删除仍匹配、未变化的 ZZS `.thumbs` WebP 文件。无法读取、未匹配或受保护的文件保留。任务中断前已删除的文件不会自动恢复，可重新检测后继续。原图、视频、封面、实况配对、订阅图标和 Immich 资产均保留。
 
 如果识别失败，先确认 ZZS 有原文件且 Immich 已扫描这些文件，然后重试。也可在 **高级设置 → 手动指定图库** 中填写外部库 UUID 和挂载路径（Immich 容器中对应 ZZS `data` 的绝对路径）。手动列出外部库才需要[管理员的 `library.read` 权限](https://github.com/immich-app/immich/blob/main/server/src/controllers/library.controller.ts)。没有唯一匹配时，ZZS 会保留原配置。
@@ -394,19 +394,19 @@ Live Photo 以同序号的静态图和 MP4 视频分别保存，并在图库中�
 
 界面层级、顶栏与内容对齐、卡片操作占位、设置控件、浮层边界及全屏切换的修正依据见 [GUI 布局规范检查记录](docs/gui-layout-review.md)。记录区分源码和自动回归已经验证的约束，以及仍需真实设备画面验收的视觉项目。
 
-界面与内网检测页的圆角统一使用 `docker_app/app/static/ui-tokens.css` 中的令牌：按钮和表单控件 10px、卡片 12px、外框及弹窗 18px、内嵌缩略图和标签 8px。组合按钮外框按内层圆角加内边距计算；开关、进度轨道和圆形状态点保留功能形状。
+界面与内网检测页通过 `docker_app/app/static/ui-tokens.css` 设置基础圆角。图库的照片卡片使用独立的外框和封面圆角，桌面为 18px 和 13px，手机为 15px 和 11px。
 
 图库与动态详情共用单档 thumb 缩略图，默认短边 368px、WebP 质量 50；存储及配置兼容字段沿用 `.thumbs/small`、`small_thumb_edge` 和 `small_thumb_quality`。查看器再加载原图。升级自动迁移原有默认值，保留自定义参数，并通过页面索引版本更新补齐缩略图。旧 thumb 与 tiny 媒体派生图纳入垃圾文件统计和清理；头像、原图和仍作为有效封面的文件保留。
 
 “设置 → 界面”支持宽屏切换单张简易封面，默认仍为多图聚合；单张封面的随机选图默认开启，两项均保存在服务端。随机候选从整组媒体抽取并随索引保存，避免缓存刷新时封面跳动。动态详情下滑后保留紧凑顶部栏，提供标题、上一篇、下一篇和关闭入口。
 
-图片按视口流式加载，全局最多并发 6 个预加载与解码任务；离屏卡片释放图片源，移除视频节点时停止播放并释放资源。卡片刷新通过稳定 key 原位合并，已显示图片再次出现时不重复淡入；本地图库页面缓存最多保留 12 份，质量记录有上限。全屏查看器的彩虹加载层使用淡入淡出，并遵循系统减少动画偏好。
+图片按视口加载。缩略图和预览的调度队列最多同时运行 6 个任务，其中后台任务最多占 5 个。打开查看器时优先复用已解码的封面，提前准备相邻两张预览。当前查看器可缓存最多两张已浏览的原图，关闭即释放。Immich 继续遵循用户选择的加载模式。
 
-相关回归检查：`node --test docker_app/checks/gallery_loading.test.cjs docker_app/checks/image_resources.test.cjs`，以及在 `docker_app` 目录执行 `PYTHONPATH=. python -m pytest -q checks/test_thumbnail_policy.py`。
+图库布局与图片加载的回归检查可运行 `node --test docker_app/checks/gallery_performance.test.cjs docker_app/checks/layout_stability.test.cjs docker_app/checks/image_resources.test.cjs`。
 
 图库卡片显示内容作者：小红书使用笔记作者用户名，B 站使用 UP 主名称，站点使用站点名。贴文详情的时间后显示“ - 作者名”，作者文字可直接打开对应主页；订阅分组仍使用原订阅名。历史小红书记录未保存用户名时先显示作者 ID，后续扫描或重试媒体会补齐用户名。
 
-图库、最近更新和重复内容沿用 3.2 像素的媒体类型边框。视频为橙金流光，Live Photo 为蓝紫渐变，普通照片保留细边框。图库同时显示文字角标，详情里的 Live Photo 也保留蓝紫边框。悬停时边框仍可见，开启系统“减少动态效果”后，视频边框保留颜色并停止流动。
+图库以统一的 4∶5 封面和固定两行文字展示动态。横竖图按比例裁切封面，原图比例不变。缺少封面时保留等高占位。图库、最近更新和重复内容统一使用细边框，Live Photo 和视频通过带图标的角标区分。指针悬停时边缘高光只扫过一次，低功耗及系统减少动态效果模式会关闭该动效。
 
 排序通过“随机 / 按序”药丸切换；按序依次提供“最近入库、最新发布、最早发布”，切回按序时保留本次选择。设置中的“默认随机”开关决定打开或重新进入全部项目时是否使用随机排序，关闭时初始使用最近入库。
 

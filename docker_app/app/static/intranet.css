@@ -25,8 +25,7 @@ body {
     -webkit-backdrop-filter: blur(20px);
 }
 .connection-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 28px; min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-.connection-mark { display: grid; place-items: center; flex: 0 0 auto; width: 32px; height: 32px; border: 1px solid rgba(255, 255, 255, .8); border-radius: var(--radius-control); background: linear-gradient(150deg, #719ce9, #526fdb 50%, #46a8b4); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 3px 8px rgba(72, 106, 181, .15); }
-.connection-mark svg { width: 26px; height: 26px; stroke: #fff; stroke-width: 1.4; }
+.connection-mark { display: block; flex: none; width: 32px; height: 32px; }
 h1 { margin: 0; font-size: 24px; font-weight: 650; line-height: 1.35; letter-spacing: -.025em; }
 .connection-copy { margin: 8px 0 20px; color: #5d6e88; font-size: 13px; line-height: 1.6; }
 .connection-target { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px; align-items: baseline; min-width: 0; padding: 10px 12px; border: 1px solid rgba(83, 109, 153, .15); border-radius: var(--radius-card); background: rgba(232, 239, 250, .5); font-size: 12px; line-height: 1.6; }

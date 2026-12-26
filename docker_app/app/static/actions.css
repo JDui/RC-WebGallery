@@ -1,0 +1,796 @@
+/* The mark, navigation glyphs and group dividers occupy the same rail
+   whether the labels are visible or collapsed. */
+.shell:not(.compact-layout) .sidebar {
+    padding: 12px 9px;
+    transition: width var(--duration-base) var(--ease-fluid), transform var(--duration-base) var(--ease-fluid);
+}
+.shell:not(.compact-layout) .sidebar .sidebar-head {
+    display: grid;
+    grid-template-columns: 44px minmax(0,1fr);
+    justify-content: start;
+    gap: 7px;
+    margin: 0 0 10px;
+    padding: 0 0 10px;
+}
+.shell:not(.compact-layout) .sidebar.collapsed .sidebar-head { grid-template-columns: 44px; gap: 0; }
+.shell:not(.compact-layout) .brand-toggle {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 13px;
+    background: transparent;
+    box-shadow: none;
+    transform: none;
+}
+.sidebar .brand-toggle .rc-brand { width: 35px; height: 35px; }
+.sidebar .brand-toggle .brand-toggle-arrow {
+    position: absolute;
+    right: -2px;
+    bottom: 0;
+    width: 16px;
+    height: 16px;
+    padding: 1px;
+    color: var(--rc-brand);
+    stroke-width: 2.6;
+    border: 1px solid var(--rc-rule);
+    background: var(--rc-surface);
+    box-shadow: 0 1px 3px #0a1a3e20;
+    border-radius: 50%;
+}
+.sidebar.collapsed .brand-toggle-arrow { transform: rotate(180deg); }
+.shell .sidebar .brand-toggle:hover .brand-toggle-arrow { color: #fff; background: var(--rc-brand); }
+.sidebar .brand-block .brand-identity h1 { font-size: .955rem; }
+.shell:not(.compact-layout) .sidebar .nav-section .sidebar-link {
+    display: grid;
+    grid-template-columns: 44px minmax(0,1fr) auto;
+    column-gap: 0;
+    padding: 5px 8px 5px 0;
+    width: 100%;
+    transform: none;
+}
+.shell:not(.compact-layout) .sidebar.collapsed .nav-section .sidebar-link {
+    grid-template-columns: 44px;
+    padding-right: 0;
+    justify-content: start;
+}
+.shell:not(.compact-layout) .sidebar .sidebar-link .link-badge { justify-self: center; }
+.shell:not(.compact-layout) .sidebar .nav-section .section-label {
+    display: flex;
+    align-items: center;
+    position: relative;
+    min-height: 24px;
+    padding: 0 10px;
+    white-space: nowrap;
+}
+.shell:not(.compact-layout) .sidebar .nav-section .section-label-button {
+    min-height: 30px;
+    padding: 0;
+    justify-content: start;
+    transform: none;
+}
+.shell:not(.compact-layout) .sidebar .section-label-button .section-label-chevron {
+    order: -1;
+    margin-inline: 18px;
+    flex: 0 0 8px;
+}
+.sidebar.collapsed .nav-section .section-label:not(button) {
+    color: transparent;
+    overflow: hidden;
+    text-indent: -999px;
+}
+.sidebar.collapsed .nav-section .section-label:not(button)::after {
+    content: "";
+    position: absolute;
+    left: 11px;
+    width: 22px;
+    height: 1px;
+    background: var(--rc-rule);
+}
+.sidebar.collapsed .section-label-button > span:first-child { display: none; }
+.shell.compact-layout .sidebar .sidebar-head {
+    margin: 0 0 10px;
+    padding: 0 0 8px;
+    gap: 8px;
+}
+.shell.compact-layout .sidebar:not(.collapsed) {
+    padding-top: calc(1px + var(--gallery-safe-top));
+    /* Mirror the workspace gutter and the inset of the top bar's menu button. */
+    padding-left: calc(max(8px, env(safe-area-inset-left)) + 5px);
+}
+.shell.compact-layout .sidebar .sidebar-head .mobile-only.icon-button {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    min-width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
+}
+.shell.compact-layout .sidebar .section-label-button { min-height: 44px; }
+
+/* A confirm action owns its full footprint for the entire interaction.
+   The adjacent cancel button never pushes it or the preceding toolbar. */
+.shell .workspace .action-pair {
+    display: inline-grid;
+    grid-template-columns: var(--action-cancel, 34px) var(--action-width, 92px);
+    gap: 6px;
+    align-items: center;
+    flex: none;
+}
+.shell .workspace .action-pair > button {
+    inline-size: 100%;
+    min-inline-size: 0;
+    block-size: 34px;
+    padding-inline: 4px;
+    margin: 0;
+    white-space: nowrap;
+    justify-content: center;
+    transform: none;
+}
+.shell .workspace .action-pair .action-cancel {
+    display: grid;
+    place-items: center;
+    grid-column: 1;
+    grid-row: 1;
+    visibility: hidden;
+    padding: 0;
+}
+.shell .workspace .action-pair .action-cancel.is-visible { visibility: visible; }
+.action-pair .action-main { grid-column: 2; grid-row: 1; }
+.shell .workspace .action-pair .action-main.is-confirming {
+    color: var(--danger);
+    background: color-mix(in srgb,var(--danger) 9%,var(--rc-surface));
+    border-color: color-mix(in srgb,var(--danger) 40%,transparent);
+}
+.shell .workspace .action-pair .action-main.is-confirming:hover {
+    color: #fff;
+    background: #ac2840;
+    border-color: transparent;
+}
+.shell .workspace .task-board .cancel-current { inline-size: 6.4em; }
+.shell .workspace .task-board .cancel-queued { inline-size: 8.4em; }
+.shell .workspace .task-board :is(.cancel-current,.cancel-queued,.task-history-toggle) {
+    flex: none;
+    padding-inline: 4px;
+    white-space: nowrap;
+    transform: none;
+}
+.shell .workspace .task-board .task-history-toggle { inline-size: 7em; }
+.task-board .history-filter-row { display: flex; align-items: start; gap: 8px; padding-inline-end: var(--task-pad); }
+.task-board .history-filter-row .task-filters { flex: 1; min-width: 0; padding-inline-end: 0; }
+.shell .workspace .trash-item-row .trash-choices {
+    display: grid;
+    grid-template-columns: 34px repeat(2, 78px);
+    gap: 6px;
+    flex: none;
+    align-items: center;
+}
+.shell .workspace .trash-choices button { margin: 0; width: 100%; padding-inline: 3px; min-width: 0; height: 34px; white-space: nowrap; transform: none; }
+.shell .workspace .trash-choices .restore-dismiss { display: grid; place-items: center; visibility: hidden; }
+.shell .workspace .trash-choices .restore-dismiss.is-visible { visibility: visible; }
+.shell .workspace .page-toolbar .steady-refresh { min-inline-size: 5.6em; }
+@media (max-width:760px), (pointer:coarse) {
+    .shell .workspace .action-pair { --action-cancel: 44px; }
+    .shell .workspace .action-pair > button,
+    .shell .workspace .trash-choices button { block-size: 44px; min-height: 44px; }
+    .shell .workspace .trash-item-row .trash-choices { grid-template-columns: 44px repeat(2, 78px); }
+    .shell .workspace .task-board .task-history-toggle { min-height: 44px; }
+}
+@media (max-width: 640px) {
+    .task-board .history-filter-row {
+        display: grid;
+        align-items: center;
+        grid-template-columns: minmax(0,1fr) auto;
+        padding: 0 var(--task-pad) 12px;
+    }
+    .task-board .history-filter-row .task-filters { display: contents; }
+    .task-board .history-filter-row .task-search { grid-column: 1 / -1; }
+    .task-board .history-filter-row.no-history-toggle select { grid-column: 1 / -1; }
+    .task-board .history-filter-row select { min-width: 0; width: 100%; }
+    .shell .workspace .task-history .action-pair { --action-width: 76px; }
+}
+
+/* A confirmation keeps the same focusable button in a fixed grid track.
+   Reserve the second track before showing Cancel, including in a flex row. */
+.settings-grid {
+    --settings-action-height: 34px;
+    --settings-cancel-width: 56px;
+    --settings-short-width: 84px;
+    --settings-action-gap: 6px;
+    --settings-short-pair: calc(var(--settings-short-width) + var(--settings-action-gap) + var(--settings-cancel-width));
+}
+.shell .workspace .settings-grid .settings-action-pair {
+    --action-width: 150px;
+    display: inline-grid;
+    grid-template-columns: minmax(0, 1fr) var(--settings-cancel-width);
+    column-gap: var(--settings-action-gap);
+    align-items: center;
+    width: min(100%, calc(var(--action-width) + var(--settings-action-gap) + var(--settings-cancel-width)));
+    min-width: 0;
+    flex: none;
+    vertical-align: middle;
+}
+.shell .workspace .settings-grid .settings-action-short { --action-width: var(--settings-short-width); }
+.shell .workspace .settings-grid .settings-theme-reset { --action-width: 106px; }
+.shell .workspace .settings-grid .settings-cleanup-actions {
+    --action-width: 154px;
+    grid-template-columns: minmax(0, 1fr) 32px var(--settings-cancel-width);
+}
+.shell .workspace .settings-grid .settings-cleanup-actions .help-button {
+    justify-self: center;
+    min-width: 0;
+}
+.shell .workspace .settings-grid .settings-action-pair > button:not(.help-button),
+.shell .workspace .settings-grid button.settings-fold-trigger {
+    width: 100%;
+    height: var(--settings-action-height);
+    min-height: var(--settings-action-height);
+    min-width: 0;
+    padding: 0 6px;
+    justify-content: center;
+    line-height: 1.25;
+    transform: none;
+    translate: none;
+}
+.shell .workspace .settings-grid button.settings-fold-trigger { width: min(100%, 124px); }
+.settings-grid .settings-card > .settings-action-pair { margin-top: 10px; }
+.settings-grid .danger-sub-card > .settings-action-pair { margin-top: 0; }
+
+/* Use the card width, since desktop columns can be narrower than a tablet. */
+.settings-grid .thumbnail-level-grid { container-type: inline-size; }
+.settings-grid .thumbnail-level-row {
+    grid-template-columns: 54px repeat(2, minmax(0, 1fr)) var(--settings-short-pair);
+}
+.settings-grid .settings-icon-reset-row {
+    grid-template-columns: minmax(0, 1fr) var(--settings-short-pair);
+}
+@container (max-width: 460px) {
+    .settings-grid .thumbnail-level-row { grid-template-columns: 54px repeat(2, minmax(0, 1fr)); }
+    .settings-grid .thumbnail-level-row > .settings-action-pair { grid-column: 1 / -1; }
+}
+@container (max-width: 300px) {
+    .settings-grid .thumbnail-level-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .settings-grid .thumbnail-level-row > strong { grid-column: 1 / -1; }
+    .settings-grid .settings-icon-reset-row { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .settings-grid {
+        --settings-action-height: 44px;
+        --settings-cancel-width: 58px;
+    }
+    .shell .workspace .settings-grid .settings-cleanup-actions {
+        --action-width: 164px;
+        grid-template-columns: minmax(0, 1fr) 44px var(--settings-cancel-width);
+    }
+}
+
+/* The overview has no pull controls but shares the same four tab stops. */
+.shell .workspace .subscription-overview-pane .page-toolbar > .button-row,
+.shell .workspace .page-toolbar .subscription-segmented {
+    width: 100%;
+    min-width: 0;
+}
+.shell .workspace .page-toolbar .subscription-segmented {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.shell .workspace .page-toolbar .subscription-segmented > button {
+    min-width: 0;
+    padding-inline: 4px;
+}
+
+/* Each pair keeps two tracks. Cancel borrows the adjacent track, so the
+   original action keeps its DOM node, keyboard focus, hit area and center. */
+.shell .workspace .page-toolbar:has(.subscription-pull-actions) > .subscription-pull-actions,
+.shell .workspace .sub-action-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+    gap: 6px;
+    width: min(100%, 264px);
+    min-width: 0;
+    justify-self: end;
+}
+.shell .workspace .subscription-card-actions.sub-action-bar {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    justify-self: stretch;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+.shell .workspace .sub-action-pair { flex: 0 0 min(100%, 264px); }
+.shell .workspace .sub-action-tools {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+.sub-action-tools[inert] { opacity: .55; }
+.shell .workspace .sub-action-tools > button { min-width: 80px; }
+.shell .workspace :is(.sub-action-pair,.subscription-pull-actions) > button {
+    width: 100%;
+    min-width: 0;
+    min-height: 34px;
+    padding: 3px 5px;
+    line-height: 1.25;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    transform: none;
+    translate: none;
+}
+.shell .workspace .sub-action-pair > [data-sub-action="clear-logs"] { grid-column: 2; }
+.shell .workspace :is(.sub-action-pair,.subscription-pull-actions) > button.secondary-button.danger-confirm {
+    color: #fff;
+    border-color: transparent;
+}
+.shell .workspace .subscription-card .sub-action-warning {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: .8rem;
+    color: var(--danger);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow-anchor: none;
+}
+.shell .workspace .subscription-card .site-validate-pages {
+    display: grid;
+    justify-self: end;
+    grid-template-columns: auto minmax(70px,110px);
+    background: var(--rc-field);
+    border-color: var(--rc-rule);
+    color: var(--rc-dim);
+    overflow-anchor: none;
+}
+
+/* The same disclosure target stays at the trailing edge with or without
+   the body. A long site address must not widen the grid on expansion. */
+.shell .workspace :is([data-testid="section-subscriptions"],[data-testid="section-sites"],[data-testid="section-xhs"]) .subscription-card-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    transform: none;
+    translate: none;
+    min-height: 34px;
+}
+.shell .workspace .subscription-card :is(.subscription-card-body,.subscription-card-title) {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+    .shell .workspace .sub-action-bar .sub-action-tools {
+        display: grid;
+        width: 100%;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .shell .workspace .sub-action-tools > button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .shell .workspace .sub-action-bar .sub-action-pair { flex-basis: 100%; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .shell .workspace :is(.sub-action-tools,.sub-action-pair,.subscription-pull-actions) > button,
+    .shell .workspace :is([data-testid="section-subscriptions"],[data-testid="section-sites"],[data-testid="section-xhs"]) .subscription-card-head {
+        min-height: 44px;
+    }
+}
+@media (max-width: 599px) {
+    .shell .workspace .page-toolbar:has(.subscription-pull-actions) > .subscription-pull-actions { width: 100%; }
+}
+@media (max-width: 380px) {
+    .shell .workspace .subscription-segmented .tab-search-icon { display: none; }
+}
+
+/* A single disclosure and review row stays above the recent-update grid. */
+.workspace :is(.recent-updates-view, .duplicate-view) {
+    --group-action-height: 34px;
+}
+.workspace .recent-update-group-main { background: var(--rc-surface); }
+.workspace .recent-update-group-head { margin-bottom: 0; }
+.workspace .recent-update-group-head > div { min-width: 0; overflow-wrap: anywhere; }
+.workspace .recent-update-actions {
+    position: sticky;
+    top: var(--page-toolbar-top, 70px);
+    z-index: 5;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 92px 110px;
+    align-items: center;
+    gap: 8px;
+    padding-block: 9px;
+    background: var(--rc-surface);
+    border-radius: 10px;
+    overflow-anchor: none;
+}
+.workspace .recent-update-actions > .inline-tag {
+    justify-self: start;
+    max-width: 100%;
+    white-space: normal;
+}
+.workspace .recent-update-actions .recent-update-toggle { grid-column: 2; margin: 0; }
+.workspace .recent-update-actions .recent-group-review {
+    grid-column: 3;
+    min-width: 0;
+    margin: 0;
+    white-space: normal;
+    text-align: center;
+}
+.workspace .recent-update-actions .review-result {
+    width: 100%;
+    min-width: 0;
+    min-height: var(--group-action-height);
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+}
+
+/* Two permanent tracks. The chosen button stays in its own cell while the
+   other one becomes Cancel. Warnings never push the active control sideways. */
+.workspace .duplicate-group-actions {
+    display: grid;
+    width: min(100%, 17rem);
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    align-self: start;
+}
+.workspace .duplicate-group-warning,
+.workspace .duplicate-post-warning {
+    color: var(--rc-tone);
+    border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent);
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--danger) 6%, var(--rc-surface));
+    padding: 7px 9px;
+    font-size: .78rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.workspace .duplicate-group-warning { grid-column: 1 / -1; }
+.workspace .duplicate-post-actions { position: relative; }
+.workspace .duplicate-post-warning {
+    position: absolute;
+    inset: auto 7px calc(100% + 4px);
+    z-index: 3;
+}
+.shell .workspace .recent-update-actions button,
+.shell .workspace :is(.duplicate-group-actions, .duplicate-post-actions) > button {
+    width: 100%;
+    min-width: 0;
+    height: var(--group-action-height);
+    min-height: var(--group-action-height);
+    padding: 0 5px;
+    text-align: center;
+    white-space: nowrap;
+    transform: none;
+}
+.shell .workspace .recent-updates-view .page-toolbar button:not(.help-button) {
+    min-width: 5.5em;
+}
+.shell .workspace .duplicate-view .page-toolbar button:not(.help-button) {
+    min-width: 6.5em;
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .workspace :is(.recent-updates-view, .duplicate-view) { --group-action-height: 44px; }
+}
+@media (max-width: 760px) {
+    .workspace .recent-update-actions { grid-template-columns: minmax(0, 1fr) 76px 96px; gap: 5px; }
+    .workspace .recent-update-actions .inline-tag { padding-inline: 5px; }
+    .workspace .recent-update-actions .review-result { font-size: .75rem; }
+    .workspace .duplicate-group-actions { width: 100%; }
+    .shell .workspace .duplicate-post-actions > button { font-size: .77rem; }
+}
+
+/* The initiating action and its confirmation occupy the same rectangle.
+   Cancel uses the adjacent slot; neither the label nor a changed count
+   participates in sizing the rest of the controls. */
+.detail-shell, .xhs-video-head { --media-control: 34px; }
+.shell .workspace .photo-card, .detail-card { --mini-control: 29px; }
+@media (max-width: 760px), (any-pointer: coarse) {
+    .detail-shell, .xhs-video-head { --media-control: 44px; }
+    .shell .workspace .photo-card, .detail-card { --mini-control: 44px; }
+}
+
+/* Gallery, recent updates and detail thumbnails. */
+.shell .workspace .photo-card .photo-footer .card-trash-zone:has(button) {
+    position: relative;
+    inset: auto;
+    flex: none;
+}
+.photo-card .card-trash-zone:has(button), .detail-card .detail-card-trash:has(button) {
+    width: var(--mini-control);
+    height: var(--mini-control);
+}
+.media-mini-confirm {
+    position: relative;
+    display: flex;
+    flex-direction: row-reverse;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    width: 100%;
+    height: 100%;
+}
+.shell .workspace .photo-card .photo-footer .card-trash-zone button,
+.detail-shell .detail-card .card-trash-zone button {
+    flex: none;
+    width: var(--mini-control);
+    height: var(--mini-control);
+    min-width: var(--mini-control);
+    min-height: var(--mini-control);
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+    transform: none;
+    white-space: nowrap;
+}
+.shell .workspace .photo-card .photo-footer .media-mini-confirm .mini-confirm-button,
+.detail-shell .detail-card .media-mini-confirm .mini-confirm-button {
+    display: grid;
+    place-items: center;
+    background: #ae3046;
+    color: #fff;
+    border: 0;
+    box-shadow: none;
+    border-radius: 8px;
+}
+.shell .workspace .photo-card .photo-footer .media-mini-confirm .cancel-card-trash,
+.detail-shell .detail-card .media-mini-confirm .cancel-card-trash {
+    background: var(--rc-field);
+    color: var(--rc-tone);
+    border: 1px solid var(--rc-rule);
+    border-radius: 8px;
+    box-shadow: none;
+}
+.shell .workspace .photo-card .photo-footer:has(.media-mini-confirm) .photo-stats,
+.shell .workspace .gallery-item-card .photo-meta:has(.media-mini-confirm) h4 {
+    visibility: hidden;
+}
+.media-delete-summary {
+    flex: none;
+    white-space: nowrap;
+    color: var(--rc-dim);
+    font-size: 11px;
+    background: var(--rc-surface);
+    padding: 4px;
+    border-radius: 6px;
+}
+@media (max-width: 760px), (any-pointer: coarse) {
+    .shell .workspace .gallery-item-card .photo-meta:has(.media-mini-confirm) .card-byline {
+        visibility: hidden;
+    }
+    .media-delete-summary {
+        position: absolute;
+        right: 0;
+        bottom: calc(100% + 3px);
+        padding-inline: 7px;
+    }
+}
+
+/* Keep the long-press action in its original menu, including the second tap. */
+.media-context-menu-panel {
+    width: min(288px, calc(100vw - 24px));
+}
+.media-context-menu-panel button {
+    justify-content: center;
+    font-size: 13px;
+    line-height: 18px;
+    min-height: 48px;
+    padding: 6px;
+    gap: 6px;
+    transform: none;
+}
+.media-context-menu-panel button[data-confirming="true"] {
+    color: #fff;
+    background: #ae3046;
+}
+.media-context-menu-panel .media-menu-cancel {
+    margin-top: 4px;
+    color: var(--rc-tone);
+    background: var(--rc-field);
+}
+
+/* Expanded and compact details share one sticky toolbar. */
+.detail-backdrop .detail-shell {
+    padding-top: 0;
+    scrollbar-gutter: stable;
+}
+.detail-shell .detail-sticky-bar {
+    height: auto;
+    background: var(--rc-surface);
+    padding: 10px 0;
+}
+.detail-shell .detail-sticky-bar .detail-action-bar {
+    position: static;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-height: 0;
+    padding: 5px;
+    overflow: visible;
+}
+.detail-shell .detail-action-bar .detail-action-context {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    flex: 1 1 0;
+    overflow: hidden;
+}
+.detail-shell .detail-action-bar .detail-compact-title {
+    padding-inline-start: 6px;
+    color: var(--rc-tone);
+}
+.detail-shell .detail-action-bar .detail-density-control {
+    height: var(--media-control);
+    flex: none;
+}
+.detail-shell .detail-sticky-bar .detail-action-bar button,
+.xhs-video-backdrop .xhs-video-head-actions button {
+    position: static;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    height: var(--media-control);
+    min-height: var(--media-control);
+    width: var(--media-control);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1.2;
+    white-space: nowrap;
+    transform: none;
+    border-radius: 9px;
+}
+.detail-shell .detail-action-bar .detail-post-nav:disabled {
+    cursor: default;
+    opacity: .38;
+}
+.media-source-slot, .detail-shell .detail-action-bar .detail-trash-slot,
+.xhs-video-head-actions .video-delete-slot {
+    display: flex;
+    align-items: center;
+    flex: none;
+    width: var(--media-control);
+    height: var(--media-control);
+    min-width: 0;
+    margin: 0;
+}
+.detail-shell .detail-action-bar .detail-trash-slot { width: 158px; }
+.detail-shell .detail-action-bar .detail-trash-confirm,
+.detail-shell .detail-sticky-bar .detail-action-bar .detail-trash-slot button {
+    width: 100%;
+    gap: 0;
+}
+.detail-shell .detail-trash-button svg { margin-right: 5px; }
+.detail-shell .detail-head .detail-head-copy { padding-right: 0; }
+.detail-text-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 6px;
+}
+.detail-content-text {
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 20px;
+    line-height: 1.55;
+    font-weight: 600;
+    color: var(--rc-tone);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.detail-text-line.expanded .detail-content-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.detail-shell .detail-head .detail-content-toggle {
+    flex: 0 0 64px;
+    width: 64px;
+    height: var(--media-control);
+    margin: 0;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    padding: 0;
+    color: var(--rc-tone);
+    background: var(--rc-wash);
+    border-radius: 8px;
+    transform: none;
+}
+.detail-delete-summary { display: none; }
+@media (max-width: 760px) {
+    .detail-shell .detail-sticky-bar { padding-block: 8px; }
+    .detail-shell .detail-sticky-bar .detail-action-bar {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        justify-items: center;
+        gap: 4px;
+        padding: 3px;
+    }
+    .detail-shell .detail-action-bar .detail-action-context {
+        grid-row: 2;
+        grid-column: 1 / -1;
+        width: 100%;
+        height: 22px;
+        justify-content: center;
+    }
+    .detail-shell .detail-action-bar .detail-action-context .detail-head-metrics {
+        display: flex;
+        margin: 0;
+    }
+    .detail-shell .detail-action-bar .detail-action-context.is-confirming :is(.detail-head-metrics, .detail-compact-title) {
+        display: none;
+    }
+    .detail-shell .detail-action-bar .detail-compact-title {
+        text-align: center;
+        font-size: 12px;
+    }
+    .detail-shell .detail-action-bar .detail-trash-slot { width: var(--media-control); }
+    .detail-shell .detail-action-bar .detail-density-control,
+    .detail-shell .detail-action-bar .detail-trash-slot button span { display: none; }
+    .detail-shell .detail-trash-button svg { margin-right: 0; }
+    .detail-content-text { font-size: 16px; padding-top: 9px; }
+    .detail-delete-summary {
+        display: block;
+        font-size: 12px;
+        color: var(--danger);
+        text-align: center;
+    }
+}
+@media (max-width: 350px) {
+    .detail-backdrop .detail-shell { padding-inline: 4px; }
+    .detail-shell .detail-sticky-bar .detail-action-bar { gap: 2px; padding-inline: 2px; }
+}
+
+/* In video and detail, Cancel temporarily takes the source link's place. */
+.xhs-video-backdrop .xhs-video-head-actions .video-note-favorite {
+    width: var(--media-control);
+    min-width: var(--media-control);
+    height: var(--media-control);
+}
+.xhs-video-backdrop .xhs-video-head-actions .video-fullscreen-action { width: 68px; }
+.xhs-video-head-actions .video-trash-confirm { width: 100%; }
+.xhs-video-shell:has(.video-trash-confirm) .video-feed-status {
+    top: calc(98px + env(safe-area-inset-top));
+}
+.xhs-video-head-actions .video-delete-summary {
+    position: absolute;
+    top: calc(100% - 18px);
+    right: max(12px, env(safe-area-inset-right));
+    border-radius: 8px;
+    padding: 6px 9px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: #fff;
+    background: #261622eb;
+    pointer-events: none;
+}
+
+/* The viewer's upper spacer also holds Cancel. Reserve its height to keep
+   the centered toolbar and all three pagination controls still. */
+.viewer-floating .viewer-toolbar-actions .viewer-delete-slot,
+.viewer-floating .viewer-toolbar-actions .viewer-cancel-slot {
+    width: 48px;
+    flex: 0 0 var(--viewer-control-size);
+    height: var(--viewer-control-size);
+}
+.viewer-floating .viewer-toolbar-actions .viewer-delete-slot button,
+.viewer-floating .viewer-toolbar-actions .viewer-cancel-slot button {
+    width: 100%;
+    height: var(--viewer-control-size);
+    padding: 0 1px;
+    transform: none;
+    font-size: 11px;
+    line-height: 1.2;
+    text-align: center;
+    white-space: normal;
+    text-wrap: balance;
+}

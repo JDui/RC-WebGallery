@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({ ResizeObserver } = {}) {
+function setup() {
   const timers = new Map(), frames = new Map(), scrolls = [], animations = [];
   let id = 0, app, domStart = 0, domEstimate = 320;
   const anchorEstimates = [];
@@ -50,7 +50,7 @@ function setup({ ResizeObserver } = {}) {
     scrollTo(x, y) { window.scrollY = typeof x === 'object' ? x.top : y; },
   };
   const context = vm.createContext({ window, document, localStorage: { getItem: () => null, setItem() {} },
-    Date, Intl, URLSearchParams, AbortController, console, ResizeObserver,
+    Date, Intl, URLSearchParams, AbortController, console, queueMicrotask,
     getComputedStyle: element => window.getComputedStyle(element) });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/static/app.js'), 'utf8'), context);
   app = context.galleryApp();
@@ -60,7 +60,7 @@ function setup({ ResizeObserver } = {}) {
   app.scrollDirection = 'down'; app.galleryPreloadDistance = () => 200;
   app.galleryItemKey = item => item?.item_key || '';
   app.cssEscape = value => value;
-  for (const name of ['pruneGalleryWindowCaches', 'observeGalleryCards', 'observeGalleryLoadSentinel',
+  for (const name of ['observeGalleryLoadSentinel',
     'stopHoverPreviewByCard', 'scrollViewTop']) app[name] = () => {};
   app.$nextTick = callback => Promise.resolve(callback?.());
   return { app, window, document, timers, frames, scrolls, animations, grid, body, anchorEstimates,
@@ -98,85 +98,109 @@ test('virtual window compensation waits for measured spacer bindings to flush', 
   } finally { dispose(); }
 });
 
-test('virtual window height is measured after the narrow masonry spans are installed', async () => {
-  const state = setup(), { app, Alpine, dispose } = withAlpine(state);
-  const query = state.document.querySelector;
-  let masonryReady = false;
-  state.document.querySelector = selector => selector === '.gallery-page'
-    ? { getBoundingClientRect: () => ({ height: masonryReady ? 1280 : 1920 }) } : query(selector);
-  app.observeGalleryCards = () => { masonryReady = true; };
-  try {
-    app.shiftGalleryWindowIfNeeded(); await Alpine.nextTick(); await tick();
-    assert.equal(app.galleryEstimatedPageHeight, 640, 'use the committed masonry geometry, not its temporary normal rows');
-    assert.deepEqual(state.scrolls, [240]);
-  } finally { dispose(); }
+test('measuring a grid uses one box and includes its fractional row gap', () => {
+  const { app, window } = setup();
+  app.galleryGridColumns = 2;
+  let reads = 0;
+  app.$refs = {galleryPage: {getBoundingClientRect() { reads++; return {height: 650.25}; }}};
+  window.getComputedStyle = () => ({rowGap: '8.5px'});
+  app.measureGalleryWindow();
+  assert.equal(reads, 1);
+  assert.equal(app.galleryRowPitch, 329.375);
 });
 
 for (const operation of ['batch', 'payload']) {
-  test(`${operation} updates measure page height after installing masonry`, () => {
-    const { app, document } = setup();
-    const query = document.querySelector;
-    let masonryReady = false;
-    document.querySelector = selector => selector === '.gallery-page'
-      ? { getBoundingClientRect: () => ({ height: masonryReady ? 1280 : 1920 }) } : query(selector);
-    app.observeGalleryCards = () => { masonryReady = true; };
+  test(`${operation} updates measure fallback height only after the DOM flush`, () => {
+    const { app } = setup();
+    const pending = [];
+    app.$nextTick = callback => pending.push(callback);
     if (operation === 'batch') app.queueGalleryBatch([{ item_key: 'new-item' }], app.galleryRenderToken);
     else app.applyGalleryPagePayload({ items: app.gallery.items, page_size: 2 }, 1, 'replace');
+    assert.equal(app.galleryEstimatedPageHeight, 320);
+    for (const callback of pending) callback();
     assert.equal(app.galleryEstimatedPageHeight, 640);
   });
 }
 
-test('masonry batches geometry reads and does not rewrite unchanged spans or stale targets', () => {
-  let observer;
-  class ResizeObserver {
-    constructor(callback) { this.callback = callback; observer = this; this.targets = new Set(); }
-    observe(card) { this.targets.add(card); }
-    unobserve(card) { this.targets.delete(card); }
-    disconnect() { this.targets.clear(); }
-  }
-  const { app, document } = setup({ ResizeObserver });
-  const events = [];
-  function card(name, height, width = 180) {
-    const attributes = new Set(); let span = '';
-    return { isConnected: true, height, width,
-      get offsetWidth() { events.push(`read-width:${name}`); return this.width; },
-      get offsetHeight() { events.push(`read-height:${name}`); return this.height; },
-      style: { get gridRowEnd() { return span; }, set gridRowEnd(value) { events.push(`write-span:${name}`); span = value; },
-        removeProperty() { events.push(`write-clear:${name}`); span = ''; } },
-      hasAttribute: attribute => attributes.has(attribute),
-      setAttribute(attribute) { events.push(`write-attribute:${name}`); attributes.add(attribute); },
-      removeAttribute(attribute) { events.push(`write-remove:${name}`); attributes.delete(attribute); },
-    };
-  }
-  const first = card('first', 200), second = card('second', 320), hidden = card('hidden', 200, 0);
-  hidden.style.gridRowEnd = 'span 20'; hidden.setAttribute('data-masonry-measured');
-  let cards = [first, second, hidden];
-  document.querySelectorAll = () => cards;
-  app.narrowViewport = true;
-  const assertBatched = () => {
-    const firstWrite = events.findIndex(event => event.startsWith('write-'));
-    assert.ok(firstWrite >= 0);
-    assert.equal(events.slice(firstWrite).some(event => event.startsWith('read-')), false,
-      'changing one card must not force the next card geometry read');
+test('changing density preserves the original item and its offset within the first visible row', async () => {
+  const { app, window } = setup();
+  app.gallery.items = Array.from({length: 360}, (_, index) => ({item_key: String(index)}));
+  Object.assign(app, { galleryGridColumns: 4, galleryRowPitch: 350, galleryBlockSize: 12,
+    galleryRenderStart: 156, galleryRenderEnd: 180 });
+  window.scrollY = 40.25 * 350;
+  app.resolveGalleryColumns = () => 2;
+  app.$refs = {galleryPage: {clientWidth: 960, isConnected: true,
+    getBoundingClientRect: () => ({height: app.galleryWindowSize() / 2 * 650 - 16})}};
+  window.getComputedStyle = () => ({rowGap: '16px'});
+  app.updateGalleryBlockSize();
+  await tick();
+  assert.equal(app.galleryRenderStart, 158);
+  assert.equal(window.scrollY, 80.25 * 650);
+});
+
+test('a measured gallery window contains a screen and three extra rows', () => {
+  const { app } = setup();
+  assert.equal(app.galleryWindowSize(), 4, 'use the fallback capacity before measuring the grid');
+  app.galleryGridColumns = 5;
+  app.galleryBlockSize = 20;
+  app.galleryRowPitch = 133.25;
+  assert.equal(app.galleryWindowSize(), 35);
+  assert.equal(app.gallery.page_size, 2, 'the API page size stays independent of the render window');
+});
+
+test('virtual spacers keep fractional row pitch and count the partially filled final row', () => {
+  const { app } = setup();
+  app.gallery.items = Array.from({ length: 47 }, (_, index) => ({ item_key: `item-${index}` }));
+  app.galleryGridColumns = 4;
+  app.galleryRowPitch = 137.375;
+  app.galleryBlockSize = 16;
+  app.galleryRenderStart = 12;
+  app.galleryRenderEnd = 29;
+  app.galleryTopPixels = 999;
+  assert.equal(app.galleryVirtualSpacerStyle('top'), 'height: 412.125px;');
+  assert.equal(app.galleryVirtualSpacerStyle('bottom'), 'height: 549.5px;');
+  app.galleryRenderStart = 0;
+  app.galleryRenderEnd = 47;
+  assert.equal(app.galleryVirtualSpacerStyle('top'), 'display: none;');
+  assert.equal(app.galleryVirtualSpacerStyle('bottom'), 'display: none;');
+});
+
+test('the measured grid shifts by complete rows and returns to the first row at the top', async () => {
+  const { app, document, window, scrolls } = setup();
+  app.gallery.items = Array.from({ length: 105 }, (_, index) => ({ item_key: `item-${index}` }));
+  app.galleryGridColumns = 5;
+  app.galleryRowPitch = 133.25;
+  app.galleryBlockSize = 20;
+  app.galleryRenderStart = 5;
+  app.galleryRenderEnd = 40;
+  let virtualTop = -1084;
+  app.$refs = {
+    galleryPage: {
+      getBoundingClientRect() {
+        const top = virtualTop + app.galleryRenderStart / app.galleryGridColumns * app.galleryRowPitch;
+        const height = 7 * app.galleryRowPitch;
+        return { top, bottom: top + height, height };
+      },
+    },
   };
-  events.length = 0; app.observeNarrowMasonry(); assertBatched();
-  assert.equal(first.style.gridRowEnd, 'span 18');
-  assert.equal(second.style.gridRowEnd, 'span 28');
-  assert.equal(hidden.style.gridRowEnd, 'span 20', 'hidden cards retain their last useful span');
-  assert.equal(events.filter(event => event === 'read-height:first').length, 1);
-  events.length = 0;
-  observer.callback(cards.map(target => ({ target })));
-  assert.equal(events.some(event => event.startsWith('write-')), false, 'unchanged resize delivery must not cause another layout');
-  first.height = 260; events.length = 0;
-  observer.callback(cards.map(target => ({ target }))); assertBatched();
-  assert.equal(first.style.gridRowEnd, 'span 23');
-  cards = [first, hidden]; app.observeNarrowMasonry(); events.length = 0;
-  observer.callback([{ target: second }]);
-  assert.equal(events.length, 0, 'queued entries for unobserved cards are ignored');
-  app.narrowViewport = false; app.observeNarrowMasonry(); events.length = 0;
-  observer.callback([{ target: first }]);
-  assert.equal(events.length, 0, 'a late narrow-layout callback cannot rewrite a wide layout');
-  assert.equal(first.style.gridRowEnd, '');
+  const queryCards = document.querySelectorAll;
+  document.querySelectorAll = selector => {
+    assert.ok(!selector.startsWith('.gallery-item-card'), 'the measured window does not need individual card geometry');
+    return queryCards(selector);
+  };
+  app.shiftGalleryWindowIfNeeded();
+  await tick();
+  assert.equal(app.galleryRenderStart, 35, 'leave one row before the row at the viewport top');
+  assert.equal(app.galleryRenderEnd, 70);
+  assert.deepEqual(scrolls, [], 'exact spacers preserve scroll position');
+
+  virtualTop = 120;
+  window.scrollY = 0;
+  app.shiftGalleryWindowIfNeeded();
+  await tick();
+  assert.equal(app.galleryRenderStart, 0);
+  assert.equal(app.galleryRenderEnd, 35);
+  assert.deepEqual(scrolls, []);
 });
 
 for (const reason of ['reset', 'navigation', 'request', 'modal', 'scroll']) {
@@ -192,7 +216,6 @@ for (const reason of ['reset', 'navigation', 'request', 'modal', 'scroll']) {
       await Alpine.nextTick(); await tick();
       assert.deepEqual(state.scrolls, []);
       if (reason === 'scroll') assert.equal(state.window.scrollY, 535, 'keep the user/momentum scroll position');
-      for (const timer of state.timers.values()) if (timer.delay === 80) timer.callback();
       assert.equal(app.galleryWindowShiftLock, false);
     } finally { dispose(); }
   });
@@ -201,14 +224,21 @@ for (const reason of ['reset', 'navigation', 'request', 'modal', 'scroll']) {
 test('an old window unlock cannot release a newer shift, even after a reset at the first page', async () => {
   const state = setup(), { app, Alpine, dispose } = withAlpine(state);
   try {
+    // Hold the final spacer flush, then deliver it after a newer shift owns
+    // the lock. Normal completion no longer waits on a fixed unlock timer.
+    let finishOldFlush;
+    app.$nextTick = callback => callback ? Alpine.nextTick(callback)
+      : new Promise(resolve => { finishOldFlush = resolve; });
     app.shiftGalleryWindowIfNeeded(); await Alpine.nextTick(); await tick();
-    const oldRelease = [...state.timers.values()].find(timer => timer.delay === 80).callback;
+    assert.equal(app.galleryWindowShiftLock, true);
+    app.$nextTick = Alpine.nextTick;
     app.resetGalleryWindowToTop(); await Alpine.nextTick();
     state.window.scrollY = 500;
     app.shiftGalleryWindowIfNeeded();
     assert.equal(app.galleryWindowShiftLock, true);
-    oldRelease();
-    assert.equal(app.galleryWindowShiftLock, true, 'stale timer does not own the new lock');
+    finishOldFlush();
+    await Promise.resolve();
+    assert.equal(app.galleryWindowShiftLock, true, 'stale flush does not own the new lock');
     app.resetGalleryWindowToTop();
     app.galleryWindowShiftRaf = state.window.requestAnimationFrame(() => {});
     app.resetGalleryWindowToTop();

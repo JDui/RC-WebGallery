@@ -2,10 +2,11 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
+    <link rel="icon" type="image/svg+xml" href="/static/rc-gallery.svg?v=2">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>数据升级 · {{ app_title }}</title>
-    <link rel="stylesheet" href="/static/ui-tokens.css?v=data-layout-3">
-    <link rel="stylesheet" href="/static/intranet.css?v=data-layout-3">
+    <link rel="stylesheet" href="/static/ui-tokens.css?v=data-layout-4">
+    <link rel="stylesheet" href="/static/intranet.css?v=data-layout-5">
     <style>
         progress { width:100%; height:8px; margin:20px 0 8px; accent-color:#637bd0; }
         .upgrade-detail { overflow-wrap:anywhere; white-space:pre-wrap; }
@@ -15,7 +16,10 @@
 </head>
 <body data-upgrade-page>
     <main class="connection-card" aria-labelledby="upgrade-title">
-        <header class="connection-brand">{{ app_title }}</header>
+        <header class="connection-brand">
+            <img class="connection-mark" src="/static/rc-gallery.svg?v=2" alt="" width="32" height="32">
+            <span>{{ app_title }}</span>
+        </header>
         <h1 id="upgrade-title">正在升级数据</h1>
         <p class="connection-copy" id="upgrade-message" role="status" aria-live="polite">正在读取迁移进度</p>
         <progress id="upgrade-progress" max="100" value="0" aria-label="升级进度"></progress>
@@ -25,6 +29,6 @@
         <button type="button" class="connection-fallback" id="upgrade-resume" hidden>继续升级</button>
         <noscript><p>请启用 JavaScript 以查看升级进度。升级完成后刷新页面。</p></noscript>
     </main>
-    <script src="/static/data-upgrade.js?v=data-layout-3"></script>
+    <script src="/static/data-upgrade.js?v=data-layout-4"></script>
 </body>
 </html>

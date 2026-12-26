@@ -1,6 +1,6 @@
 # Repack a compatible runtime after Python/JS-only updates. For changes to
 # dependencies or native workers, build Dockerfile first and pass that tag.
-ARG PATCH_BASE_IMAGE=zzs-bili-gallery:12.34-amd64
+ARG PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64
 ARG TOOLS_IMAGE=rust:1.96-bookworm
 FROM ${TOOLS_IMAGE} AS tools
 FROM ${PATCH_BASE_IMAGE} AS compact

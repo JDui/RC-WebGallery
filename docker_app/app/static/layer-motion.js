@@ -182,13 +182,17 @@
     const destination = rectOf(element);
     if (!destination || typeof element.animate !== "function") return Promise.resolve(true);
     const settings = preference(phase);
+    // A viewer already has the image under the pointer. Keep that image
+    // opaque through the zoom instead of fading it in twice with the scrim.
+    const zoomIn = key === "viewer" && phase === "enter" && settings.spatial;
+    if (zoomIn) settings.duration = 150;
     const source = settings.spatial ? (phase === "enter" ? origin?.rect : returnRect(origin)) : null;
     const pivot = stablePivot(key, destination, interrupted, previous);
     const transformOrigin = pivot ? `${pivot.x}px ${pivot.y}px` : "50% 50%";
     const local = source ? originTransform(source, destination, pivot) : fullTransform;
     const opening = phase === "enter";
     const start = interrupted ? { ...interrupted, transform: settings.spatial ? interrupted.transform : fullTransform }
-      : { transform: opening ? local : fullTransform, opacity: opening ? (source ? .18 : 0) : 1 };
+      : { transform: opening ? local : fullTransform, opacity: opening && !zoomIn ? (source ? .18 : 0) : 1 };
     const end = { transform: opening ? fullTransform : local, opacity: opening ? 1 : 0 };
     let resolve;
     const result = new Promise(done => { resolve = done; });
@@ -204,7 +208,7 @@
       ], { duration: settings.duration, easing, fill: "both" }));
       if (backdrop && backdrop !== element && typeof backdrop.animate === "function") {
         record.animations.push(backdrop.animate([
-          { opacity: backdropInterrupted?.opacity ?? (opening ? 0 : 1) }, { opacity: opening ? 1 : 0 },
+          { opacity: backdropInterrupted?.opacity ?? (opening && !zoomIn ? 0 : 1) }, { opacity: opening ? 1 : 0 },
         ], { duration: settings.duration, easing: "ease-out", fill: "both" }));
       }
       const completions = record.animations.map(animation => animation.finished);

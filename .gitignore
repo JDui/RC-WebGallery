@@ -34,6 +34,7 @@ docker_app/checks/*
 !docker_app/checks/test_site_publication.py
 !docker_app/checks/test_waiting_pool.py
 !docker_app/checks/test_immich_cache.py
+!docker_app/checks/test_http_compression.py
 immich-cache.key
 immich-trash.key
 immich-cache.sqlite3*

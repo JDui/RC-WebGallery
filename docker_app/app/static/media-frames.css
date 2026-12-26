@@ -1,49 +1,239 @@
-/* Media identity colors are independent of the theme tint and glass treatment.
-   Keep the established 3.2px frame (2px + 60%) in every layout. */
+/* A single mat for every print. Media type belongs to the image label,
+   never to border width, grid dimensions or a looping animation. */
 .photo-card.live,
 .detail-card.live {
-    background:
-        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
-        linear-gradient(135deg, #20bce0, #4282f5, #7253ee, #a44de0, #d386f4) border-box;
-    border: 3.2px solid transparent;
+    --media-accent: #88ebff;
+    --media-foil: #9076e6;
 }
-
 .photo-card.video {
-    background:
-        linear-gradient(var(--surface-strong), var(--surface-strong)) padding-box,
-        linear-gradient(120deg, #f59e0b, #fff7ed, #fb923c, #ffffff, #c2410c, #fff7ed) border-box;
-    border: 3.2px solid transparent;
-    background-repeat: no-repeat;
-    background-size: 100% 100%, 210% 100%;
-    animation: video-border-flow 8s ease-in-out infinite alternate;
+    --media-accent: #ffce84;
+    --media-foil: #ed9255;
+}
+.shell .workspace .photo-card,
+.shell .workspace .photo-card:not(.live,.video),
+.detail-shell .detail-card.live {
+    --mat: 5px;
+    --frame-radius: 18px;
+    --media-foil-default: var(--rc-brand);
+    background: var(--rc-surface);
+    border: 1px solid color-mix(in srgb, var(--rc-tone) 9%, transparent);
+    border-radius: var(--frame-radius);
+    box-shadow: 0 1px 2px #132a4a08, 0 4px 12px #18365c06;
+    transform: none;
+}
+.shell .workspace .photo-card .photo-visual {
+    margin: var(--mat) var(--mat) 0;
+    border-radius: calc(var(--frame-radius) - var(--mat));
+    isolation: isolate;
+}
+.shell .workspace .photo-card .photo-visual::after {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px #1018280d;
+}
+.shell .workspace .gallery-page {
+    grid-auto-rows: 1fr;
+    align-items: stretch;
+}
+.gallery-stage .gallery-virtual-page { overflow-anchor: none; }
+.shell .workspace .gallery-item-card {
+    /* The keyed list already limits the number of cards. An intrinsic-size
+       estimate for offscreen rows would invalidate the measured row pitch. */
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+    min-width: 0;
+}
+.shell .workspace .gallery-item-card .photo-visual {
+    aspect-ratio: 4 / 5;
+    min-height: 0;
+    height: auto;
+}
+.shell .workspace .gallery-item-card .photo-collage {
+    aspect-ratio: auto;
+    height: 100%;
+    position: absolute;
+    inset: 0;
+}
+.shell .workspace .gallery-item-card .photo-collage-tile img { object-fit: cover; }
+.gallery-item-card.no-cover .photo-collage {
+    display: grid;
+    grid-template: 1fr / 1fr;
+    place-items: center;
+}
+.shell .workspace .gallery-item-card.no-cover .photo-collage::before {
+    content: "暂无封面";
+    color: var(--rc-dim);
+    font-size: .78rem;
+}
+.shell .workspace .gallery-item-card.no-cover .photo-collage { background: var(--rc-field); }
+.gallery-item-card.deleted-placeholder-card .gallery-card-content { visibility: hidden; }
+.gallery-item-card .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
+
+/* Title and byline keep the same baselines with a long caption, no actions
+   or the inline deletion confirmation. Keep the open button card-relative. */
+.shell .workspace .gallery-page .gallery-item-card .photo-meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: 29px 20px;
+    align-items: center;
+    column-gap: 4px;
+    padding: 6px 13px 11px;
+}
+.shell .workspace .gallery-page .gallery-item-card .photo-meta h4 {
+    display: block;
+    grid-area: 1 / 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: .94rem;
+    font-weight: 600;
+    line-height: 1.45;
+}
+.shell .workspace .gallery-page .gallery-item-card .card-byline {
+    grid-area: 2 / 1 / 3 / -1;
+    margin: 0;
+    align-self: end;
+}
+.shell .workspace .gallery-page .gallery-item-card .card-byline .card-date {
+    font-size: .71rem;
+    font-weight: 400;
+}
+.shell .workspace .gallery-page .gallery-item-card .photo-footer {
+    grid-area: 1 / 2;
+    z-index: 3;
+    margin: 0 -6px 0 0;
+    min-height: 0;
+    align-items: center;
+}
+.shell .workspace .gallery-page .gallery-item-card .mini-trash-button:not(:hover) { color: color-mix(in srgb,var(--rc-dim) 80%,transparent); }
+.shell .workspace .gallery-page .gallery-item-card .trash-icon { width: 16px; height: 16px; }
+.shell .workspace .gallery-item-card .photo-meta:has(.mini-confirm-row) .photo-footer {
+    grid-area: 1 / 1 / -1 / -1;
+    height: 100%;
+    margin: 0;
+    background: var(--rc-surface);
+}
+.shell .workspace .gallery-item-card .photo-meta:has(.mini-confirm-row) :is(h4,.card-byline) { visibility: hidden; }
+
+/* A small corner signature carries the media color. The translucent base
+   provides contrast over both night photos and white backgrounds. */
+.shell .workspace .photo-card .photo-badge-corner { display: none; }
+.shell .workspace .photo-card.live:not(.video) .photo-badge-corner.live,
+.shell .workspace .photo-card.video .photo-badge-corner.video,
+.shell .workspace .photo-card .photo-count-badge,
+.detail-shell .detail-card .photo-badge.live {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: white;
+    background: #111b2db3;
+    border: 0;
+    box-shadow: inset 0 0 0 1px #ffffff20;
+    border-radius: 99px;
+    font-size: .69rem;
+    font-weight: 500;
+    line-height: 1;
+    padding: 0 8px;
+    height: 23px;
+    white-space: nowrap;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+.shell .workspace .photo-card .photo-count-badge {
+    right: 9px;
+    bottom: 9px;
+    z-index: 2;
+    font-size: .72rem;
+    font-variant-numeric: tabular-nums;
+}
+.shell .workspace .photo-card .photo-badge-corner { left: 9px; bottom: 9px; top: auto; }
+.shell .workspace .photo-card .photo-badge-corner svg { width: 15px; height: 15px; color: var(--media-accent); }
+.shell .workspace .photo-card .photo-count-badge svg { width: 13px; height: 13px; }
+.detail-shell .detail-card .photo-badge.live { color: var(--media-accent); }
+.shell .workspace .photo-card .favorite-button {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+    right: calc(var(--mat) + 2px);
+    top: calc(var(--mat) + 2px);
+    padding: 0;
+    border: 7px solid transparent;
+    border-radius: 50%;
+    background: #121d3359 padding-box;
+    box-shadow: inset 0 0 0 1px #ffffff4a;
+    color: white;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+}
+.shell .workspace .photo-card .favorite-button.active {
+    background-color: #fffcf0;
+    color: #d47a08;
+    box-shadow: inset 0 0 0 1px #ffedbf;
+}
+.shell .workspace .photo-card .favorite-button.active .favorite-icon { fill: #ffa921; }
+.shell .workspace .duplicate-post-card.selected {
+    outline: 2px solid var(--rc-brand);
+    outline-offset: -2px;
 }
 
-.photo-card.video.is-appearing {
-    animation: card-fade-in 260ms var(--ease-soft) both, video-border-flow 8s ease-in-out infinite alternate;
-}
-
-.photo-card.live:hover,
-.photo-card.video:hover,
-.detail-card.live:hover,
-.duplicate-post-card.selected.live,
-.duplicate-post-card.selected.video {
-    border-color: transparent;
-}
-
-@keyframes video-border-flow {
-    0% { background-position: 0 0, 0% 50%; }
-    100% { background-position: 0 0, 100% 50%; }
-}
-
-/* Reduced motion removes movement, not the media-type indication. */
-html[data-performance-mode="low"] .photo-card.video:not(.recent-update-card),
-html[data-performance-preference="low"] .photo-card.video {
-    animation: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .photo-card.video,
-    .photo-card.video.is-appearing {
-        animation: none;
+@media (hover: hover) and (pointer: fine) {
+    .shell .workspace .photo-card:hover,
+    .shell .workspace .photo-card:not(.live,.video):hover {
+        border-color: color-mix(in srgb, var(--media-foil,var(--media-foil-default)) 45%, var(--rc-surface));
+        box-shadow: 0 4px 8px #1a305408, 0 10px 22px #152e5412;
     }
+    .shell .workspace .photo-card .favorite-button:hover { background-color: #fff; color: #d47a08; }
+    html:not([data-performance-mode="low"]) .shell .workspace .photo-card:hover .photo-visual::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: 3;
+        border: 1px solid transparent;
+        border-radius: inherit;
+        pointer-events: none;
+        background: linear-gradient(115deg,transparent 36%,#ffffffed 49%,transparent 62%) 100% 50% / 320% 100% border-box;
+        mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
+        mask-composite: exclude;
+        animation: gallery-edge-glint 480ms ease-out both;
+    }
+}
+@keyframes gallery-edge-glint {
+    from { background-position: 100% 50%; }
+    to { background-position: 0% 50%; }
+}
+@media (max-width: 760px), (pointer: coarse) {
+    .shell .workspace .gallery-page .gallery-item-card .photo-footer:not(:has(.mini-confirm-row)) {
+        grid-row: 1 / -1;
+        margin-right: -9px;
+    }
+    .shell .workspace .gallery-page .gallery-item-card .photo-meta:has(.mini-trash-button:not(.cancel-card-trash)) .card-byline { grid-column: 1; }
+}
+@media (max-width: 760px) {
+    .shell .workspace .gallery-skeleton-card .skeleton-lines { height: 58px; padding: 13px 10px; }
+    .shell .workspace .gallery-skeleton-grid .gallery-skeleton-card,
+    .shell .workspace .gallery-page .gallery-item-card {
+        --mat: 4px;
+        --frame-radius: 15px;
+    }
+    .shell .workspace .gallery-page .gallery-item-card .photo-meta {
+        grid-template-rows: 26px 18px;
+        padding: 5px 10px 9px;
+    }
+    .shell .workspace .gallery-page .gallery-item-card .photo-meta h4 { font-size: .855rem; }
+    .shell .workspace .photo-card .photo-badge-corner,
+    .shell .workspace .photo-card .photo-count-badge { height: 21px; padding: 0 6px; gap: 3px; font-size: .655rem; bottom: 7px; }
+    .shell .workspace .photo-card .photo-badge-corner { left: 7px; }
+    .shell .workspace .photo-card .photo-count-badge { right: 7px; }
+}
+html[data-performance-mode="low"] .shell .workspace .photo-card { box-shadow: none; }
+@media (prefers-reduced-motion: reduce) {
+    .shell .workspace .photo-card:hover .photo-visual::before { animation: none !important; content: none !important; }
+    .shell .workspace .photo-card:hover .photo-visual img { transform: none; }
 }

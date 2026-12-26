@@ -22,7 +22,7 @@
     animation: none;
 }
 img[data-progressive-image]:not([src]) { color: transparent; font-size: 0; }
-.viewer-stage-image { transition: transform var(--duration-base) var(--ease-fluid), opacity 280ms ease-out; }
+.viewer-stage-image { transition: transform var(--duration-base) var(--ease-fluid), opacity 80ms ease-out; }
 .hover-preview-video { transition: opacity 180ms ease-out; }
 
 .photo-card .asset-visual img[data-progressive-image].hidden,
@@ -36,6 +36,5 @@ img[data-progressive-image]:not([src]) { color: transparent; font-size: 0; }
     .hover-preview-video { transition: none; }
     .viewer-stage-wrap.switch-up,
     .viewer-stage-wrap.switch-down,
-    .photo-card.is-appearing,
     .detail-card.is-appearing { animation: none; }
 }

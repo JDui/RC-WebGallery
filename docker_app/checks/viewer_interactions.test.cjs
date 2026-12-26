@@ -102,7 +102,11 @@ test('viewer loading indicator fades after reveal, stops on failure, and ignores
   assert.match(html,/data-testid="viewer-original-loading"[^>]+x-transition.opacity.duration.280ms/);
   const confirmButton = html.match(/<button\b[^>]*@click="confirmDeleteViewerPair\(\)"[^>]*>/)?.[0];
   assert.ok(confirmButton);
-  assert.match(confirmButton, /x-text="immichCache\.linked \? '确认移入回收站' : '确认删除'"/);
+  const label = confirmButton.match(/x-text="([^"]+)"/)[1];
+  for (const linked of [false, true]) for (const waiting of [false, true]) {
+    const text = vm.runInNewContext(label, {immichCache:{linked}, viewer:{folder:{waiting}}});
+    assert.equal(text, linked && !waiting ? '确认移入回收站' : '确认删除');
+  }
   assert.doesNotMatch(html,/确认永久删除，不可恢复/);
 });
 
@@ -194,6 +198,41 @@ test('trackpad resists short scrolls and requires a deliberate swipe before chan
   assert.ok(state.viewerOffsetY<0 && state.viewerOffsetY>-150);
   timers.get(state.viewerEdgeWheelTimer)();assert.equal(state.viewerIndex,1);
   state.viewerWheel(wheel(100));assert.equal(state.viewerIndex,1);
+});
+
+test('only displayed originals within the device budget survive a switch and closing releases them', () => {
+  for (const [width, bytes, expectedReuse] of [[1440, 4600000, true], [390, 4600000, false], [1440, 26 * 1024 * 1024, false]]) {
+    const requests = [], revoked = [], timers = [];
+    class Request {
+      open(method, url) { this.url = url; }
+      send() { requests.push(this); }
+      abort() {}
+    }
+    const state = app({
+      window: { innerWidth: width, setTimeout: fn => timers.push(fn), clearTimeout() {} },
+      XMLHttpRequest: Request,
+      URL: { createObjectURL: blob => 'blob:' + blob.name, revokeObjectURL: url => revoked.push(url) },
+    });
+    state.viewer.open = true;
+    state.releaseViewerSwap = () => {};
+    for (const name of ['one', 'two']) {
+      state.viewerToken++;
+      state.loadViewerOriginal(name);
+      const request = requests.at(-1);
+      request.status = 200;
+      request.response = {name, size: bytes};
+      request.onload();
+      state.viewerMediaLoaded('image', {target: {naturalWidth: 4200, naturalHeight: 3200,
+        dataset: {viewerToken: String(state.viewerToken)}}});
+      timers.at(-1)();
+    }
+    state.viewerToken++;
+    state.loadViewerOriginal('one');
+    assert.equal(requests.length, expectedReuse ? 2 : 3);
+    assert.equal(state.viewerImageSource, expectedReuse ? 'blob:one' : '');
+    state.cancelViewerOriginal();
+    assert.deepEqual(revoked.sort(), ['blob:one', 'blob:two']);
+  }
 });
 
 test('original image reports byte progress and cancels superseded requests and object URLs', () => {
@@ -508,7 +547,10 @@ test('forward playback never reads an alternate source or changes source on ende
     assert.equal(state.viewer.showVideo,mode==='loop');
   }
   const html=fs.readFileSync(path.join(root,'../templates/index.html'),'utf8');
-  assert.doesNotMatch(html,/data-reverse|reverse_url|乒乓|倒放/);
+  assert.doesNotMatch(html,/data-reverse|reverse_url|乒乓/);
+  // Maintenance help also describes removal of legacy reversed files.
+  assert.doesNotMatch(html.replace('旧倒放', ''), /倒放/);
+  assert.doesNotMatch(html.slice(html.indexOf('data-testid="viewer-backdrop"')), /倒放/);
 });
 
 test('forward restart holds the displayed video frame until ready and releases it on pause', async () => {
