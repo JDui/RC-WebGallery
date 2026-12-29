@@ -378,6 +378,25 @@ test('a decoded handoff stays visible until the mounted preview has decoded and 
   frames.shift()();assert.equal(managed.viewerHandoff,null);
 });
 
+test('a viewer tier upgrade keeps the old preview underneath until the new one fades in', async () => {
+  const state = app({window:{galleryImageResources:{tierFadeMs:120}}});
+  state.viewer = {open:true};
+  state.viewerToken = 4;
+  state.viewerPreparedPreview = 'large';
+  state.viewerHandoff = {url:'small'};
+  let finish;
+  const target = {dataset:{viewerToken:'4'}, animate(frames, opts) {
+    assert.equal(opts.duration, 120);
+    assert.equal(frames[0].opacity, 0);
+    assert.equal(frames[1].opacity, 1);
+    return {finished:new Promise(resolve => { finish = resolve; })};
+  }};
+  state.viewerPreviewLoaded({target});
+  assert.equal(state.viewerHandoff.url, 'small');
+  finish(); await Promise.resolve();
+  assert.equal(state.viewerHandoff, null);
+});
+
 test('cold viewer navigation retains the displayed entry until a cancellable thumbnail preparation completes', async () => {
   const requests=[];
   const resources={warm(){},prepare(url){let resolve;const promise=new Promise(done=>resolve=done);

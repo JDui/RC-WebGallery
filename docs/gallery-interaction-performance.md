@@ -17,7 +17,7 @@ Immich 联动先核对回收站策略、外部库、精确路径、文件身份�
 
 ## 收纳和多步确认
 
-侧栏、标签页、内网连接页和数据升级页共用[机械爪抓取照片的 SVG 图标](../docker_app/app/static/rc-gallery.svg)。桌面点击图标即可展开或收起导航。对照[展开截图](images/gallery.png)和[收纳截图](images/gallery-collapsed.png)可查看两种布局。
+v12.48 的侧栏、标签页、内网连接页和数据升级页共用[双爪抓取照片的 SVG 图标](../docker_app/app/static/rc-gallery.svg)。白色双爪夹住照片两角，紫色底板呼应导航选中态。桌面点击图标即可展开或收起导航。下方分尺寸预览使用新版图标，后文的布局与性能对照截图保留当时的版本。
 
 ![图标在 16、35 和 192 像素下的实际显示](images/rc-gallery-icon.png)
 

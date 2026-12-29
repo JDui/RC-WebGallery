@@ -467,8 +467,50 @@
     white-space: nowrap;
     transform: none;
 }
-.shell .workspace .recent-updates-view .page-toolbar button:not(.help-button) {
+.shell .workspace .recent-updates-view .page-toolbar,
+.shell .workspace .recent-updates-view .page-toolbar > .button-row {
+    flex-wrap: nowrap;
+}
+.shell .workspace .recent-updates-view .page-toolbar > .button-row {
+    width: auto;
+    flex: none;
+}
+.shell .workspace .recent-updates-view .page-toolbar .secondary-button {
     min-width: 5.5em;
+}
+.shell .workspace .recent-updates-view .recent-archive-switch {
+    flex: 0 1 216px;
+    min-width: 0;
+    width: auto;
+    grid-template-columns: repeat(3, minmax(44px, 1fr));
+}
+.shell .workspace .recent-archive-switch > button { padding-inline: 2px; }
+.recent-archive-summary span + span::before { content: " · "; }
+@media (max-width: 760px), (any-pointer: coarse) {
+    .shell .workspace .recent-updates-view .page-toolbar .secondary-button { min-height: 44px; }
+    .shell .workspace .recent-updates-view .page-toolbar .help-button { width: 44px; height: 44px; border-radius: 50%; }
+}
+@media (max-width: 540px) {
+    .shell .workspace .recent-updates-view .page-toolbar > .button-row { gap: 4px; }
+    .shell .workspace .recent-updates-view .page-toolbar .secondary-button { min-width: 54px; padding-inline: 5px; }
+    .recent-updates-view .recent-archive-summary {
+        display: grid;
+        padding-inline: 3px;
+        text-align: center;
+        line-height: 1.4;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+    }
+    .recent-archive-summary span + span::before { content: none; }
+}
+@media (max-width: 365px) {
+    .recent-updates-view .recent-archive-summary {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+    }
 }
 .shell .workspace .duplicate-view .page-toolbar button:not(.help-button) {
     min-width: 6.5em;

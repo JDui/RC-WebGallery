@@ -297,6 +297,7 @@ def index(request: Request) -> HTMLResponse:
                 "immich_configured": immich_cache.configured,
                 "immich_linked": immich_cache.sync.enabled,
                 "wide_single_cover": bool(settings.get("wide_single_cover", False)),
+                "hover_multi_cover": bool(settings.get("hover_multi_cover", False)),
                 "gallery_default_random": settings.get("gallery_default_random", False),
                 "random_cover_enabled": bool(settings.get("random_cover_enabled", True)),
                 "auto_load_enabled": bool(settings.get("auto_load_enabled", True)),

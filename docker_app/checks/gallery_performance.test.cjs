@@ -204,6 +204,29 @@ test('a collapsed recent update mounts one row but archives every waiting post',
   assert.equal(app.groupArchiveSummary(group).canArchive, false);
 });
 
+test('recent filters count matching posts before folding and keep detail navigation in that filter', () => {
+  const {app} = setup(undefined, 0);
+  app.currentView = 'recent-updates';
+  const archived = {folder_name:'a', archive_state:'archived'};
+  const retry = {folder_name:'b', archive_state:'waiting', archive_error:'interrupted'};
+  const active = {folder_name:'c', archive_state:'archiving'};
+  app.recentUpdates = {groups:[{task_id:1,items:[archived,retry,active]}, {task_id:2,items:[archived]}]};
+  app.recentArchiveFilter = 'waiting';
+  const filtered = app.filteredRecentUpdates();
+  assert.equal(filtered.total_items, 2);
+  assert.equal(filtered.total_groups, 1);
+  assert.equal(app.groupArchiveSummary(filtered.groups[0]).label, '归档中 1/3');
+  assert.deepEqual(Array.from(app.galleryFolderSequence()), ['b','c']);
+  active.archive_state = 'archived';
+  assert.equal(app.groupArchiveSummary(app.filteredRecentUpdates().groups[0]).retry, true);
+  assert.equal(app.filteredRecentUpdates().total_items, 1);
+  app.recentArchiveFilter = 'archived';
+  assert.equal(app.filteredRecentUpdates().total_groups, 2);
+  assert.equal(app.filteredRecentUpdates().total_items, 3);
+  assert.deepEqual(Array.from(app.galleryFolderSequence()), ['a','c']);
+  assert.equal(app.recentUpdates.groups[0].items.length, 3);
+});
+
 test('subscription date sort computes one key per match and preserves equal-key order', () => {
   const { app, counts } = setup(undefined, 0);
   app.subscriptions = [

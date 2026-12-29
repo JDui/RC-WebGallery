@@ -21,7 +21,9 @@
     transition: none;
     animation: none;
 }
-img[data-progressive-image]:not([src]) { color: transparent; font-size: 0; }
+/* Suppress the native missing-image glyph, including while the first mounted
+   frame decodes. Keep the measured box and the independent ThumbHash visible. */
+img[data-progressive-image]:not([data-progressive-ready]) { visibility: hidden; }
 .viewer-stage-image { transition: transform var(--duration-base) var(--ease-fluid), opacity 80ms ease-out; }
 .hover-preview-video { transition: opacity 180ms ease-out; }
 

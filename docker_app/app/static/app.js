@@ -239,6 +239,7 @@ function galleryApp(initialSettings = {}) {
     return index;
   }
   const monthLists = new WeakMap();
+  const coverPreviews = new WeakMap();
   const recentBatchSize = 12;
   const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
   const minuteFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -381,6 +382,7 @@ function galleryApp(initialSettings = {}) {
     searchTags: ["九图", "Live Photo", "收藏", "站点订阅", "COS", "写真", "视频", "转发"],
     gallery: { items: [], total: 0, page: 1, page_size: 36, total_pages: 1 },
     recentUpdates: { groups: [], total_groups: 0, total_items: 0 },
+    recentArchiveFilter: "all",
     recentUpdatesLoading: false,
     recentUpdatesPendingRefresh: false,
     recentUpdatesRequestId: 0,
@@ -675,6 +677,7 @@ function galleryApp(initialSettings = {}) {
     hoverPreviewTimer: null,
     hoverPreviewCard: null,
     hoverPreviewLoadCard: null,
+    coverHoverPointer: false,
     sidebarCollapsed: localStorage.getItem("gallery_sidebar_collapsed") === "1",
     subscriptionSectionCollapsed: true,
     narrowViewport: false,
@@ -1001,6 +1004,7 @@ function galleryApp(initialSettings = {}) {
         this.$watch(key, () => this.$nextTick(() => window.GalleryGlass?.refresh()));
       });
       this.updateViewportMode();
+      this.installCoverHover();
       this.installTouchNavigation();
       ["videoNote.open", "detail.open", "viewer.open", "taskInspector.open", "sourcePreview.open", "mediaContextMenu.open", "sidebarDrawerOpen", "compactViewport"].forEach((key) => {
         this.$watch(key, () => this.$nextTick(() => this.syncModalAccessibility()));
@@ -5055,6 +5059,50 @@ function galleryApp(initialSettings = {}) {
       return Number(folder?.video_count || folder?.videos?.length || 0) > 0;
     },
 
+    coverHoverAvailable() {
+      return this.settings.wide_single_cover && this.coverHoverPointer && !this.compactViewport && !this.narrowViewport;
+    },
+
+    installCoverHover() {
+      const pointer = window.matchMedia("(hover: hover) and (pointer: fine)");
+      const syncPointer = () => { this.coverHoverPointer = pointer.matches; };
+      syncPointer();
+      this.listenLifecycle(pointer, "change", syncPointer);
+      let card, preview, timer;
+      const stop = () => {
+        if (!card) return;
+        window.clearTimeout(timer);
+        preview.expanded = false;
+        card = preview = null;
+      };
+      // The open button covers the full card. Delegate once and ignore moves
+      // between its children, even when a collage adds new image elements.
+      this.listenLifecycle(document, "pointerover", event => {
+        if (event.pointerType !== "mouse" || !this.settings.hover_multi_cover || !this.coverHoverAvailable()) return;
+        const next = event.target.closest?.(".photo-card");
+        if (next === card) return;
+        stop();
+        if (!next) return;
+        const state = coverPreviews.get(next.querySelector(".photo-collage"));
+        if (!state) return;
+        card = next;
+        preview = state;
+        timer = window.setTimeout(() => {
+          if (next.isConnected && next.matches(":hover") && !document.hidden) state.expanded = true;
+          else stop();
+        }, 160);
+      });
+      this.listenLifecycle(document, "pointerout", event => {
+        if (card && !card.contains(event.relatedTarget)) stop();
+      });
+      this.listenLifecycle(document, "pointercancel", stop);
+      this.listenLifecycle(document, "visibilitychange", stop);
+      this.listenLifecycle(window, "blur", stop);
+      this.$watch("currentView", stop);
+      this.$watch("settings.hover_multi_cover && coverHoverAvailable()", stop);
+      lifecycleCleanups.push(stop);
+    },
+
     galleryPreviewTiles(item) {
       const tiles = item?.preview_tiles || [];
       if (this.isStandaloneVideoFolder(item)) return tiles.slice(0, 1);
@@ -5063,8 +5111,24 @@ function galleryApp(initialSettings = {}) {
       return tiles.slice(0, 1);
     },
 
-    galleryCoverData(item, title = item.title) {
+    galleryCoverData(item, element, title = item.title) {
       const tiles = item.__deleted_placeholder ? [] : this.galleryPreviewTiles(item);
+      if (element && tiles.length === 1 && item.preview_tiles?.length > 1 && !this.isStandaloneVideoFolder(item)
+          && this.settings.hover_multi_cover && this.coverHoverAvailable()) {
+        // Track only this cover. Hovering one card must not rerender the grid
+        // or replace the first slot's already decoded (possibly random) image.
+        if (!coverPreviews.has(element)) coverPreviews.set(element, window.Alpine.reactive({expanded: false}));
+        if (coverPreviews.get(element).expanded) {
+          const seen = new Set([this.galleryTileUrl(tiles[0])]);
+          for (const tile of item.preview_tiles) {
+            const url = this.galleryTileUrl(tile);
+            if (!url || seen.has(url)) continue;
+            seen.add(url);
+            tiles.push(tile);
+            if (tiles.length === 4) break;
+          }
+        }
+      } else if (element) coverPreviews.delete(element);
       return {
         title: title || "",
         tiles: tiles.map(tile => ({
@@ -5781,9 +5845,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     galleryFolderSequence() {
-      if (this.currentView === "duplicates") {
+      if (this.currentView === "duplicates" || this.currentView === "recent-updates") {
+        const groups = this.currentView === "recent-updates" ? this.filteredRecentUpdates().groups : this.duplicateGroups;
         return [...new Set(
-          (this.duplicateGroups || [])
+          (groups || [])
             .flatMap((group) => group.items || [])
             .map((item) => String(item?.folder_name || ""))
             .filter(Boolean),
@@ -5797,7 +5862,7 @@ function galleryApp(initialSettings = {}) {
       if (!folderName) {
         return -1;
       }
-      if (this.currentView !== "duplicates") {
+      if (this.currentView === "gallery") {
         const index = galleryIndex(this, this.gallery.items || []);
         if (sequence === index.names) return index.folders.get(folderName)?.position ?? -1;
       }
@@ -7808,12 +7873,24 @@ function galleryApp(initialSettings = {}) {
       const token = this.viewerToken;
       const handoffUrl = this.viewerPreparedPreview;
       const reveal = () => {
-        if (!this.viewer.open || token !== this.viewerToken || target?.dataset.viewerToken !== String(token)) return;
+        if (!this.viewer.open || token !== this.viewerToken || target?.dataset.viewerToken !== String(token)
+            || target.isConnected === false || handoffUrl !== this.viewerPreparedPreview) return;
         target.dataset.previewReady = "1";
         const release = () => {
           if (this.viewer.open && token === this.viewerToken && handoffUrl === this.viewerPreparedPreview
               && target.isConnected !== false) this.viewerHandoff = null;
         };
+        // Only a real quality change needs a fade. Opening a prepared frame or
+        // landing a swipe reuses identical pixels and should feel immediate.
+        const duration = window.galleryImageResources?.tierFadeMs;
+        if (duration && target.animate && this.viewerHandoff?.url && this.viewerHandoff.url !== handoffUrl
+            && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+          try {
+            const fade = target.animate([{opacity: 0}, {opacity: 1}], {duration, easing: "ease-out"});
+            fade.finished.then(release, release);
+            return;
+          } catch { /* Fall back to the same paint barrier as an instant handoff. */ }
+        }
         if (window.requestAnimationFrame) window.requestAnimationFrame(() => window.requestAnimationFrame(release)); else release();
       };
       if (typeof target?.decode === "function") target.decode().then(reveal).catch(() => {});
@@ -8912,10 +8989,43 @@ function galleryApp(initialSettings = {}) {
       this.recentUpdatesPendingRefresh = false;
     },
 
+    setRecentArchiveFilter(filter) {
+      if (filter === this.recentArchiveFilter || !["all", "archived", "waiting"].includes(filter)) return;
+      this.cancelTrashCurrentFolder();
+      this.closeMediaContextMenu();
+      // Keep disclosure keyed to the task. Resetting it here would also wake
+      // the nested card loops before Alpine has replaced their filtered group.
+      this.recentArchiveFilter = filter;
+      this.scrollViewTop();
+      this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
+    },
+
+    filteredRecentUpdates() {
+      const filter = this.recentArchiveFilter;
+      if (filter === "all") return this.recentUpdates;
+      // Filter before collapsing or batching. Keep the source cards reactive so
+      // archive polling and optimistic deletions also update the filtered grid.
+      const groups = [];
+      let total = 0;
+      for (const group of this.recentUpdates.groups) {
+        const items = group.items.filter(item => {
+          const pending = item.archive_state === "waiting" || item.archive_state === "archiving";
+          return filter === "waiting" ? pending : !pending;
+        });
+        if (!items.length) continue;
+        total += items.length;
+        groups.push(items.length === group.items.length ? group : {
+          ...group, items, archiveItems: filter === "waiting" ? group.items : items,
+        });
+      }
+      return { groups, total_groups: groups.length, total_items: total };
+    },
+
     groupArchiveSummary(group) {
       // Count the full batch once, including posts outside the collapsed row.
+      const items = group.archiveItems || group.items;
       let active = false, retry = false, waiting = 0, done = 0;
-      for (const item of group.items) {
+      for (const item of items) {
         const state = item.archive_state;
         if (state === "archiving") active = true;
         else if (state === "waiting") waiting++;
@@ -8924,7 +9034,7 @@ function galleryApp(initialSettings = {}) {
       }
       return {
         canArchive: !active && waiting > 0, waiting, retry,
-        label: active ? `归档中 ${done}/${group.items.length}` : "已归档",
+        label: active ? `归档中 ${done}/${items.length}` : "已归档",
       };
     },
 
@@ -8975,6 +9085,9 @@ function galleryApp(initialSettings = {}) {
               const row = completed.get(item.folder_name);
               if (row) Object.assign(item, row.card || {}, { archive_state: row.state, archive_error: row.error });
             }
+          }
+          if (this.recentArchiveFilter === "archived") {
+            this.$nextTick(() => this.scheduleRecentUpdatesMeasure());
           }
           const failure = result.items.find(row => row.error);
           if (failure) this.notify("error", "部分贴文归档失败", failure.error);
@@ -9027,8 +9140,8 @@ function galleryApp(initialSettings = {}) {
         this.reconcileRecentUpdateDisclosure(groups);
         this.recentUpdates = {
           groups,
-          total_groups: Number(payload?.total_groups) || groups.length,
-          total_items: Number(payload?.total_items) || groups.reduce((total, group) => total + (group.items || []).length, 0),
+          total_groups: groups.length,
+          total_items: groups.reduce((total, group) => total + group.items.length, 0),
         };
         for (const group of groups) {
           for (const item of group.items) {
@@ -9058,6 +9171,9 @@ function galleryApp(initialSettings = {}) {
     },
 
     recentUpdatesEmptyHint() {
+      if (this.recentArchiveFilter !== "all" && this.recentUpdates.groups.length) {
+        return "切换到「全部」查看当前来源的其他动态。";
+      }
       // 与搜索结果的“来源限定”提示同思路：过滤后为空时把原因摆到台面上，并告诉用户怎么切回去。
       if (this.currentView !== "recent-updates" || this.sourceKind === "all") {
         return "";
@@ -9125,11 +9241,11 @@ function galleryApp(initialSettings = {}) {
 
     reconcileRecentUpdateDisclosure(groups) {
       const activeKeys = new Set((groups || []).map((group) => this.recentUpdateGroupKey(group)));
-      const filterActive = (state) => Object.fromEntries(
-        Object.entries(state).filter(([key]) => activeKeys.has(key)),
-      );
-      this.recentUpdateExpanded = filterActive(this.recentUpdateExpanded);
-      this.recentUpdateColumns = filterActive(this.recentUpdateColumns);
+      // Invalidate only removed groups. Unchanged rows must first receive the
+      // new group from the parent loop on refresh or optimistic deletion.
+      for (const state of [this.recentUpdateExpanded, this.recentUpdateColumns]) {
+        for (const key of Object.keys(state)) if (!activeKeys.has(key)) delete state[key];
+      }
     },
 
     expandRecentUpdate(group, trigger = null) {
@@ -10852,6 +10968,7 @@ function galleryApp(initialSettings = {}) {
         const payload = {
           ...settingsPayload,
           wide_single_cover: Boolean(settingsPayload.wide_single_cover),
+          hover_multi_cover: Boolean(settingsPayload.hover_multi_cover),
           random_cover_enabled: settingsPayload.random_cover_enabled !== false,
           gallery_default_random: settingsPayload.gallery_default_random === true,
           scheduler_enabled: Boolean(settingsPayload.scheduler_enabled),

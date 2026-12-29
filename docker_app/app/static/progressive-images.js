@@ -1,5 +1,6 @@
 (function (root) {
   "use strict";
+  const tierFadeMs = 120;
   function createManager(env) {
     const dirty = new Map();
     const active = new Set();
@@ -140,12 +141,11 @@
       for (const entry of entries) controllers.get(entry.target)?.setVisible(entry.isIntersecting);
     }, {rootMargin: env.matchMedia?.("(max-width: 760px)").matches ? "60% 0px" : "100% 0px", threshold: 0}) : null;
     function attach(image, {transition = true} = {}) {
-      // Gallery rows mount while scrolling. Reveal only the decoded image,
-      // and reserve the longer crossfade for a genuine cover replacement.
+      // Gallery rows mount while scrolling. Avoid animating offscreen prefetches.
       const cover = !!image.closest?.(".gallery-item-card");
       let latest = "", committed = "", failed = "", epoch = 0, disposed = false, suspended = false, committing = false;
       let loading = false, pending = null, old = null, animation = null, finishTimer = null;
-      let decodeCancel = null;
+      let decodeCancel = null, placeholder = null;
       let visible = true, pageHidden = false, onScreen = false;
       let retryTimer = null, attempts = 0;
       function commit(url) {
@@ -175,6 +175,20 @@
         }, ++attempts === 1 ? 650 : 2500);
       }
       image.setAttribute("data-progressive-image", "1");
+      // A sourceless <img> with alt text paints a browser-specific broken-image
+      // glyph. Keep its accessible name, and paint ThumbHash independently.
+      function setPlaceholder(url) {
+        if (!url) {
+          placeholder?.remove();
+          placeholder = null;
+        } else if (!committed && !placeholder && image.ownerDocument) {
+          placeholder = image.ownerDocument.createElement("span");
+          placeholder.className = "progressive-image-old";
+          placeholder.setAttribute("aria-hidden", "true");
+          placeholder.style.background = `url("${url}") center / cover no-repeat`;
+          image.before(placeholder);
+        }
+      }
       function decodeForCommit(target) {
         if (typeof target.decode !== "function") return Promise.resolve();
         return new Promise((resolve, reject) => {
@@ -203,6 +217,7 @@
           animation = null;
         }
         if (old) { old.remove(); retire(old); old = null; }
+        if (committed) setPlaceholder(null);
         image.style.removeProperty("opacity");
         image.style.removeProperty("will-change");
         image.removeAttribute("data-image-transition");
@@ -229,13 +244,6 @@
         }
         const previous = committed;
         let snapshot = null;
-        if (!previous && transition && image.style.backgroundImage && image.ownerDocument) {
-          // Preserve the ThumbHash as a separate surface, including the decode frame.
-          snapshot = image.ownerDocument.createElement("span");
-          snapshot.className = "progressive-image-old";
-          snapshot.setAttribute("aria-hidden", "true");
-          snapshot.style.background = image.style.backgroundImage + " center / cover no-repeat";
-        }
         if (previous && transition) {
           snapshot = new env.Image();
           snapshot.className = "progressive-image-old";
@@ -257,7 +265,7 @@
         committing = true;
         old = snapshot;
         if (old) image.before(old);
-        else if (transition && !image.style.backgroundImage) image.style.opacity = "0";
+        if (transition) image.style.opacity = "0";
         // Visibility and concurrency are managed above; native lazy loading can defer decode.
         image.loading = "eager";
         image.src = url;
@@ -280,18 +288,16 @@
         if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-ready"));
         image.style.removeProperty("opacity");
         const duration = !transition || env.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-          || (!previous && seenUrls.has(url)) ? 0
-          : cover && !previous ? (onScreen ? 110 : 0) : 260;
+          || (!previous && !placeholder && seenUrls.has(url)) ? 0
+          : cover && !previous ? (onScreen ? 110 : 0) : tierFadeMs;
         remember(url);
-        const surface = old || image;
-        if (!duration || !surface.animate) { finishFade(); return; }
+        if (!duration || !image.animate) { finishFade(); return; }
         image.dataset.imageTransition = "1";
-        surface.style.willChange = "opacity";
+        image.style.willChange = "opacity";
         try {
-          // The replacement stays opaque under the fading snapshot. Never fade
-          // both layers together, which exposes the tile background mid-swap.
-          const frames = old ? [{opacity: 1}, {opacity: 0}] : [{opacity: 0}, {opacity: 1}];
-          animation = surface.animate(frames, {duration, easing: "ease-out", fill: "forwards"});
+          // The previous frame sits *behind* this image in paint order. Fade
+          // only the incoming pixels so the tile never shows through the pair.
+          animation = image.animate([{opacity: 0}, {opacity: 1}], {duration, easing: "ease-out", fill: "forwards"});
           animation.onfinish = animation.oncancel = finishFade;
           // 页面隐藏或动画事件丢失时也必须完成淡入收尾。
           finishTimer = env.setTimeout(finishFade, duration + 80);
@@ -300,6 +306,8 @@
         }
       }
       const controller = {
+        setPlaceholder,
+        get hasPlaceholder() { return !!placeholder; },
         setSource(value) {
           const url = String(value || "");
           if (disposed || latest === url) return;
@@ -313,6 +321,7 @@
             loading = false;
             if (!url) {
               commit("");
+              setPlaceholder(null);
               finishFade();
               clearImage(image);
               delete image.dataset.progressiveReady;
@@ -347,6 +356,7 @@
             finishFade();
             if (release) {
               commit("");
+              setPlaceholder(null);
               clearImage(image);
               delete image.dataset.progressiveReady;
             }
@@ -362,6 +372,7 @@
           loading = false;
           finishFade();
           commit("");
+          setPlaceholder(null);
           clearImage(image);
           image.removeAttribute("data-progressive-image");
           delete image.dataset.progressiveReady;
@@ -474,7 +485,7 @@
   }
   if (typeof module !== "undefined" && module.exports) { module.exports = {createManager}; return; }
   const manager = createManager(root);
-  root.galleryImageResources = {warm: manager.warm, setNeighbors: manager.setNeighbors, prepare: manager.prepare, ready: manager.ready};
+  root.galleryImageResources = {warm: manager.warm, setNeighbors: manager.setNeighbors, prepare: manager.prepare, ready: manager.ready, tierFadeMs};
   document.addEventListener("alpine:init", () => {
     function bindImage(element, transition = true) {
       const controller = manager.attach(element, {transition});

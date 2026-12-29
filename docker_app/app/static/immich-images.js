@@ -55,11 +55,11 @@
     const item = { update };
     function update() {
       if (!base || !inView.has(item) || document.hidden) return;
-      if (!img.dataset.progressiveReady && img.dataset.thumbhash && !img.style.backgroundImage) {
+      if (!img.dataset.progressiveReady && img.dataset.thumbhash && !controller.hasPlaceholder) {
         try {
           const bytes = Uint8Array.from(atob(img.dataset.thumbhash), ch => ch.charCodeAt(0));
           if (bytes.length >= 5 && bytes.length <= 72) {
-            img.style.backgroundImage = 'url("' + window.decodeGalleryThumbHash(bytes) + '")';
+            controller.setPlaceholder(window.decodeGalleryThumbHash(bytes));
           }
         } catch {} // Malformed or missing hashes never block the real image.
       }
@@ -81,7 +81,6 @@
     }
     function loaded() {
       if (!base) return;
-      img.style.removeProperty("background-image");
       const src = img.getAttribute("src");
       if (current === large(base) && src?.startsWith(current) && retries < 2) {
         const entries = window.performance?.getEntriesByName?.(img.src, "resource") || [];
@@ -112,7 +111,7 @@
       cards.delete(img);
       inView.delete(item);
       img.removeEventListener("progressive-ready", loaded);
-      img.style.removeProperty("background-image");
+      controller.setPlaceholder(null);
       base = current = "";
       thumbWidth = thumbHeight = 0;
     }

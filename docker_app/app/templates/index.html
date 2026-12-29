@@ -28,7 +28,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=auto">
     <title>{{ app_title }}</title>
-    <link rel="icon" type="image/svg+xml" href="/static/rc-gallery.svg?v=2">
+    <link rel="icon" type="image/svg+xml" href="/static/rc-gallery.svg?v=3">
     <script defer src="/static/intranet.js?v={{ app_version }}-network-vrb-3"></script>
     <meta name="theme-color" content="{{ theme_color }}">
     <link rel="stylesheet" href="/static/ui-tokens.css?v={{ ui_revision }}">
@@ -91,11 +91,11 @@
                 </button>
                 <button type="button" class="brand-toggle desktop-only" @click="toggleSidebar()" aria-controls="sidebar-navigation" :aria-expanded="!sidebarCollapsed"
                     :aria-label="sidebarCollapsed ? '展开侧边导航' : '收起侧边导航'" :title="sidebarCollapsed ? '展开侧边导航' : '收起侧边导航'">
-                    <img class="rc-brand" src="/static/rc-gallery.svg?v=2" width="34" height="34" alt="">
+                    <img class="rc-brand" src="/static/rc-gallery.svg?v=3" width="34" height="34" alt="">
                     <svg class="nav-icon brand-toggle-arrow" aria-hidden="true"><use href="#icon-previous"></use></svg>
                 </button>
                 <div class="brand-block" x-show="!sidebarCollapsed || compactViewport">
-                    <img class="rc-brand mobile-only" src="/static/rc-gallery.svg?v=2" width="34" height="34" alt="">
+                    <img class="rc-brand mobile-only" src="/static/rc-gallery.svg?v=3" width="34" height="34" alt="">
                     <div class="brand-identity">
                         <h1 title="{{ app_title | replace(' v' ~ app_version, '') }}">{{ app_title | replace(' v' ~ app_version, '') }}</h1>
                         <p class="brand-version">v{{ app_version }}</p>
@@ -434,7 +434,7 @@
                                             </template>
                                             <div class="gallery-card-content">
                                                 <div class="photo-visual">
-                                                    <div class="photo-collage" x-gallery-cover="galleryCoverData(item)"></div>
+                                                    <div class="photo-collage" x-gallery-cover="galleryCoverData(item, $el)"></div>
                                                     <div class="photo-badges">
                                                         <span class="photo-badge date-warning" title="来源日期晚于当前时间，请核对原帖">来源日期待核实</span>
                                                     </div>
@@ -506,18 +506,26 @@
                 </div>
             </section>
 
-            <section class="panel-view recent-updates-view" data-testid="section-recent-updates" x-show="currentView === 'recent-updates'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'recent-updates')" :aria-hidden="!(currentView === 'recent-updates')">
+            <section class="panel-view recent-updates-view" data-testid="section-recent-updates" x-show="currentView === 'recent-updates'" x-cloak x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'recent-updates')" :aria-hidden="!(currentView === 'recent-updates')"
+                x-data="{ filteredUpdates: { groups: [] } }" x-effect="filteredUpdates = filteredRecentUpdates()">
                 <template x-effect="currentView === 'recent-updates' && mountPanel($el)">
                 <div class="section-heading page-toolbar">
-
+                    <div class="segmented-pill recent-archive-switch" role="group" aria-label="筛选归档状态">
+                        <span class="segmented-pill-indicator" :style="{ transform: 'translateX(' + (recentArchiveFilter === 'archived' ? 100 : recentArchiveFilter === 'waiting' ? 200 : 0) + '%)' }" aria-hidden="true"></span>
+                        <button type="button" :class="{ active: recentArchiveFilter === 'all' }" :aria-pressed="recentArchiveFilter === 'all'" @click="setRecentArchiveFilter('all')">全部</button>
+                        <button type="button" :class="{ active: recentArchiveFilter === 'archived' }" :aria-pressed="recentArchiveFilter === 'archived'" @click="setRecentArchiveFilter('archived')">已归档</button>
+                        <button type="button" :class="{ active: recentArchiveFilter === 'waiting' }" :aria-pressed="recentArchiveFilter === 'waiting'" @click="setRecentArchiveFilter('waiting')">未归档</button>
+                    </div>
                     <div class="button-row">
-                        <button type="button" class="help-button" aria-label="待审归档说明" data-tooltip="新帖先存入 Waiting。点击组内的“已阅”会将本组全部待审贴文（含收纳项）移入正式图库。启用 Immich 缩略图时会清理本地小图，全部排队组完成后统一请求一次扫描。旧帖已归档。">?</button>
-                        <span class="inline-tag" x-show="recentUpdates.total_items" x-text="`${recentUpdates.total_items} 条动态 · ${recentUpdates.total_groups} 次更新`" x-cloak></span>
+                        <button type="button" class="help-button" aria-label="归档筛选与已阅操作说明" data-tooltip="按贴文筛选，未归档包括待审、归档中和归档失败的贴文。点击“已阅”会将本组全部待审贴文（含收纳项）移入正式图库。启用 Immich 缩略图时会清理本地小图，全部排队组完成后统一请求一次扫描。">?</button>
+                        <span class="inline-tag recent-archive-summary" role="status" x-show="!recentUpdatesLoading || filteredUpdates.total_items" x-cloak>
+                            <span x-text="`${filteredUpdates.total_items} 条动态`"></span><span x-text="`${filteredUpdates.total_groups} 次更新`"></span>
+                        </span>
                         <button class="secondary-button" @click="refreshRecentUpdates()" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
                     </div>
                 </div>
-                <div class="recent-updates-timeline" x-show="recentUpdates.groups.length" x-cloak>
-                    <template x-for="group in recentUpdates.groups" :key="group.task_id">
+                <div class="recent-updates-timeline" x-show="filteredUpdates.groups.length" x-cloak>
+                    <template x-for="group in filteredUpdates.groups" :key="group.task_id">
                         <article class="recent-update-group">
                             <div class="recent-update-rail" aria-hidden="true">
                                 <span class="recent-update-dot"></span>
@@ -559,9 +567,9 @@
                                     <template x-for="batch in batches" :key="batch">
                                         <div style="display: contents">
                                             <template x-for="item in visibleRecentUpdateItems(group, batch)" :key="`${group.task_id}-${item.folder_name}`">
-                                                <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="isStandaloneVideoFolder(item) ? item.folder_name : null" @click="openFolder(item.folder_name, item, $event)">
+                                                <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
                                                     <div class="photo-visual">
-                                                        <div class="photo-collage" x-gallery-cover="galleryCoverData(item, cardPrimaryText(item))"></div>
+                                                        <div class="photo-collage" x-gallery-cover="galleryCoverData(item, $el, cardPrimaryText(item))"></div>
                                                         {{ media_marker() }}
                                                     </div>
                                                     <div class="photo-meta recent-update-card-meta">
@@ -580,9 +588,7 @@
                                                                 <svg class="nav-icon" aria-hidden="true"><use :href="cardMediaIcon(item)"></use></svg>
                                                                 <span x-text="recentUpdateImageText(item)"></span>
                                                             </div>
-                                                            <template x-if="isStandaloneVideoFolder(item)">
-                                                                {{ card_trash_actions() }}
-                                                            </template>
+                                                            {{ card_trash_actions() }}
                                                         </div>
                                                     </div>
                                                 </article>
@@ -594,11 +600,11 @@
                         </article>
                     </template>
                 </div>
-                <div class="empty-state" x-show="!recentUpdatesLoading && recentUpdates.groups.length === 0" x-cloak>
-                    <strong>还没有最近更新</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="成功拉取或同步并加入图库的动态会按任务时间显示在这里。">?</button>
+                <div class="empty-state" x-show="!recentUpdatesLoading && filteredUpdates.groups.length === 0" x-cloak>
+                    <strong x-text="recentArchiveFilter === 'all' ? '还没有最近更新' : recentArchiveFilter === 'archived' ? '暂无已归档动态' : '暂无未归档动态'"></strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="成功拉取或同步并加入图库的动态会按任务时间显示在这里。">?</button>
                     <p class="recent-update-empty-hint" x-show="recentUpdatesEmptyHint()" x-text="recentUpdatesEmptyHint()" x-cloak></p>
                 </div>
-                <div class="empty-state" x-show="recentUpdatesLoading && recentUpdates.groups.length === 0" x-cloak>
+                <div class="empty-state" x-show="recentUpdatesLoading && filteredUpdates.groups.length === 0" x-cloak>
                     <strong>正在加载最近更新</strong><button type="button" class="help-button" aria-label="空状态说明" data-tooltip="正在读取近期拉取、同步任务与当前图库内容。">?</button>
                 </div>
                 </template>
@@ -1165,6 +1171,12 @@
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.video_default_loop"> 视频默认循环播放</label>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.wide_single_cover"> 宽屏使用单张简易封面</label>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.random_cover_enabled"> 单张封面随机选图</label>
+                            <template x-if="coverHoverAvailable()">
+                                <div class="heading-with-help interface-preview-toggle">
+                                    <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.hover_multi_cover"> 悬停多图预览</label>
+                                    <button type="button" class="help-button" aria-label="悬停多图预览说明" data-tooltip="鼠标停在图库或最近更新的多图卡片上时，将当前封面和其他照片拼成最多四格。移开后恢复原封面。单图和视频保持不变。">?</button>
+                                </div>
+                            </template>
                             <label>视频默认音量（0 为静音）
                                 <input class="ui-field" type="range" min="0" max="100" step="5" x-model.number="settings.video_default_volume">
                                 <output x-text="Number(settings.video_default_volume || 0) + '%'"></output>

@@ -30,6 +30,7 @@ DEFAULT_SETTINGS = {
     "reload_all_once": False,
     "auto_load_enabled": True,
     "wide_single_cover": False,
+    "hover_multi_cover": False,
     "gallery_default_random": False,
     "random_cover_enabled": True,
     "single_thumbnail_migrated": True,

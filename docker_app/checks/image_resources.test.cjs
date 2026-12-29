@@ -18,7 +18,7 @@ function harness({reduced = false, viewport = false, transition = true} = {}) {
     remove() { if (this.parent) this.parent.siblings = this.parent.siblings.filter(x => x !== this); }
     decode() { return this.failDecode || this.loading === 'lazy' ? Promise.reject(Error('bad decode')) : Promise.resolve(); }
     animate(frames, options) {
-      const animation = {frames, options, cancel() { this.cancelled = true; }};
+      const animation = {target:this, frames, options, cancel() { this.cancelled = true; }};
       animations.push(animation); return animation;
     }
   }
@@ -47,9 +47,10 @@ test('old pixels survive fetching, overlap the decoded replacement, then retire'
   const old = h.image.siblings[0];
   assert.equal(old.src,'tiny');
   const fade = h.animations.at(-1);
-  assert.equal(fade.options.duration,260);
+  assert.equal(fade.options.duration,120);
   assert.equal(h.image.style.opacity,undefined);
-  assert.deepEqual(fade.frames,[{opacity:1},{opacity:0}]);
+  assert.equal(fade.target,h.image);
+  assert.deepEqual(fade.frames,[{opacity:0},{opacity:1}]);
   fade.onfinish();
   assert.equal(h.image.siblings.length,0);
   assert.equal(old.attrs['data-image-dirty'],'1');
@@ -58,6 +59,26 @@ test('old pixels survive fetching, overlap the decoded replacement, then retire'
   assert.equal(old.src,'');
   assert.equal(h.manager.dirty.size,0);
   assert.equal(h.image.style.willChange,undefined);
+});
+test('a separate ThumbHash survives a failed request and the incoming fade, then retires', async () => {
+  const h = harness();
+  h.image.ownerDocument = {createElement(tag) {
+    assert.equal(tag, 'span');
+    return new h.image.constructor();
+  }};
+  h.controller.setPlaceholder('data:image/png;base64,AAAA');
+  const underlay = h.image.siblings[0];
+  assert.equal(underlay.attrs['aria-hidden'], 'true');
+  assert.match(underlay.style.background, /data:image\/png/);
+  h.controller.setSource('bad'); await h.loaded('bad', false);
+  assert.equal(h.image.src, '');
+  assert.equal(h.controller.hasPlaceholder, true);
+  h.controller.setSource('small'); await h.loaded('small');
+  assert.equal(h.image.siblings[0], underlay);
+  h.animations.at(-1).onfinish();
+  assert.equal(h.controller.hasPlaceholder, false);
+  assert.equal(h.image.siblings.length, 0);
+  h.manager.dispose();
 });
 test('visible images decode without native lazy loading deferring the committed frame', async () => {
   const h = harness({viewport:true});
@@ -133,7 +154,7 @@ test('reduced motion promotes immediately and still clears transient resources',
 test('missing animation finish events have a bounded cleanup fallback', async () => {
   const h=harness();await h.show('tiny');
   h.controller.setSource('small');await h.loaded('small');
-  [...h.timers.values()].find(x=>x.ms===340).fn();
+  [...h.timers.values()].find(x=>x.ms===h.animations.at(-1).options.duration+80).fn();
   h.manager.flush();assert.equal(h.image.siblings.length,0);assert.equal(h.manager.dirty.size,0);
 });
 test('a decode failure while committing restores the old image and retires the snapshot', async () => {
@@ -412,7 +433,7 @@ test('Immich small-tier fallback retries once visible after cooldown and stops o
   const sources=[];
   const img={classList:{contains:()=>false},dataset:{},style:{removeProperty(){}},
     addEventListener(_, fn){onReady=fn;},removeEventListener(){},getAttribute:()=>sources.at(-1)};
-  const binding=context.window.immichImages.attach(img,{setSource:url=>sources.push(url)});
+  const binding=context.window.immichImages.attach(img,{setSource:url=>sources.push(url),setPlaceholder(){}});
   binding.setSource('/api/gallery/immich/8');
   onReady();
   assert.equal(sources.at(-1),'/api/gallery/immich/8?size=preview');
