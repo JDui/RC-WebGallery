@@ -1,13 +1,13 @@
 {% macro card_trash_actions() -%}
 <div class="card-trash-zone" @click.stop>
-    <template x-if="(!compactViewport || isStandaloneVideoFolder(item)) && pendingTrashFolder !== item.folder_name">
+    <template x-if="(!compactViewport || isStandaloneVideoFolder(item)) && !showCardTrashConfirm(item.folder_name)">
         <button type="button" class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="folderTrashLabel(item)" :title="folderTrashLabel(item)">
             <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
         </button>
     </template>
-    <template x-if="pendingTrashFolder === item.folder_name">
+    <template x-if="showCardTrashConfirm(item.folder_name)">
         <div class="media-mini-confirm">
-            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item)" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)">确认</button>
+            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item, $el.closest('.photo-card'))" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)">确认</button>
             <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelTrashCurrentFolder()" aria-label="取消删除" title="取消删除">取消</button>
             <span class="media-delete-summary" x-text="item.folder_name?.startsWith('xhs_') ? '删除并撤赞' : cardUsesImmichTrash(item) ? '移入回收站' : '移入垃圾桶'"></span>
         </div>

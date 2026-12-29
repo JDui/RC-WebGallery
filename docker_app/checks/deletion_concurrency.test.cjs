@@ -44,6 +44,37 @@ function setup() {
 
 const liveKeys = state => Array.from(state.gallery.items.filter(item => !item.__deleted_placeholder), item => item.item_key);
 
+test('deleting an expanded random cover holds four photos in front and uses only the original cover on the back', async () => {
+  const {state, context} = setup();
+  state.galleryViewMode = state.displayedGalleryViewMode = 'folder';
+  state.settings.wide_single_cover = true;
+  state.settings.random_cover_enabled = true;
+  const photos = ['a', 'b', 'c', 'd'].map(small_thumb_url => ({small_thumb_url}));
+  const item = {folder_name: 'album', random_cover: photos[2], preview_tiles: photos};
+  state.gallery.items = [item];
+  const collage = {
+    dataset: {coverHover:'open'},
+    querySelector: () => ({currentSrc:'decoded-c'}),
+  };
+  const host = {dataset:{motionFolder:'album'}, querySelector: selector => selector === '.photo-collage' ? collage : null};
+  state.api = () => new Promise(() => {});
+  state.askTrashFolder('album');
+  await state.trashFolderCard('album', item, host);
+  const held = state.galleryCoverData(item, collage);
+  assert.equal(held.hold, true);
+  assert.deepEqual(Array.from(held.tiles, tile => tile.url), ['c', 'a', 'b', 'd']);
+  const layers = [];
+  context.document.createElement = () => ({style:{}});
+  const face = {parentElement:host, querySelector: () => ({style:{}, append: node => layers.push(node)})};
+  item.random_cover = photos[0];
+  state.mountTrashFace(face, state.stagedTrash.get('album'), item);
+  assert.deepEqual(layers.map(node => node.style.backgroundImage), ['url("decoded-c")']);
+  assert.equal(state.showCardTrashConfirm('album'), true);
+  state.expireTrashCard(state.stagedTrash.get('album'));
+  assert.equal(state.galleryCoverData(item, collage).tiles.length, 0);
+  assert.equal(state.showCardTrashConfirm('album'), false);
+});
+
 test('whole cards retain their positions, deadline ends undo and only a receipt changes the status', async () => {
   const {state, storage, timers} = setup();
   state.galleryViewMode = state.displayedGalleryViewMode = 'folder';

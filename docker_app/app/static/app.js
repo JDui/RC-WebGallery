@@ -253,6 +253,7 @@ function galleryApp(initialSettings = {}) {
   const monthLists = new WeakMap();
   const coverPreviews = new WeakMap();
   const coverHoverDelayMs = 375;
+  let restoreExpandedPreview;
   const recentBatchSize = 12;
   const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
   const minuteFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -5222,6 +5223,23 @@ function galleryApp(initialSettings = {}) {
         card = cover = preview = null;
       };
       const blocked = () => document.hidden || this.detail.open || this.videoNote.open || this.viewer.open;
+      const track = (next, target, state) => {
+        card = next;
+        cover = target;
+        cover.__cancelCoverHover = stop;
+        preview = state;
+      };
+      restoreExpandedPreview = host => {
+        if (!host?.matches(":hover") || blocked() || !this.coverHoverEnabled()) return;
+        const target = host.querySelector('.photo-collage[data-cover-hover="open"]');
+        if (!target) return;
+        // This hover already passed its dwell timer before the delete.
+        // Hand the same expanded layout back until the pointer really leaves.
+        stop();
+        const state = window.Alpine.reactive({expanded: true});
+        coverPreviews.set(target, state);
+        track(host, target, state);
+      };
       // The open button covers the full card. Delegate once and ignore moves
       // between its children, even when a collage adds new image elements.
       this.listenLifecycle(document, "pointerover", event => {
@@ -5233,10 +5251,7 @@ function galleryApp(initialSettings = {}) {
         const target = next.querySelector(".photo-collage");
         const state = coverPreviews.get(target);
         if (!state) return;
-        card = next;
-        cover = target;
-        cover.__cancelCoverHover = stop;
-        preview = state;
+        track(next, target, state);
         const current = () => next === card && next.isConnected && next.matches(":hover")
           && !blocked() && coverPreviews.get(target) === state;
         timer = window.setTimeout(async () => {
@@ -5286,9 +5301,28 @@ function galleryApp(initialSettings = {}) {
       return tiles.slice(0, 1);
     },
 
+    expandPreviewTiles(tiles, item) {
+      const seen = new Set(tiles.map(tile => this.galleryTileUrl(tile)));
+      for (const tile of item.preview_tiles || []) {
+        if (tiles.length >= 4) break;
+        const url = this.galleryTileUrl(tile);
+        if (url && !seen.has(url)) {
+          seen.add(url);
+          tiles.push(tile);
+        }
+      }
+    },
+
     galleryCoverData(item, element, title = item.title) {
       const trash = this.stagedTrash.get(item.folder_name);
       const removed = item.__deleted_placeholder || !!trash;
+      if (trash && !trash.expired) {
+        // Stop hover input without asking the directive to rebuild a single
+        // cover. Only a newly mounted virtual row needs the stored sources.
+        element?.__cancelCoverHover?.();
+        coverPreviews.delete(element);
+        return {hold: true, title, hoverPreview: !!trash.frame?.expanded, tiles: trash.frame?.front || []};
+      }
       const tiles = item.__deleted_placeholder || trash?.expired ? [] : this.galleryPreviewTiles(item);
       const hoverPreview = !removed && !!element && tiles.length === 1 && item.preview_tiles?.length > 1
         && !this.isStandaloneVideoFolder(item) && this.coverHoverEnabled();
@@ -5306,16 +5340,7 @@ function galleryApp(initialSettings = {}) {
           element.__cancelCoverHover?.();
           coverPreviews.set(element, window.Alpine.reactive({expanded: false}));
         }
-        if (coverPreviews.get(element).expanded) {
-          const seen = new Set([this.galleryTileUrl(tiles[0])]);
-          for (const tile of item.preview_tiles) {
-            const url = this.galleryTileUrl(tile);
-            if (!url || seen.has(url)) continue;
-            seen.add(url);
-            tiles.push(tile);
-            if (tiles.length === 4) break;
-          }
-        }
+        if (coverPreviews.get(element).expanded) this.expandPreviewTiles(tiles, item);
       } else if (element) {
         element.__cancelCoverHover?.();
         coverPreviews.delete(element);
@@ -12340,13 +12365,39 @@ function galleryApp(initialSettings = {}) {
       return this.trashFolderCard(this.detail.folder?.folder_name);
     },
 
+    showCardTrashConfirm(folder) {
+      if (this.pendingTrashFolder === folder) return true;
+      const card = this.stagedTrash.get(folder);
+      return !!card?.inline && !card.expired && !card.delivery.cancelled;
+    },
+
+    trashCoverFrame(host, item) {
+      const collage = host.querySelector(".photo-collage");
+      const image = collage?.querySelector(".photo-collage-tile img:not(.progressive-image-old)");
+      const tiles = this.galleryPreviewTiles(item);
+      // The opening tile is the original cover, including a random pick.
+      // Resolve it once, before the hover grid can change or the row recycles.
+      const back = image?.currentSrc || image?.getAttribute("src") || this.galleryTileUrl(tiles[0]);
+      const expanded = collage?.dataset.coverHover === "open";
+      if (expanded) this.expandPreviewTiles(tiles, item);
+      const video = host.querySelector("video[data-cover-video]:not(.hidden)");
+      if (video?.readyState >= 2) {
+        video.pause();
+        video.style.opacity = window.getComputedStyle(video).opacity;
+        video.style.transition = "none";
+      }
+      return {back, expanded, front: tiles.map(tile => ({
+        url: this.galleryTileUrl(tile), thumbhash: tile.thumbhash, width: tile.width, height: tile.height,
+      }))};
+    },
+
     // Only the server commits the deletion. Finishing this timer removes
     // the undo affordance, never the card or its original grid position.
     expireTrashCard(card) {
       if (card.expired) return;
       window.clearTimeout(card.timer);
       card.expired = true;
-      card.covers = [];
+      card.frame = null;
       this.scheduleDeletionPoll(0);
     },
 
@@ -12401,20 +12452,13 @@ function galleryApp(initialSettings = {}) {
       if (!card || card.expired) return;
       const elapsed = Math.max(0, Date.now() - card.delivery.created);
       if (elapsed >= cardUndoMs) return this.expireTrashCard(card);
-      // Retain the original random cover / collage, not the hover video
-      // or expanded tiles. Recycled rows resume at their actual elapsed time.
+      // Only the back uses a single cover. The mounted front keeps all of
+      // its tiles until the card is edge-on, including on the reverse turn.
       const art = face.querySelector(".card-undo-cover");
-      const tiles = this.galleryPreviewTiles(item);
-      if (!card.covers) {
-        const images = face.parentElement.querySelectorAll(".photo-collage-tile img:not(.progressive-image-old)");
-        card.covers = tiles.map((tile, i) => images[i]?.currentSrc || images[i]?.getAttribute("src") || this.galleryTileUrl(tile));
-      }
-      art.dataset.tiles = String(card.covers.length);
-      for (const url of card.covers) {
-        const layer = document.createElement("i");
-        if (url) layer.style.backgroundImage = "url(" + JSON.stringify(url) + ")";
-        art.append(layer);
-      }
+      if (!card.frame) card.frame = this.trashCoverFrame(face.parentElement, item);
+      const layer = document.createElement("i");
+      if (card.frame.back) layer.style.backgroundImage = "url(" + JSON.stringify(card.frame.back) + ")";
+      art.append(layer);
       art.style.animationDelay = -elapsed + "ms";
       art.style.animationDuration = cardUndoMs + "ms";
       if (elapsed < 160) this.flipTrashFace(face);
@@ -12432,7 +12476,9 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       const release = () => {
-        if (this.stagedTrash.get(folder)?.delivery.token === token) this.stagedTrash.delete(folder);
+        if (this.stagedTrash.get(folder)?.delivery.token !== token) return;
+        for (const face of faces) restoreExpandedPreview?.(face.parentElement);
+        this.stagedTrash.delete(folder);
       };
       const faces = document.querySelectorAll('.card-undo[data-trash-token="' + token + '"]');
       let turn;
@@ -12457,10 +12503,10 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    stageCardTrash(folder, linked, expectedPost) {
+    stageCardTrash(folder, linked, expectedPost, frame = null) {
       const delivery = {...this.newDeletion(folder, null, linked, expectedPost), undoable: true};
       this.stagedTrash.set(folder, {delivery, deadline: delivery.created + cardUndoMs,
-        expired: false, done: false, undoing: false});
+        frame, inline: !!frame, expired: false, done: false, undoing: false});
       const card = this.stagedTrash.get(folder);
       card.timer = window.setTimeout(() => this.expireTrashCard(card), cardUndoMs);
       this.clearLocalGalleryCaches();
@@ -12482,7 +12528,7 @@ function galleryApp(initialSettings = {}) {
         });
     },
 
-    async trashFolderCard(folderName, card = null) {
+    async trashFolderCard(folderName, card = null, host = null) {
       if (!folderName || this.pendingTrashFolder !== folderName || this.stagedTrash.has(folderName)
           || this.isGalleryItemDeleted({ folder_name: folderName })) return;
       if (card && (card.folder_name !== folderName || card.archive_state === "archiving")) return;
@@ -12497,7 +12543,8 @@ function galleryApp(initialSettings = {}) {
       if (source && !source.__deleted_placeholder) {
         if (source.archive_state === "archiving") return;
         const expectedPost = [source.top_dynamic_id, source.source_dynamic_id].map(id => String(id ?? ""));
-        this.stageCardTrash(folderName, useTrash, expectedPost.some(Boolean) ? expectedPost : undefined);
+        const frame = host?.dataset.motionFolder === folderName ? this.trashCoverFrame(host, source) : null;
+        this.stageCardTrash(folderName, useTrash, expectedPost.some(Boolean) ? expectedPost : undefined, frame);
         this.pendingTrashFolder = null;
         if (this.videoNote.folder?.folder_name === folderName) this.closeVideoNote();
         if (this.viewer.folder?.folder_name === folderName) this.closeViewer();

@@ -520,6 +520,7 @@
       const slots = [];
       const evaluate = evaluateLater(expression);
       let closing = null;
+      let heldTransitions = null;
       const trim = count => {
         while (slots.length > count) {
           const slot = slots.pop();
@@ -535,7 +536,24 @@
         trim(count);
         element.className = "photo-collage tiles-" + (count || 1);
       };
-      effect(() => evaluate(({tiles, title, hoverPreview}) => root.Alpine.mutateDom(() => {
+      effect(() => evaluate(({tiles, title, hoverPreview, hold}) => root.Alpine.mutateDom(() => {
+        // Keep the actual decoded slots and the current hover geometry through
+        // both halves of the flip. Pointer-out may fire as the card turns.
+        if (hold && slots.length) {
+          closing = null;
+          if (!heldTransitions) {
+            heldTransitions = slots.flatMap(({tile}) => tile.getAnimations?.() || [])
+              .filter(animation => animation.transitionProperty && animation.playState === "running");
+            for (const animation of heldTransitions) animation.pause();
+          }
+          return;
+        }
+        if (heldTransitions) {
+          for (const animation of heldTransitions) {
+            if (animation.playState === "paused") animation.play();
+          }
+          heldTransitions = null;
+        }
         const entering = hoverPreview && tiles.length > 1 && slots.length === 1;
         const leaving = hoverPreview && tiles.length === 1 && slots.length > 1
           && slots[0].url === tiles[0].url && !document.hidden;

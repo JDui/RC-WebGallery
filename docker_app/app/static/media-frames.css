@@ -110,14 +110,9 @@
     z-index: -1;
     inset: -10%;
     pointer-events: none;
-    display: grid;
-    grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr));
     animation: card-cover-retreat linear both;
 }
-.card-undo-cover[data-tiles="1"] { grid-template: 1fr / 1fr; }
-.card-undo-cover[data-tiles="2"] { grid-template-rows: 1fr; }
-.card-undo-cover[data-tiles="3"] > i:first-child { grid-row: 1 / -1; }
-.card-undo-cover > i { background: center / cover no-repeat; }
+.card-undo-cover > i { position: absolute; inset: 0; background: center / cover no-repeat; }
 @keyframes card-cover-retreat {
     0% { opacity: .44; filter: blur(4px); }
     55% { opacity: .23; filter: blur(11px); }
