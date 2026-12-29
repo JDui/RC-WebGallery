@@ -517,6 +517,47 @@ def test_durable_delete_survives_restart_and_lost_response(sync_gallery, monkeyp
     resumed.stop()
 
 
+def test_card_grace_survives_restart_and_undo_is_terminal(sync_gallery, monkeypatch):
+    from app.services import deletion_queue
+
+    cache, service, api = sync_gallery
+    clock = 1_800_000_000_000
+    monkeypatch.setattr(deletion_queue, "_now_ms", lambda: clock)
+    manager = SimpleNamespace(db=service.db, storage=cache.storage, move_to_trash=Mock())
+    queue = deletion_queue.DeletionQueue(manager)
+    payload = {"request_id": uuid4().hex, "linked": False, "undoable": True}
+    first = queue.submit("demo", None, payload)
+    assert first["undo_remaining_ms"] == 10_000
+    assert not queue.run_one() and queue.next_due_ms == clock + 10_000
+    queue.stop()
+    queue = deletion_queue.DeletionQueue(manager)
+    clock += 9999
+    assert not queue.run_one()
+    assert queue.submit("demo", None, payload)["undo_remaining_ms"] == 1
+    assert queue.undo("demo", payload["request_id"])["state"] == "cancelled"
+    assert queue.undo("demo", payload["request_id"])["job_id"] == first["job_id"]
+    clock += 100
+    assert not queue.run_one() and not queue.status()["pending"]
+    assert queue.submit("demo", None, payload)["state"] == "cancelled"
+    # An early undo may arrive before the first submission on a slow link.
+    payload["request_id"] = uuid4().hex
+    queue.undo("demo", payload["request_id"])
+    assert queue.submit("demo", None, payload)["state"] == "cancelled"
+    assert not api.writes
+    manager.move_to_trash.assert_not_called()
+
+    payload["request_id"] = uuid4().hex
+    job = queue.submit("demo", None, payload)
+    manager.move_to_trash.return_value = {"ok": True, "message": "成功"}
+    clock += 10_000
+    with pytest.raises(RuntimeError, match="无法撤销"):
+        queue.undo("demo", payload["request_id"])
+    assert queue.run_one() and not queue.run_one()
+    manager.move_to_trash.assert_called_once()
+    assert queue.status([job["job_id"]])["jobs"][0]["state"] == "success"
+    queue.stop()
+
+
 def test_queued_delete_never_falls_back_or_deletes_new_files(sync_gallery):
     from app.services.deletion_queue import DeletionQueue
 

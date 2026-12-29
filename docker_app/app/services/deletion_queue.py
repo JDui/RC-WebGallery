@@ -6,6 +6,7 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from uuid import uuid4
@@ -17,6 +18,11 @@ from app.services.utils import dumps_json, now_iso
 
 
 log = logging.getLogger(__name__)
+CARD_UNDO_MS = 10_000
+
+
+def _now_ms():
+    return time.time_ns() // 1_000_000
 
 
 class DeletionQueue:
@@ -34,6 +40,7 @@ class DeletionQueue:
         self.worker = None
         self.unlikes = None
         self.network_retries = 0
+        self.next_due_ms = None
 
     def start(self):
         if self.worker and self.worker.is_alive():
@@ -81,14 +88,23 @@ class DeletionQueue:
 
     @staticmethod
     def _receipt(row):
+        deadline = row["undo_until_ms"]
         return {"job_id": row["task_id"], "state": row["state"], "linked": row["mode"] == "linked",
+                "undo_remaining_ms": max(0, deadline - _now_ms()) if deadline and row["state"] == "queued" else 0,
                 "queued": row["finished_at"] is None, **json.loads(row["result"] or "{}")}
+
+    @staticmethod
+    def _validate_target(folder, token):
+        if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", token):
+            raise ValueError("删除请求编号无效")
+        if not isinstance(folder, str) or not folder:
+            raise ValueError("删除目标无效")
 
     def submit(self, folder, pair, payload):
         token = payload.get("request_id", uuid4().hex)
-        if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", token):
-            raise ValueError("删除请求编号无效")
-        if not folder or (pair is not None and pair < 1):
+        self._validate_target(folder, token)
+        undoable = pair is None and payload.get("undoable") is True
+        if pair is not None and pair < 1:
             raise ValueError("删除目标无效")
         # The write lock also orders admission against Waiting -> archived transitions.
         # No network or thumbnail work is done until this transaction commits.
@@ -104,14 +120,13 @@ class DeletionQueue:
             existing = conn.execute("""select * from main.gallery_deletions where finished_at is null
                 and folder_name=? and (pair_index is null or pair_index is ?)""", (folder, pair)).fetchone()
             if existing:
-                if existing["pair_index"] != pair or existing["mode"] != mode:
+                if existing["pair_index"] != pair or existing["mode"] != mode or undoable:
                     raise RuntimeError("整条动态已在删除队列中")
                 return self._receipt(existing)
             snapshot = self._snapshot(conn, folder, pair)
             if not snapshot or not snapshot["assets"]:
                 raise RuntimeError("内容已变化，请刷新后重试")
-            # A card can stay undoable for a whole browsing session. Refuse
-            # to enqueue a different post reusing the original directory.
+            # Refuse to enqueue a different post reusing the original directory.
             expected = payload.get("expected_post")
             if expected is not None and expected != [str(i) if i is not None else "" for i in snapshot["post"][:2]]:
                 raise RuntimeError("删除目标已更换，请刷新后重新确认")
@@ -124,11 +139,46 @@ class DeletionQueue:
             task_id = conn.execute("""insert into task_runs(task_type,status,message,details_json,created_at)
                 values('gallery-delete','running',?,?,?)""",
                 (f"排队删除{label} · {folder}", dumps_json(details), now)).lastrowid
+            deadline = _now_ms() + CARD_UNDO_MS if undoable else None
             conn.execute("""insert into main.gallery_deletions
-                (task_id,request_id,folder_name,pair_index,mode,state,snapshot,created_at)
-                values(?,?,?,?,?,'queued',?,?)""", (task_id, token, folder, pair, mode, dumps_json(snapshot), now))
+                (task_id,request_id,folder_name,pair_index,mode,state,snapshot,created_at,undo_until_ms)
+                values(?,?,?,?,?,'queued',?,?,?)""", (task_id, token, folder, pair, mode, dumps_json(snapshot), now, deadline))
         self.wake.set()
-        return {"queued": True, "job_id": task_id, "state": "queued", "linked": mode == "linked"}
+        return {"queued": True, "job_id": task_id, "state": "queued", "linked": mode == "linked",
+                "undo_remaining_ms": max(0, deadline - _now_ms()) if deadline else 0}
+
+    def undo(self, folder, token):
+        """Cancel this exact card request, including an in-flight first delivery."""
+        self._validate_target(folder, token)
+        with self.db.connect() as conn:
+            row = conn.execute("select * from main.gallery_deletions where request_id=?", (token,)).fetchone()
+            now = now_iso()
+            message = "已撤销删除 · " + folder
+            if row:
+                if row["folder_name"] != folder or row["pair_index"] is not None:
+                    raise RuntimeError("删除目标不匹配")
+                if row["state"] == "cancelled":
+                    return self._receipt(row)
+                changed = conn.execute("""update main.gallery_deletions set state='cancelled',finished_at=?,
+                    snapshot=null where request_id=? and state='queued' and finished_at is null and undo_until_ms>?""",
+                    (now, token, _now_ms())).rowcount
+                if not changed:
+                    raise RuntimeError("删除已开始，无法撤销")
+                task_id = row["task_id"]
+                conn.execute("update task_runs set status='cancelled',message=?,finished_at=? where id=?",
+                             (message, now, task_id))
+            else:
+                # The undo POST can beat the original POST (or a retry after
+                # reload). Give the token a terminal receipt before acknowledging.
+                task_id = conn.execute("""insert into task_runs
+                    (task_type,status,message,details_json,created_at,finished_at)
+                    values('gallery-delete','cancelled',?,?,?,?)""",
+                    (message, dumps_json({"folder_name": folder}), now, now)).lastrowid
+                conn.execute("""insert into main.gallery_deletions
+                    (task_id,request_id,folder_name,mode,state,created_at,finished_at)
+                    values(?,?,?,'local','cancelled',?,?)""", (task_id, token, folder, now, now))
+        self.wake.set()
+        return {"job_id": task_id, "state": "cancelled", "queued": False}
 
     def status(self, ids=()):
         with self.db.read_connect(primary_only=True) as conn:
@@ -138,7 +188,7 @@ class DeletionQueue:
             if ids:
                 marks = ",".join("?" for _ in ids)
                 jobs = [self._receipt(row) for row in conn.execute(f"""select task_id,state,mode,
-                    finished_at,result from main.gallery_deletions where task_id in ({marks})""", ids)]
+                    finished_at,result,undo_until_ms from main.gallery_deletions where task_id in ({marks})""", ids)]
         return {"pending": pending, "jobs": jobs}
 
     def _run(self):
@@ -158,17 +208,25 @@ class DeletionQueue:
                 if self.maintenance:
                     self.maintenance.leave()
             if not worked and not self.stopping.is_set():
-                self.wake.wait()
+                timeout = None if self.next_due_ms is None else max(0, (self.next_due_ms - _now_ms()) / 1000)
+                self.wake.wait(timeout)
 
     def run_one(self):
         with self.db.read_connect(primary_only=True) as conn:
             row = conn.execute("""select * from main.gallery_deletions where finished_at is null
-                order by task_id limit 1""").fetchone()
+                and (undo_until_ms is null or undo_until_ms<=?) order by task_id limit 1""", (_now_ms(),)).fetchone()
+            if not row:
+                self.next_due_ms = conn.execute("""select min(undo_until_ms) from main.gallery_deletions
+                    where finished_at is null""").fetchone()[0]
         if not row:
             return False
         job = dict(row)
         with self.db.connect() as conn:
-            conn.execute("update main.gallery_deletions set state='running' where task_id=?", (job["task_id"],))
+            claimed = conn.execute("""update main.gallery_deletions set state='running'
+                where task_id=? and finished_at is null and (undo_until_ms is null or undo_until_ms<=?)""",
+                (job["task_id"], _now_ms())).rowcount
+            if not claimed:
+                return True
             conn.execute("update task_runs set message=? where id=?",
                          ("正在删除 · " + job["folder_name"], job["task_id"]))
         try:

@@ -83,6 +83,8 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
+v12.54 将图库和「最近更新」的整帖撤销期限改为 10 秒。卡片原位翻面，封面逐渐模糊淡出。后台确认完成后，文字由「删除中」过渡到「已删除」，其他卡片保持原位。「界面与缩略图」中的显示性能、Live Photo 和视频悬停偏好随其他设置一起保存到服务器。
+
 v12.53 在图库和「最近更新」中保留整帖删除后的卡片位置，可在原处撤销。刷新页面、主动更换整批列表或关闭页面时，剩余删除才提交到服务器。点击垃圾桶或取消确认时，多图与视频悬停预览继续播放。
 
 v12.52 发布 AMD64 NAS 离线镜像及 SHA-256 校验文件。
@@ -108,17 +110,17 @@ v12.43 优化图库首屏滚动、大图预览与相邻图片切换，统一卡�
 ~~~bash
 docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:runtime-amd64 .
 mkdir -p dist
-docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.53-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.53_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
-docker load -i dist/zzs-bili-gallery_v12.53_amd64.tar
+docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:12.54-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v12.54_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
+docker load -i dist/zzs-bili-gallery_v12.54_amd64.tar
 ~~~
 
-精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.51-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
+精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.53-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
 
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v12.53_amd64.tar
-docker image inspect zzs-bili-gallery:12.53-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v12.54_amd64.tar
+docker image inspect zzs-bili-gallery:12.54-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -146,7 +148,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v12.53_amd64.tar
+docker load -i zzs-bili-gallery_v12.54_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -206,7 +208,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.53-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:12.54-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -216,7 +218,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.53"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.53-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.53_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "12.54"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:12.54-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v12.54_amd64.tar</code>。
 
 ## 普通站点与 Immich
 

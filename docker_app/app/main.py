@@ -296,6 +296,12 @@ def index(request: Request) -> HTMLResponse:
                 "immich_enabled": immich_cache.enabled,
                 "immich_configured": immich_cache.configured,
                 "immich_linked": immich_cache.sync.enabled,
+                "app_title": settings.get("app_title") or APP_TITLE,
+                "gallery_performance_mode": settings.get("gallery_performance_mode"),
+                "livephoto_hover_preview": settings.get("livephoto_hover_preview"),
+                "video_hover_preview": settings.get("video_hover_preview"),
+                "video_default_volume": settings.get("video_default_volume", 0),
+                "video_default_loop": settings.get("video_default_loop", True),
                 "wide_single_cover": bool(settings.get("wide_single_cover", False)),
                 "hover_multi_cover": bool(settings.get("hover_multi_cover", False)),
                 "gallery_default_random": settings.get("gallery_default_random", False),
@@ -1392,6 +1398,16 @@ def enqueue_deletion(folder_name: str, pair_index: int | None, payload: dict) ->
         raise HTTPException(409, detail=str(exc)) from exc
 
 
+@app.post("/api/gallery/deletions/undo")
+def undo_deletion(payload: dict = Body(...)) -> dict[str, Any]:
+    try:
+        return deletions.undo(payload.get("folder_name"), payload.get("request_id"))
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+
+
 @app.post("/api/gallery/folders/{folder_name}/trash", status_code=202)
 def trash_folder(folder_name: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     return enqueue_deletion(folder_name, None, payload)
@@ -1430,8 +1446,18 @@ def get_settings() -> dict[str, Any]:
 @app.put("/api/settings")
 def update_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     payload = {key: value for key, value in payload.items() if key not in {"auth", "intranet_config_error"}}
+    # Older pages may round-trip unset fields before the first migration.
+    for key in ("gallery_performance_mode", "livephoto_hover_preview", "video_hover_preview"):
+        if payload.get(key) is None:
+            payload.pop(key, None)
     if "gallery_default_random" in payload and not isinstance(payload["gallery_default_random"], bool):
         raise HTTPException(status_code=400, detail="默认随机必须为布尔值")
+    if "gallery_performance_mode" in payload and payload["gallery_performance_mode"] not in ("auto", "full", "low"):
+        raise HTTPException(status_code=400, detail="显示性能模式无效")
+    for key in ("livephoto_hover_preview", "video_hover_preview", "wide_single_cover", "hover_multi_cover",
+                "random_cover_enabled", "video_default_loop"):
+        if key in payload and not isinstance(payload[key], bool):
+            raise HTTPException(status_code=400, detail="界面开关必须为布尔值")
     if "ui_theme" in payload:
         try:
             payload["ui_theme"] = normalize_ui_theme(payload["ui_theme"])

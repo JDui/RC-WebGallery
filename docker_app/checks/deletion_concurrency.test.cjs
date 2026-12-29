@@ -44,8 +44,8 @@ function setup() {
 
 const liveKeys = state => Array.from(state.gallery.items.filter(item => !item.__deleted_placeholder), item => item.item_key);
 
-test('whole-card undo keeps the row intact and only the next batch submits remaining choices', async () => {
-  const {state, storage} = setup();
+test('whole cards retain their positions, deadline ends undo and only a receipt changes the status', async () => {
+  const {state, storage, timers} = setup();
   state.galleryViewMode = state.displayedGalleryViewMode = 'folder';
   state.immichCache = {linked: true};
   const items = ['a', 'b', 'c'].map(folder_name => ({
@@ -54,8 +54,12 @@ test('whole-card undo keeps the row intact and only the next batch submits remai
   state.gallery.items = items;
   const writes = [];
   state.api = async (url, options) => {
+    if (url.endsWith('/deletions/status')) {
+      return {pending: [], jobs: [{job_id: 2, state: 'success', ok: true, queued: false}]};
+    }
     writes.push([url, options.keepalive, JSON.parse(options.body)]);
-    return {ok: true};
+    if (url.endsWith('/undo')) return {state: 'cancelled', job_id: 1, queued: false};
+    return {queued: true, state: 'queued', job_id: writes.length, undo_remaining_ms: 10000};
   };
   for (const item of items.slice(0, 2)) {
     state.askTrashFolder(item.folder_name);
@@ -64,22 +68,99 @@ test('whole-card undo keeps the row intact and only the next batch submits remai
   assert.equal(state.gallery.items, items);
   assert.equal(state.deletedGalleryTimer, null);
   assert.deepEqual(Array.from(state.galleryFolderSequence()), ['c']);
-  state.undoCardTrash('a');
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(([,keepalive,body]) => keepalive && body.undoable && body.linked));
+  assert.deepEqual(writes[1][2].expected_post, ['post', 'b']);
+  await state.undoCardTrash('a');
+  assert.equal(writes[2][0], '/api/gallery/deletions/undo');
+  assert.equal(writes[2][2].request_id, writes[0][2].request_id);
   assert.deepEqual(Array.from(state.galleryFolderSequence()), ['a', 'c']);
   assert.equal(state.gallery.items[0], items[0]);
   assert.equal(storage.size, 0);
-  assert.equal(writes.length, 0);
+  const card = state.stagedTrash.get('b');
+  assert.equal(card.expired, false);
+  timers.get(card.timer)();
+  assert.equal(card.expired, true);
+  assert.equal(card.done, false);
+  await state.undoCardTrash('b');
+  await state.pollDeletions();
+  await tick();
+  assert.equal(card.done, true);
+  assert.equal(state.gallery.items, items);
   state.switchMediaList(() => {}, false);
-  assert.equal(writes.length, 0);
+  assert.equal(state.stagedTrash.get('b'), card);
   state.switchMediaList(() => {});
-  state.commitStagedTrash(true);
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0][0], '/api/gallery/folders/b/trash');
-  assert.equal(writes[0][1], true);
-  assert.equal(writes[0][2].linked, true);
-  assert.deepEqual(writes[0][2].expected_post, ['post', 'b']);
+  assert.equal(writes.length, 3, 'navigation never accelerates or resubmits a delete');
   assert.deepEqual(liveKeys(state), ['a', 'c']);
   assert.equal(state.stagedTrash.size, 0);
+});
+
+test('undo supersedes an unacknowledged delivery and a late response cannot hide the restored card', async () => {
+  const {state, storage} = setup();
+  const first = deferred(), undo = deferred();
+  state.api = url => url.endsWith('/undo') ? undo.promise : first.promise;
+  state.stageCardTrash('post', false);
+  const restoring = state.undoCardTrash('post');
+  assert.equal(storage.size, 1);
+  assert.equal(JSON.parse([...storage.values()][0]).undo, true);
+  undo.resolve({job_id: 1, state: 'cancelled'});
+  await restoring;
+  first.resolve({job_id: 1, state: 'queued', queued: true});
+  await tick();
+  assert.equal(state.pendingDeletions.length, 0);
+  assert.equal(state.stagedTrash.size, 0);
+  assert.equal(storage.size, 0);
+  assert.equal(state.isGalleryItemDeleted({folder_name:'post'}), false);
+});
+
+test('an earlier status read cannot replace an undo with a stale pending job', async () => {
+  const {state} = setup();
+  const read = deferred();
+  state.api = async url => {
+    if (url.endsWith('/status')) return read.promise;
+    if (url.endsWith('/undo')) return {job_id: 8, state: 'cancelled'};
+    return {job_id: 8, queued: true, state: 'queued', undo_remaining_ms: 10000};
+  };
+  state.stageCardTrash('post', false);
+  await tick();
+  const pending = state.pendingDeletions;
+  const poll = state.pollDeletions();
+  await state.undoCardTrash('post');
+  read.resolve({pending, jobs: [{job_id: 8, queued: true, state: 'queued'}]});
+  await poll;
+  assert.equal(state.pendingDeletions.length, 0);
+  assert.equal(state.isGalleryItemDeleted({folder_name: 'post'}), false);
+});
+
+test('interface settings share the saved server values and keep explicit false and zero', async () => {
+  const {state, context, storage} = setup();
+  storage.set('gallery_performance_mode', 'low');
+  storage.set('livephoto_hover_preview', '1');
+  storage.set('video_hover_preview', '1');
+  assert.equal(context.galleryApp().performanceMode, 'low');
+  state.settingsBaseline = state.settingsFingerprint();
+  state.settings.video_hover_preview = false;
+  assert.ok(state.settingsDirty());
+  Object.assign(state.settings, {app_title:'GalleryRC', gallery_performance_mode:'full',
+    video_default_loop:false, video_default_volume:0, gallery_default_random:true,
+    livephoto_hover_preview:false, wide_single_cover:true, random_cover_enabled:false, hover_multi_cover:true});
+  let saved;
+  state.api = async (url, options) => {
+    assert.equal(url, '/api/settings');
+    assert.equal(options.method, 'PUT');
+    return saved = JSON.parse(options.body);
+  };
+  state.loadSettings = state.refreshMeta = async () => {};
+  await state.saveSettings();
+  assert.equal(state.settingsError, '');
+  const reopened = context.galleryApp(saved);
+  assert.equal(reopened.performanceMode, 'full');
+  assert.equal(reopened.hoverPreviewEnabled, false);
+  assert.equal(reopened.videoHoverPreviewEnabled, false);
+  for (const key of ['app_title', 'gallery_default_random', 'video_default_loop', 'wide_single_cover',
+    'random_cover_enabled', 'hover_multi_cover', 'video_default_volume']) {
+    assert.equal(reopened.settings[key], state.settings[key]);
+  }
 });
 
 test('a linked delete and late health read do not reset the next open post or gallery page', async () => {

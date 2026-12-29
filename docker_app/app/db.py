@@ -31,6 +31,11 @@ DEFAULT_SETTINGS = {
     "auto_load_enabled": True,
     "wide_single_cover": False,
     "hover_multi_cover": False,
+    # Until the first settings save, let upgraded browsers carry over their
+    # existing local choices. Once set, these values belong to the gallery.
+    "gallery_performance_mode": None,
+    "livephoto_hover_preview": None,
+    "video_hover_preview": None,
     "gallery_default_random": False,
     "random_cover_enabled": True,
     "single_thumbnail_migrated": True,
@@ -280,7 +285,9 @@ class Database:
                 task_id integer primary key, request_id text unique not null,
                 folder_name text not null, pair_index integer, mode text not null,
                 state text not null, snapshot text, targets text, result text,
-                created_at text not null, finished_at text)""")
+                created_at text not null, finished_at text, undo_until_ms integer)""")
+            if not any(row[1] == "undo_until_ms" for row in conn.execute("pragma main.table_info(gallery_deletions)")):
+                conn.execute("alter table main.gallery_deletions add column undo_until_ms integer")
             conn.execute("""create index if not exists main.gallery_deletions_pending
                 on gallery_deletions(folder_name, pair_index) where finished_at is null""")
         self.reload_recycled_pairs()

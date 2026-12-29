@@ -83,6 +83,9 @@
 .shell .workspace .photo-card.deleted-placeholder-card:has(.card-undo) {
     position: relative;
     animation: none;
+    transition: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     pointer-events: auto;
     cursor: default;
     background: var(--rc-surface);
@@ -96,28 +99,91 @@
     height: auto;
     gap: 6px;
     border-radius: calc(var(--frame-radius) - var(--mat));
-    color: var(--rc-dim);
+    overflow: hidden;
+    isolation: isolate;
+    color: var(--rc-tone);
     background: var(--rc-field);
+    transition: color 240ms ease;
+}
+.card-undo-cover {
+    position: absolute;
+    z-index: -1;
+    inset: -10%;
+    pointer-events: none;
+    display: grid;
+    grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr));
+    animation: card-cover-retreat linear both;
+}
+.card-undo-cover[data-tiles="1"] { grid-template: 1fr / 1fr; }
+.card-undo-cover[data-tiles="2"] { grid-template-rows: 1fr; }
+.card-undo-cover[data-tiles="3"] > i:first-child { grid-row: 1 / -1; }
+.card-undo-cover > i { background: center / cover no-repeat; }
+@keyframes card-cover-retreat {
+    0% { opacity: .44; filter: blur(4px); }
+    55% { opacity: .23; filter: blur(11px); }
+    100% { opacity: 0; filter: blur(22px); }
+}
+.photo-card .card-undo.undo-expired { color: var(--rc-dim); }
+.undo-expired > .card-undo-cover { display: none; }
+.card-trash-status {
+    display: grid;
+    place-items: center;
+}
+.card-trash-status b {
+    grid-area: 1 / 1;
+    font-weight: inherit;
+    transition: opacity 160ms ease;
+}
+.card-trash-status b:last-child, .delete-complete .card-trash-status b:first-child { opacity: 0; }
+.delete-complete .card-trash-status b:last-child {
+    opacity: 1;
+    transition-duration: 210ms;
+    transition-delay: 105ms;
+}
+.card-undo > :is(.nav-icon, .card-trash-status) {
+    transition: transform 260ms cubic-bezier(.2,.7,.25,1);
+}
+.card-undo.undo-expired > :is(.nav-icon, .card-trash-status) {
+    transform: translateY(calc((var(--undo-height, 32px) + 10px) / 2));
 }
 .photo-card .card-undo > .nav-icon {
     width: 22px;
     height: 22px;
-    color: color-mix(in srgb, var(--rc-dim) 66%, transparent);
+    color: currentColor;
 }
+.photo-card .undo-expired > .nav-icon { color: color-mix(in srgb, var(--rc-dim) 66%, transparent); }
 .shell .workspace .card-undo .undo-card-trash {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 5px;
     margin-top: 4px;
-    min-height: 32px;
+    min-height: var(--undo-height, 32px);
     padding: 0 12px;
     color: var(--rc-brand);
     background: var(--rc-surface);
+    transition: opacity 160ms ease, visibility 0s linear 160ms;
+}
+.shell .workspace .card-undo.undo-expired .undo-card-trash {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
 }
 .card-undo .undo-card-trash .nav-icon { width: 15px; height: 15px; }
 @media (max-width: 760px), (any-pointer: coarse) {
-    .shell .workspace .card-undo .undo-card-trash { min-height: 44px; }
+    .photo-card .card-undo { --undo-height: 44px; }
+}
+html[data-performance-mode="low"] .card-undo-cover {
+    animation-name: card-cover-fade;
+    filter: blur(6px);
+}
+@keyframes card-cover-fade { from { opacity: .35; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce), (forced-colors: active) {
+    .card-undo-cover { animation: none; filter: blur(8px); opacity: .24; }
+    .shell .workspace .card-undo, .shell .workspace .card-undo * { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+    .card-undo-cover { display: none; }
 }
 
 /* Keep the grid and its gutters fixed. The original photo covers the other

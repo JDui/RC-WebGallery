@@ -16,12 +16,19 @@
 {%- endmacro %}
 {% macro card_undo() -%}
 <template x-if="stagedTrash.has(item.folder_name)">
-    <div class="deleted-placeholder-content card-undo" @click.stop>
+    <div class="deleted-placeholder-content card-undo" @click.stop
+        x-data="{ trashCard: stagedTrash.get(item.folder_name) }"
+        :data-trash-token="trashCard.delivery.token"
+        :class="{ 'undo-expired': trashCard.expired, 'delete-complete': trashCard.done }"
+        x-init="mountTrashFace($el, trashCard, item)">
+        <div class="card-undo-cover" aria-hidden="true" x-effect="if (trashCard.expired) $el.replaceChildren()"></div>
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-        <strong>已删除</strong>
+        <strong class="card-trash-status" role="status" aria-live="polite" aria-atomic="true">
+            <b :aria-hidden="trashCard.done">删除中</b>
+            <b :aria-hidden="!trashCard.done">已删除</b>
+        </strong>
         <button type="button" class="secondary-button undo-card-trash" @click.stop="undoCardTrash(item.folder_name)"
-            :aria-label="'撤销删除 ' + (item.title || item.folder_name)"
-            data-tooltip="刷新、切换整批内容或离开页面后将提交删除。">
+            :aria-label="'撤销删除 ' + (item.title || item.folder_name)" :disabled="trashCard.expired || trashCard.undoing">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
             撤销
         </button>
@@ -294,7 +301,7 @@
                     </div>
                     <button type="button" class="secondary-button" data-testid="topbar-subscriptions" x-show="currentView !== 'subscriptions' && !(compactViewport && currentView === 'settings')" @click="openSubscriptions('overview')" aria-label="订阅管理"><svg class="nav-icon" aria-hidden="true"><use href="#icon-subscriptions"></use></svg><span>订阅</span></button>
                     <template x-if="compactViewport && currentView === 'settings'">
-                        <button type="button" class="primary-button compact-settings-save" :disabled="!lazyLoaded.settings || settingsSaving || !settingsDirty()" @click="saveSettings()" x-text="settingsSaveLabel()" aria-live="polite"></button>
+                        <button type="button" class="primary-button compact-settings-save" :disabled="!lazyLoaded.settings || settingsSaving || !(settingsDirty() || hasLocalInterfacePreferences)" @click="saveSettings()" x-text="settingsSaveLabel()" aria-live="polite"></button>
                     </template>
                     <button type="button" class="secondary-button" data-testid="topbar-pull-all" x-show="currentView === 'subscriptions'" :disabled="allSubscriptionsPullPending" @click="pullAllSubscriptions()" x-text="allSubscriptionsPullPending ? '提交中…' : '拉取全部'" x-cloak></button>
                 </div>
@@ -1101,7 +1108,7 @@
                         </template>
                     </nav>
                     <span class="settings-save-state" role="status" x-text="settingsSaveLabel(true)"></span>
-                    <button class="primary-button" :disabled="!lazyLoaded.settings || settingsSaving || !settingsDirty()" @click="saveSettings()">保存</button>
+                    <button class="primary-button" :disabled="!lazyLoaded.settings || settingsSaving || !(settingsDirty() || hasLocalInterfacePreferences)" @click="saveSettings()">保存</button>
                 </div>
                 <p class="settings-error" role="alert" x-show="settingsError" x-text="settingsError"></p>
                 <div class="settings-grid" x-show="lazyLoaded.settings" :inert="settingsSaving" x-cloak>
@@ -1181,17 +1188,17 @@
                                 <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.gallery_default_random" data-testid="gallery-default-random"> 默认使用随机排序</label>
                             </div>
                             <label>显示性能模式
-                                <select class="ui-field" x-model="performanceMode" @change="setPerformanceMode($event.target.value)" :data-tooltip="resolvedPerformanceMode === 'low' ? '已降低模糊和阴影，媒体功能不受影响。' : '保留完整视觉效果。'">
+                                <select class="ui-field" x-model="settings.gallery_performance_mode" :data-tooltip="resolvedPerformanceMode === 'low' ? '已降低模糊和阴影，媒体功能不受影响。' : '保留完整视觉效果。'">
                                     <option value="auto">自动</option>
                                     <option value="full">完整视觉</option>
                                     <option value="low">低功耗</option>
                                 </select>
                             </label>
-                            <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" :checked="hoverPreviewEnabled" @change="setHoverPreviewEnabled($event.target.checked)"> 鼠标悬停预览 Live Photo</label>
+                            <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.livephoto_hover_preview"> 鼠标悬停预览 Live Photo</label>
                             <template x-if="desktopHoverAvailable()">
                                 <div class="heading-with-help interface-preview-toggle">
-                                    <label class="toggle-row switch-row"><input type="checkbox" :checked="videoHoverPreviewEnabled" @change="setVideoHoverPreviewEnabled($event.target.checked)"> 鼠标悬停静音预览视频</label>
-                                    <button type="button" class="help-button" aria-label="悬停静音预览视频说明" data-tooltip="在图库或最近更新的视频卡片上停留 0.375 秒，静音播放第一条视频。移开或播完后恢复封面。此设置仅保存在当前浏览器，不影响打开视频后的音量和循环播放。">?</button>
+                                    <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.video_hover_preview"> 鼠标悬停静音预览视频</label>
+                                    <button type="button" class="help-button" aria-label="悬停静音预览视频说明" data-tooltip="在图库或最近更新的视频卡片上停留 0.375 秒，静音播放第一条视频。移开或播完后恢复封面，不影响打开视频后的音量和循环播放。">?</button>
                                 </div>
                             </template>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.video_default_loop"> 视频默认循环播放</label>
