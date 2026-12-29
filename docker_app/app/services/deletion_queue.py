@@ -110,6 +110,11 @@ class DeletionQueue:
             snapshot = self._snapshot(conn, folder, pair)
             if not snapshot or not snapshot["assets"]:
                 raise RuntimeError("内容已变化，请刷新后重试")
+            # A card can stay undoable for a whole browsing session. Refuse
+            # to enqueue a different post reusing the original directory.
+            expected = payload.get("expected_post")
+            if expected is not None and expected != [str(i) if i is not None else "" for i in snapshot["post"][:2]]:
+                raise RuntimeError("删除目标已更换，请刷新后重新确认")
             snapshot["reason"] = str(payload.get("reason") or "不喜欢")[:160]
             if mode == "linked":
                 snapshot["source"] = self.cache.source

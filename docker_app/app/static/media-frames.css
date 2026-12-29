@@ -75,8 +75,50 @@
     font-size: .78rem;
 }
 .shell .workspace .gallery-item-card.no-cover .photo-collage { background: var(--rc-field); }
-.gallery-item-card.deleted-placeholder-card .gallery-card-content { visibility: hidden; }
-.gallery-item-card .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
+.gallery-item-card.deleted-placeholder-card .gallery-card-content,
+.recent-update-card.deleted-placeholder-card > :is(.photo-visual, .photo-meta) { visibility: hidden; }
+.photo-card .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
+/* Keep the original content in the layout, including long titles and the
+   visible row's tallest card. The undo control owns the only live hit area. */
+.shell .workspace .photo-card.deleted-placeholder-card:has(.card-undo) {
+    position: relative;
+    animation: none;
+    pointer-events: auto;
+    cursor: default;
+    background: var(--rc-surface);
+    border-color: var(--rc-rule);
+    box-shadow: var(--rc-soft);
+    transform: none;
+}
+.photo-card .card-undo {
+    inset: var(--mat);
+    min-height: 0;
+    height: auto;
+    gap: 6px;
+    border-radius: calc(var(--frame-radius) - var(--mat));
+    color: var(--rc-dim);
+    background: var(--rc-field);
+}
+.photo-card .card-undo > .nav-icon {
+    width: 22px;
+    height: 22px;
+    color: color-mix(in srgb, var(--rc-dim) 66%, transparent);
+}
+.shell .workspace .card-undo .undo-card-trash {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    margin-top: 4px;
+    min-height: 32px;
+    padding: 0 12px;
+    color: var(--rc-brand);
+    background: var(--rc-surface);
+}
+.card-undo .undo-card-trash .nav-icon { width: 15px; height: 15px; }
+@media (max-width: 760px), (any-pointer: coarse) {
+    .shell .workspace .card-undo .undo-card-trash { min-height: 44px; }
+}
 
 /* Keep the grid and its gutters fixed. The original photo covers the other
    cells at rest, then recedes into its own cell without stretching the image. */

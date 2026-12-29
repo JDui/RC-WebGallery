@@ -14,6 +14,20 @@
     </template>
 </div>
 {%- endmacro %}
+{% macro card_undo() -%}
+<template x-if="stagedTrash.has(item.folder_name)">
+    <div class="deleted-placeholder-content card-undo" @click.stop>
+        <svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+        <strong>已删除</strong>
+        <button type="button" class="secondary-button undo-card-trash" @click.stop="undoCardTrash(item.folder_name)"
+            :aria-label="'撤销删除 ' + (item.title || item.folder_name)"
+            data-tooltip="刷新、切换整批内容或离开页面后将提交删除。">
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
+            撤销
+        </button>
+    </div>
+</template>
+{%- endmacro %}
 {% macro live_photo_marker() -%}
 <span class="photo-badge live photo-badge-corner"><svg class="nav-icon" aria-hidden="true"><use href="#icon-livephoto"></use></svg>Live Photo</span>
 {%- endmacro %}
@@ -425,8 +439,8 @@
                                             data-testid="photo-card"
                                             :data-gallery-key="galleryItemKey(item)"
                                             x-effect="renderGalleryCard($el, item)"
-                                            :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item, item.folder_name), 'deleted-placeholder-card': item.__deleted_placeholder }"
-                                            @click="item.__deleted_placeholder ? null : openFolder(item.folder_name, item, $event)"
+                                            :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item, item.folder_name), 'deleted-placeholder-card': item.__deleted_placeholder || stagedTrash.has(item.folder_name) }"
+                                            @click="item.__deleted_placeholder || stagedTrash.has(item.folder_name) ? null : openFolder(item.folder_name, item, $event)"
                                         >
                                             <template x-if="item.__deleted_placeholder">
                                                 <div class="deleted-placeholder-content">
@@ -434,7 +448,8 @@
                                                     <strong>已删除</strong>
                                                 </div>
                                             </template>
-                                            <div class="gallery-card-content">
+                                            {{ card_undo() }}
+                                            <div class="gallery-card-content" :inert="item.__deleted_placeholder || stagedTrash.has(item.folder_name)">
                                                 <div class="photo-visual">
                                                     <div class="photo-collage" x-gallery-cover="galleryCoverData(item, $el)"></div>
                                                     <div class="photo-badges">
@@ -567,12 +582,17 @@
                                     <template x-for="batch in batches" :key="batch">
                                         <div style="display: contents">
                                             <template x-for="item in visibleRecentUpdateItems(group, batch)" :key="`${group.task_id}-${item.folder_name}`">
-                                                <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'" :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item) }" :data-motion-folder="item.folder_name" :data-media-menu-folder="item.folder_name" @click="openFolder(item.folder_name, item, $event)">
+                                                <article class="photo-card recent-update-card" :aria-busy="item.archive_state === 'archiving'" :inert="item.archive_state === 'archiving'"
+                                                    :class="{ live: item.has_livephoto, video: isStandaloneVideoFolder(item), 'deleted-placeholder-card': stagedTrash.has(item.folder_name) }"
+                                                    :data-motion-folder="stagedTrash.has(item.folder_name) ? null : item.folder_name"
+                                                    :data-media-menu-folder="stagedTrash.has(item.folder_name) ? null : item.folder_name"
+                                                    @click="openFolder(item.folder_name, item, $event)">
+                                                    {{ card_undo() }}
                                                     <div class="photo-visual">
                                                         <div class="photo-collage" x-gallery-cover="galleryCoverData(item, $el, cardPrimaryText(item))"></div>
                                                         {{ media_marker() }}
                                                     </div>
-                                                    <div class="photo-meta recent-update-card-meta">
+                                                    <div class="photo-meta recent-update-card-meta" :inert="stagedTrash.has(item.folder_name)">
                                                         <h4 :title="coverTooltip(item.title || item.text_prefix, item)" x-text="cardPrimaryText(item)"></h4>
                                                         <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
                                                         <div class="card-byline">

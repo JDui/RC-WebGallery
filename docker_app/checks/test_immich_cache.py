@@ -524,6 +524,9 @@ def test_queued_delete_never_falls_back_or_deletes_new_files(sync_gallery):
     cache.submit("link", {"confirmed": True})
     manager = SimpleNamespace(db=service.db, storage=cache.storage, move_to_trash=Mock())
     queue = DeletionQueue(manager)
+    with pytest.raises(RuntimeError, match="删除目标已更换"):
+        queue.submit("demo", None, {"linked": True, "expected_post": ["old-post", "old-source"]})
+    assert not queue.status()["pending"]
     first = queue.submit("demo", None, {"linked": True})
     cache.state["linked"] = False
     assert queue.run_one()

@@ -789,6 +789,9 @@ function galleryApp(initialSettings = {}) {
     deletePairConfirmStep: 0,
     pairDeletingKeys: {},
     pendingDeletions: initialSettings.pending_deletions || [],
+    // Reversible whole-post choices for this list, keyed independently of
+    // mounted DOM nodes so scrolling and virtualization cannot expire undo.
+    stagedTrash: new Map(),
     deletedFolders: {},
     deletedPairs: {},
     galleryMutationRevision: 0,
@@ -862,6 +865,7 @@ function galleryApp(initialSettings = {}) {
         }
       });
       this.listenLifecycle(window, "pagehide", event => {
+        this.commitStagedTrash(!event.persisted);
         this.settleSpatialMotion();
         this.stopBackgroundRefresh();
         if (!event.persisted) this.destroy();
@@ -1197,6 +1201,7 @@ function galleryApp(initialSettings = {}) {
     // background refresh and local card edits keep the current surface visible.
     switchMediaList(update, enabled = true, origin) {
       const committed = enabled && listSweep?.switchFrom(this.$refs?.listSurface, origin, this.currentView);
+      if (enabled) this.commitStagedTrash();
       if (!committed) return update();
       // DOM commit starts the visible-thumbnail wait. The image controllers
       // decide when decoded pixels (or an error fallback) are available.
@@ -2167,7 +2172,7 @@ function galleryApp(initialSettings = {}) {
       if (!menu.open || !element?.isConnected || element.dataset.mediaMenuFolder !== folderName
           || (Number(element.dataset.mediaMenuPair) || null) !== pairIndex) return this.closeMediaContextMenu();
       const card = this.mediaContextFolder();
-      if (!card || card.archive_state === "archiving" || this.deletedFolders[folderName]
+      if (!card || card.archive_state === "archiving" || this.deletedFolders[folderName] || this.stagedTrash.has(folderName)
           || (this.videoNote.open && (this.videoNote.loading || this.videoFeed.busy || this.videoFeedAnimating))) {
         return this.closeMediaContextMenu();
       }
@@ -3159,10 +3164,10 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    submitDeletion(folder, pair, linked) {
+    submitDeletion(folder, pair, linked, expectedPost) {
       const token = globalThis.crypto?.randomUUID?.() ||
         Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-      const entry = { token, folder, pair, linked, created: Date.now() };
+      const entry = { token, folder, pair, linked, expectedPost, created: Date.now() };
       // Only unacknowledged deliveries live here. The server deduplicates the
       // same token if the response was lost after the SQLite commit.
       try { localStorage.setItem(deliveryPrefix + token, JSON.stringify(entry)); } catch (_) {}
@@ -3200,7 +3205,7 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    async deliverDeletion({token, folder, pair, linked, created}) {
+    async deliverDeletion({token, folder, pair, linked, expectedPost, created}) {
       const action = pair === null ? "trash" : "pairs/" + pair + "/delete";
       const url = "/api/gallery/folders/" + encodeURIComponent(folder) + "/" + action;
       const forget = () => { try { localStorage.removeItem(deliveryPrefix + token); } catch (_) {} };
@@ -3209,7 +3214,8 @@ function galleryApp(initialSettings = {}) {
         try {
           receipt = await this.api(url, {
             method: "POST", keepalive: true,
-            body: JSON.stringify({ linked, request_id: token, ...(pair === null ? {reason: "不喜欢"} : {}) }),
+            body: JSON.stringify({ linked, request_id: token, expected_post: expectedPost,
+              ...(pair === null ? {reason: "不喜欢"} : {}) }),
           });
           break;
         } catch (error) {
@@ -3358,7 +3364,7 @@ function galleryApp(initialSettings = {}) {
     refreshGalleryAfterTask() {
       // Keep the user's deletion session and scroll window stable. Explicit
       // navigation/refresh still loads current server data.
-      if (this.currentView !== "gallery" || this.galleryHasLocalEdits) return Promise.resolve();
+      if (this.currentView !== "gallery" || this.galleryHasLocalEdits || this.stagedTrash.size) return Promise.resolve();
       return this.refreshGallery(true);
     },
 
@@ -4359,7 +4365,7 @@ function galleryApp(initialSettings = {}) {
         }, 120) : null;
       try {
         const payload = await this.api(`/api/gallery/items?${params.toString()}`, { signal: fetchSignal });
-        if (appDestroyed || requestId !== this.galleryRequestId || (this.galleryHasLocalEdits && mutationRevision !== this.galleryMutationRevision)) {
+        if (appDestroyed || requestId !== this.galleryRequestId || ((this.galleryHasLocalEdits || this.stagedTrash.size) && mutationRevision !== this.galleryMutationRevision)) {
           return;
         }
         if (searchSignature && this.searchActive() && searchSignature === this.searchSignature()) {
@@ -5218,7 +5224,12 @@ function galleryApp(initialSettings = {}) {
         if (card && !card.contains(event.relatedTarget)) stop();
       });
       this.listenLifecycle(document, "pointercancel", stop);
-      this.listenLifecycle(document, "pointerdown", stop, true);
+      this.listenLifecycle(document, "pointerdown", event => {
+        // Arming/cancelling deletion swaps controls under the pointer, not
+        // the hovered post. Keep the same player, dwell timer and collage.
+        if (card?.contains(event.target) && event.target.closest?.(".card-trash-zone")) return;
+        stop();
+      }, true);
       this.listenLifecycle(document, "visibilitychange", stop);
       this.listenLifecycle(window, "blur", stop);
       this.listenLifecycle(window, "pagehide", stop);
@@ -5238,10 +5249,11 @@ function galleryApp(initialSettings = {}) {
     },
 
     galleryCoverData(item, element, title = item.title) {
-      const tiles = item.__deleted_placeholder ? [] : this.galleryPreviewTiles(item);
+      const removed = item.__deleted_placeholder || this.stagedTrash.has(item.folder_name);
+      const tiles = removed ? [] : this.galleryPreviewTiles(item);
       const hoverPreview = !!element && tiles.length === 1 && item.preview_tiles?.length > 1
         && !this.isStandaloneVideoFolder(item) && this.coverHoverEnabled();
-      if (element && !item.__deleted_placeholder && this.isStandaloneVideoFolder(item) && this.videoHoverEnabled()) {
+      if (element && !removed && this.isStandaloneVideoFolder(item) && this.videoHoverEnabled()) {
         const url = item.videos?.[0]?.url || item.preview_tiles?.find(tile => tile.media_type === "video")?.url;
         const previous = coverPreviews.get(element);
         if (!previous?.video || previous.folderName !== item.folder_name || previous.url !== url) {
@@ -5285,7 +5297,7 @@ function galleryApp(initialSettings = {}) {
         if (value == null) node.removeAttribute(name);
         else node.setAttribute(name, value);
       };
-      const folder = item.__deleted_placeholder ? null : item.folder_name;
+      const folder = item.__deleted_placeholder || this.stagedTrash.has(item.folder_name) ? null : item.folder_name;
       attr("data-motion-folder", folder);
       attr("data-media-menu-folder", folder);
       attr("data-gallery-index", item.__gallery_index ?? "");
@@ -5329,7 +5341,7 @@ function galleryApp(initialSettings = {}) {
       this.videoFeedQueuedDirection = 0;
       const seen = new Set();
       const items = [...(this.gallery.items || []), ...(this.galleryBatchQueue || [])]
-        .filter(item => !item.__deleted_placeholder && this.isStandaloneVideoFolder(item))
+        .filter(item => !item.__deleted_placeholder && !this.stagedTrash.has(item.folder_name) && this.isStandaloneVideoFolder(item))
         .filter(item => !seen.has(item.folder_name) && seen.add(item.folder_name));
       if (!items.some(item => item.folder_name === folder.folder_name)) items.push(folder);
       const params = this.galleryRequestParams('folder', this.gallery.page_size || this.preferredGalleryPageSize());
@@ -5369,7 +5381,9 @@ function galleryApp(initialSettings = {}) {
             return;
           }
           const seen = new Set(this.videoFeed.items.map(item => item.folder_name));
-          const items = (payload.items || []).filter(item => this.isStandaloneVideoFolder(item) && !seen.has(item.folder_name) && seen.add(item.folder_name));
+          const items = (payload.items || []).filter(item => !this.stagedTrash.has(item.folder_name)
+            && !this.isGalleryItemDeleted(item) && this.isStandaloneVideoFolder(item)
+            && !seen.has(item.folder_name) && seen.add(item.folder_name));
           this.videoFeed.items.push(...items);
           this.videoFeed.page = page;
           this.videoFeed.totalPages = Number(payload.total_pages || page);
@@ -5723,7 +5737,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     async openFolder(folderName, previewOverride = null, trigger = null) {
-      if (this.deletedFolders[folderName]) return;
+      if (this.deletedFolders[folderName] || this.stagedTrash.has(folderName)) return;
       this.cancelTrashCurrentFolder();
       const openingDetail = !this.detail.open;
       if (openingDetail) this.rememberFolderMotionOrigin("detail", folderName, trigger);
@@ -5995,10 +6009,11 @@ function galleryApp(initialSettings = {}) {
           (groups || [])
             .flatMap((group) => group.items || [])
             .map((item) => String(item?.folder_name || ""))
-            .filter(Boolean),
+            .filter(name => name && !this.stagedTrash.has(name)),
         )];
       }
-      return galleryIndex(this, this.gallery.items || []).names;
+      const names = galleryIndex(this, this.gallery.items || []).names;
+      return this.stagedTrash.size ? names.filter(name => !this.stagedTrash.has(name)) : names;
     },
 
     currentDetailFolderIndex(sequence = this.galleryFolderSequence()) {
@@ -8780,11 +8795,12 @@ function galleryApp(initialSettings = {}) {
         return;
       }
       this.removeFolderFromRecentUpdates([...removed]);
-      const items = (this.gallery.items || []).filter((item) => !removed.has(String(item?.folder_name || "")));
+      const previous = this.gallery.items || [];
+      const items = previous.filter((item) => !removed.has(String(item?.folder_name || "")));
       this.gallery = {
         ...this.gallery,
         items,
-        total: Math.max(0, Number(this.gallery.total || 0) - removed.size),
+        total: Math.max(0, Number(this.gallery.total || 0) - (previous.length - items.length)),
       };
       for (const folderName of removed) {
         this.invalidateDetailCache(folderName);
@@ -9185,7 +9201,7 @@ function galleryApp(initialSettings = {}) {
 
     groupArchiveSummary(group) {
       // Count the full batch once, including posts outside the collapsed row.
-      const items = group.archiveItems || group.items;
+      const items = (group.archiveItems || group.items).filter(item => !this.stagedTrash.has(item.folder_name));
       let active = false, retry = false, waiting = 0, done = 0;
       for (const item of items) {
         const state = item.archive_state;
@@ -9196,14 +9212,14 @@ function galleryApp(initialSettings = {}) {
       }
       return {
         canArchive: !active && waiting > 0, waiting, retry,
-        label: active ? `归档中 ${done}/${items.length}` : "已归档",
+        label: active ? `归档中 ${done}/${items.length}` : items.length ? "已归档" : "待删除",
       };
     },
 
     async archiveGroup(group) {
       if (!this.groupArchiveSummary(group).canArchive) return;
       // Use the whole group, including the cards hidden by the collapsed grid.
-      const targets = new Set(group.items.filter(item => item.archive_state === "waiting")
+      const targets = new Set(group.items.filter(item => item.archive_state === "waiting" && !this.stagedTrash.has(item.folder_name))
         .map(item => item.folder_name));
       const folders = [...targets].filter(name => !archivePending.has(name) && !archiveSubmitting.has(name));
       if (!folders.length) return;
@@ -11905,6 +11921,7 @@ function galleryApp(initialSettings = {}) {
       this.cancelGalleryBatchWork();
       this.galleryLoading = false;
       this.galleryHasLocalEdits = false;
+      this.stagedTrash.clear();
       this.gallery = { ...this.gallery, items: [], total: 0, page: 1 };
       this.reviewItems = [];
       this.logs = [];
@@ -12279,10 +12296,63 @@ function galleryApp(initialSettings = {}) {
       return this.trashFolderCard(this.detail.folder?.folder_name);
     },
 
+    undoCardTrash(folderName) {
+      if (!this.stagedTrash.delete(folderName)) return;
+      // The original keyed card never moved. Restoring it needs no remote
+      // recovery, new list request or scroll correction.
+      this.clearLocalGalleryCaches();
+    },
+
+    commitStagedTrash(leaving = false) {
+      if (!this.stagedTrash.size) return;
+      const entries = [...this.stagedTrash];
+      this.stagedTrash.clear();
+      if (!leaving) {
+        const names = entries.map(([name]) => name);
+        for (const name of names) this.deletedFolders[name] = true;
+        this.removeFoldersFromLocalGallery(names);
+      }
+      // submitDeletion journals each request before starting a keepalive
+      // POST. Never put a still-undoable choice in the shared retry journal.
+      for (const [folder, {linked, expectedPost}] of entries) {
+        this.runFolderMutation(folder, () => this.submitDeletion(folder, null, linked, expectedPost), linked)
+          .then(result => {
+            if (appDestroyed) return;
+            this.clearLocalGalleryCaches();
+            this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"],
+              {trash: true, tasks: true});
+          }).catch(error => {
+            if (appDestroyed) return;
+            delete this.deletedFolders[folder];
+            this.notify("error", "整帖删除未完成", error.message || "请刷新后核对。");
+            this.reloadAfterRemoteDeletion();
+          });
+      }
+    },
+
     async trashFolderCard(folderName, card = null) {
-      if (!folderName || this.pendingTrashFolder !== folderName || this.isGalleryItemDeleted({ folder_name: folderName })) return;
+      if (!folderName || this.pendingTrashFolder !== folderName || this.stagedTrash.has(folderName)
+          || this.isGalleryItemDeleted({ folder_name: folderName })) return;
       if (card && (card.folder_name !== folderName || card.archive_state === "archiving")) return;
       const useTrash = card ? this.cardUsesImmichTrash(card) : this.linkedForFolder(folderName);
+      // Only postpone a whole-post deletion if the user has a card to undo
+      // it on. Single assets and non-list actions keep the server queue.
+      const source = this.currentView === "gallery" && this.galleryViewMode === "folder"
+        ? this.galleryFolderCard(folderName)
+        : this.currentView === "recent-updates"
+          ? this.recentUpdates.groups.flatMap(group => group.items).find(item => item.folder_name === folderName)
+          : null;
+      if (source && !source.__deleted_placeholder) {
+        if (source.archive_state === "archiving") return;
+        const expectedPost = [source.top_dynamic_id, source.source_dynamic_id].map(id => String(id ?? ""));
+        this.stagedTrash.set(folderName, {linked: useTrash, expectedPost: expectedPost.some(Boolean) ? expectedPost : undefined});
+        this.pendingTrashFolder = null;
+        this.clearLocalGalleryCaches();
+        if (this.videoNote.folder?.folder_name === folderName) this.closeVideoNote();
+        if (this.viewer.folder?.folder_name === folderName) this.closeViewer();
+        if (this.detail.folder?.folder_name === folderName) this.closeDetail();
+        return;
+      }
       const previousGalleryItems = [...(this.gallery.items || [])];
       const galleryRequestId = this.galleryRequestId;
       const previousRecentUpdates = this.cloneRecentUpdates();

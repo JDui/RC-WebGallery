@@ -44,6 +44,44 @@ function setup() {
 
 const liveKeys = state => Array.from(state.gallery.items.filter(item => !item.__deleted_placeholder), item => item.item_key);
 
+test('whole-card undo keeps the row intact and only the next batch submits remaining choices', async () => {
+  const {state, storage} = setup();
+  state.galleryViewMode = state.displayedGalleryViewMode = 'folder';
+  state.immichCache = {linked: true};
+  const items = ['a', 'b', 'c'].map(folder_name => ({
+    folder_name, item_key: folder_name, top_dynamic_id: 'post', source_dynamic_id: folder_name,
+  }));
+  state.gallery.items = items;
+  const writes = [];
+  state.api = async (url, options) => {
+    writes.push([url, options.keepalive, JSON.parse(options.body)]);
+    return {ok: true};
+  };
+  for (const item of items.slice(0, 2)) {
+    state.askTrashFolder(item.folder_name);
+    await state.trashFolderCard(item.folder_name, item);
+  }
+  assert.equal(state.gallery.items, items);
+  assert.equal(state.deletedGalleryTimer, null);
+  assert.deepEqual(Array.from(state.galleryFolderSequence()), ['c']);
+  state.undoCardTrash('a');
+  assert.deepEqual(Array.from(state.galleryFolderSequence()), ['a', 'c']);
+  assert.equal(state.gallery.items[0], items[0]);
+  assert.equal(storage.size, 0);
+  assert.equal(writes.length, 0);
+  state.switchMediaList(() => {}, false);
+  assert.equal(writes.length, 0);
+  state.switchMediaList(() => {});
+  state.commitStagedTrash(true);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], '/api/gallery/folders/b/trash');
+  assert.equal(writes[0][1], true);
+  assert.equal(writes[0][2].linked, true);
+  assert.deepEqual(writes[0][2].expected_post, ['post', 'b']);
+  assert.deepEqual(liveKeys(state), ['a', 'c']);
+  assert.equal(state.stagedTrash.size, 0);
+});
+
 test('a linked delete and late health read do not reset the next open post or gallery page', async () => {
   const { state } = setup();
   const old = {enabled:true, linked:true, trash_revision:'a'};
