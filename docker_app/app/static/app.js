@@ -240,6 +240,7 @@ function galleryApp(initialSettings = {}) {
   }
   const monthLists = new WeakMap();
   const coverPreviews = new WeakMap();
+  const coverHoverDelayMs = 375;
   const recentBatchSize = 12;
   const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
   const minuteFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -5063,6 +5064,14 @@ function galleryApp(initialSettings = {}) {
       return this.settings.wide_single_cover && this.coverHoverPointer && !this.compactViewport && !this.narrowViewport;
     },
 
+    coverHoverEnabled() {
+      return this.settings.hover_multi_cover && this.coverHoverAvailable();
+    },
+
+    coverTooltip(text) {
+      return this.coverHoverEnabled() ? null : text;
+    },
+
     installCoverHover() {
       const pointer = window.matchMedia("(hover: hover) and (pointer: fine)");
       const syncPointer = () => { this.coverHoverPointer = pointer.matches; };
@@ -5078,19 +5087,21 @@ function galleryApp(initialSettings = {}) {
       // The open button covers the full card. Delegate once and ignore moves
       // between its children, even when a collage adds new image elements.
       this.listenLifecycle(document, "pointerover", event => {
-        if (event.pointerType !== "mouse" || !this.settings.hover_multi_cover || !this.coverHoverAvailable()) return;
+        if (event.pointerType !== "mouse" || !this.coverHoverEnabled()) return;
         const next = event.target.closest?.(".photo-card");
         if (next === card) return;
         stop();
         if (!next) return;
-        const state = coverPreviews.get(next.querySelector(".photo-collage"));
+        const cover = next.querySelector(".photo-collage");
+        const state = coverPreviews.get(cover);
         if (!state) return;
         card = next;
         preview = state;
         timer = window.setTimeout(() => {
-          if (next.isConnected && next.matches(":hover") && !document.hidden) state.expanded = true;
+          if (next.isConnected && next.matches(":hover") && !document.hidden
+              && coverPreviews.get(cover) === state && this.coverHoverEnabled()) state.expanded = true;
           else stop();
-        }, 160);
+        }, coverHoverDelayMs);
       });
       this.listenLifecycle(document, "pointerout", event => {
         if (card && !card.contains(event.relatedTarget)) stop();
@@ -5099,7 +5110,7 @@ function galleryApp(initialSettings = {}) {
       this.listenLifecycle(document, "visibilitychange", stop);
       this.listenLifecycle(window, "blur", stop);
       this.$watch("currentView", stop);
-      this.$watch("settings.hover_multi_cover && coverHoverAvailable()", stop);
+      this.$watch("coverHoverEnabled()", stop);
       lifecycleCleanups.push(stop);
     },
 
@@ -5113,8 +5124,9 @@ function galleryApp(initialSettings = {}) {
 
     galleryCoverData(item, element, title = item.title) {
       const tiles = item.__deleted_placeholder ? [] : this.galleryPreviewTiles(item);
-      if (element && tiles.length === 1 && item.preview_tiles?.length > 1 && !this.isStandaloneVideoFolder(item)
-          && this.settings.hover_multi_cover && this.coverHoverAvailable()) {
+      const hoverPreview = !!element && tiles.length === 1 && item.preview_tiles?.length > 1
+        && !this.isStandaloneVideoFolder(item) && this.coverHoverEnabled();
+      if (hoverPreview) {
         // Track only this cover. Hovering one card must not rerender the grid
         // or replace the first slot's already decoded (possibly random) image.
         if (!coverPreviews.has(element)) coverPreviews.set(element, window.Alpine.reactive({expanded: false}));
@@ -5131,6 +5143,7 @@ function galleryApp(initialSettings = {}) {
       } else if (element) coverPreviews.delete(element);
       return {
         title: title || "",
+        hoverPreview,
         tiles: tiles.map(tile => ({
           url: this.galleryTileUrl(tile), thumbhash: tile.thumbhash, width: tile.width, height: tile.height,
         })),
@@ -5140,9 +5153,9 @@ function galleryApp(initialSettings = {}) {
     renderGalleryCard(card, item) {
       // Bind the read-only metadata in one effect. Favorite, confirmation and
       // image changes have independent lifetimes and do not rebuild the card.
-      const attr = (name, value) => {
-        if (value == null) card.removeAttribute(name);
-        else card.setAttribute(name, value);
+      const attr = (name, value, node = card) => {
+        if (value == null) node.removeAttribute(name);
+        else node.setAttribute(name, value);
       };
       const folder = item.__deleted_placeholder ? null : item.folder_name;
       attr("data-motion-folder", folder);
@@ -5156,15 +5169,18 @@ function galleryApp(initialSettings = {}) {
       card.classList.toggle("no-cover", !item.preview_tiles?.length);
       find(".date-warning").style.display = this.futureDate(item.pub_time) ? "" : "none";
       const heading = find(".photo-meta h4");
-      heading.title = item.title || item.text_prefix || "";
+      const title = item.title || item.text_prefix || "";
+      attr("title", this.coverTooltip(title), heading);
       heading.textContent = this.cardPrimaryText(item);
       const open = find(".card-open-button");
-      open.setAttribute("aria-label", `打开动态：${heading.title || folder}`);
+      open.setAttribute("aria-label", `打开动态：${title || folder}`);
       const creator = find(".card-creator");
-      creator.title = creator.textContent = this.creatorName(item);
+      creator.textContent = this.creatorName(item);
+      attr("title", this.coverTooltip(creator.textContent), creator);
       const date = find(".card-date");
-      date.title = item.pub_time || "未知时间";
-      date.setAttribute("aria-label", date.title);
+      const published = item.pub_time || "未知时间";
+      attr("title", this.coverTooltip(published), date);
+      date.setAttribute("aria-label", published);
       this.cardDateFormats(item.pub_time).forEach((label, index) => { date.children[index].textContent = label; });
       const counts = [];
       if (item.image_count) counts.push(`${item.image_count} 张照片`);
@@ -5174,7 +5190,7 @@ function galleryApp(initialSettings = {}) {
       badge.style.display = item.asset_count > 1 ? "" : "none";
       const summary = counts.join(" · ");
       badge.setAttribute("aria-label", summary);
-      open.title = [heading.title, summary].filter(Boolean).join("\n");
+      attr("title", this.coverTooltip([title, summary].filter(Boolean).join("\n")), open);
       badge.lastElementChild.textContent = item.asset_count || "";
     },
 

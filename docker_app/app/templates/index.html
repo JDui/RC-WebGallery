@@ -573,11 +573,11 @@
                                                         {{ media_marker() }}
                                                     </div>
                                                     <div class="photo-meta recent-update-card-meta">
-                                                        <h4 :title="item.title || item.text_prefix" x-text="cardPrimaryText(item)"></h4>
+                                                        <h4 :title="coverTooltip(item.title || item.text_prefix)" x-text="cardPrimaryText(item)"></h4>
                                                         <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
                                                         <div class="card-byline">
-                                                            <span class="card-creator" :title="creatorName(item)" x-text="creatorName(item)"></span>
-                                                            <span class="card-date" :title="item.pub_time || '未知时间'" :aria-label="item.pub_time || '未知时间'">
+                                                            <span class="card-creator" :title="coverTooltip(creatorName(item))" x-text="creatorName(item)"></span>
+                                                            <span class="card-date" :title="coverTooltip(item.pub_time || '未知时间')" :aria-label="item.pub_time || '未知时间'">
                                                                 <template x-for="(date, index) in cardDateFormats(item.pub_time)" :key="index">
                                                                     <span :class="`card-date-format card-date-format-${index}`" x-text="date" aria-hidden="true"></span>
                                                                 </template>
@@ -1174,7 +1174,7 @@
                             <template x-if="coverHoverAvailable()">
                                 <div class="heading-with-help interface-preview-toggle">
                                     <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.hover_multi_cover"> 悬停多图预览</label>
-                                    <button type="button" class="help-button" aria-label="悬停多图预览说明" data-tooltip="鼠标停在图库或最近更新的多图卡片上时，将当前封面和其他照片拼成最多四格。移开后恢复原封面。单图和视频保持不变。">?</button>
+                                    <button type="button" class="help-button" aria-label="悬停多图预览说明" data-tooltip="鼠标在图库或最近更新的多图卡片上停留 0.375 秒后，展开最多四张照片。移开即收回。开启后不再弹出卡片文字提示。单图和视频不展开。">?</button>
                                 </div>
                             </template>
                             <label>视频默认音量（0 为静音）

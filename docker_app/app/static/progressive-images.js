@@ -507,6 +507,7 @@
       // same Immich/progressive controller when metadata or a cover changes.
       const slots = [];
       const evaluate = evaluateLater(expression);
+      let closing = null;
       const trim = count => {
         while (slots.length > count) {
           const slot = slots.pop();
@@ -518,9 +519,16 @@
         if (!value) image.removeAttribute(key);
         else if (image.getAttribute(key) !== String(value)) image.setAttribute(key, value);
       };
-      effect(() => evaluate(({tiles, title}) => root.Alpine.mutateDom(() => {
-        trim(tiles.length);
-        element.className = "photo-collage tiles-" + (tiles.length || 1);
+      const layout = count => {
+        trim(count);
+        element.className = "photo-collage tiles-" + (count || 1);
+      };
+      effect(() => evaluate(({tiles, title, hoverPreview}) => root.Alpine.mutateDom(() => {
+        const entering = hoverPreview && tiles.length > 1 && slots.length === 1;
+        const leaving = hoverPreview && tiles.length === 1 && slots.length > 1
+          && slots[0].url === tiles[0].url && !document.hidden;
+        closing = null;
+        if (!leaving) layout(tiles.length);
         tiles.forEach((data, index) => {
           if (!slots[index]) {
             const tile = document.createElement("div");
@@ -533,14 +541,36 @@
             slots.push({tile, image, binding: bindImage(image)});
           }
           const {image, binding} = slots[index];
+          slots[index].url = data.url;
           image.alt = title;
           set(image, "data-thumbhash", data.thumbhash);
           set(image, "width", data.width);
           set(image, "height", data.height);
           binding.setSource(data.url);
         });
+        if (!hoverPreview) {
+          element.removeAttribute("data-cover-hover");
+          return;
+        }
+        // Lay out the extra slots underneath the full-size first photo. Only
+        // the card that passed the dwell timer needs a starting style flush.
+        if (entering) void slots[0].tile.offsetWidth;
+        set(element, "data-cover-hover", tiles.length > 1 ? "open" : "idle");
+        if (!leaving) return;
+
+        // Keep the other photos until the first has covered them. CSS can
+        // reverse an interrupted transition directly from its current frame.
+        const exit = slots[0].tile.getAnimations?.().find(a => a.transitionProperty === "width");
+        if (!exit) return layout(1);
+        closing = exit;
+        const finish = () => {
+          if (closing !== exit) return;
+          closing = null;
+          root.Alpine.mutateDom(() => layout(1));
+        };
+        exit.finished.then(finish, finish);
       })));
-      cleanup(() => trim(0));
+      cleanup(() => { closing = null; trim(0); });
     });
     root.Alpine.directive("retire-video", (element, _, {cleanup}) => {
       cleanup(() => {

@@ -73,6 +73,57 @@
 .gallery-item-card.deleted-placeholder-card .gallery-card-content { visibility: hidden; }
 .gallery-item-card .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
 
+/* Keep the grid and its gutters fixed. The original photo covers the other
+   cells at rest, then recedes into its own cell without stretching the image. */
+.shell .workspace .photo-card .photo-collage[data-cover-hover] {
+    --cover-gap: 2px;
+    gap: var(--cover-gap);
+    isolation: isolate;
+    overflow: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+    .photo-collage[data-cover-hover]:not(.tiles-1) {
+        --cover-ease: cubic-bezier(.22, .72, .22, 1);
+        --cover-time: 180ms;
+    }
+    .photo-collage[data-cover-hover="open"]:not(.tiles-1) > :first-child {
+        --cover-time: 280ms;
+    }
+    .photo-collage[data-cover-hover]:not(.tiles-1) > :first-child {
+        z-index: 1;
+        place-self: start;
+        width: 100%;
+        height: 100%;
+        box-shadow: 0 0 0 var(--cover-gap) var(--rc-surface);
+        transition: width var(--cover-time) var(--cover-ease), height var(--cover-time) var(--cover-ease);
+    }
+    .photo-collage[data-cover-hover="idle"]:not(.tiles-1) > :first-child {
+        width: calc(200% + var(--cover-gap));
+    }
+    .photo-collage[data-cover-hover="idle"].tiles-4 > :first-child {
+        height: calc(200% + var(--cover-gap));
+    }
+    .photo-collage[data-cover-hover] > :not(:first-child) {
+        transition: opacity 140ms ease-out, transform 180ms var(--cover-ease);
+    }
+    .photo-collage[data-cover-hover="idle"] > :not(:first-child) {
+        opacity: 0;
+        transform: translate(7px, 5px) scale(.97);
+    }
+    .photo-collage[data-cover-hover="idle"].tiles-4 > :nth-child(3) {
+        transform: translateY(9px) scale(.97);
+    }
+    .photo-collage[data-cover-hover="open"] > :not(:first-child) {
+        transition-duration: 180ms, 230ms;
+        transition-delay: var(--cover-delay, 0ms);
+    }
+    .photo-collage[data-cover-hover="open"] > :nth-child(3) { --cover-delay: 24ms; }
+    .photo-collage[data-cover-hover="open"] > :nth-child(4) { --cover-delay: 48ms; }
+    html[data-performance-mode="low"] .photo-collage[data-cover-hover] > .photo-collage-tile {
+        transition: none;
+    }
+}
+
 /* Title and byline keep the same baselines with a long caption, no actions
    or the inline deletion confirmation. Keep the open button card-relative. */
 .shell .workspace .gallery-page .gallery-item-card .photo-meta {
@@ -207,6 +258,9 @@
         mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
         mask-composite: exclude;
         animation: gallery-edge-glint 480ms ease-out both;
+    }
+    html:not([data-performance-mode="low"]) .shell .workspace .photo-card:hover .photo-visual:has(> [data-cover-hover="idle"])::before {
+        content: none;
     }
 }
 @keyframes gallery-edge-glint {
