@@ -400,18 +400,19 @@
 .workspace :is(.recent-updates-view, .duplicate-view) {
     --group-action-height: 34px;
 }
-.workspace .recent-update-group-main { background: var(--rc-surface); }
-.workspace .recent-update-group-head { margin-bottom: 0; }
-.workspace .recent-update-group-head > div { min-width: 0; overflow-wrap: anywhere; }
+.workspace .recent-update-group-main {
+    background: var(--rc-surface);
+    container-type: inline-size;
+}
 .workspace .recent-update-actions {
     position: sticky;
     top: var(--page-toolbar-top, 70px);
     z-index: 5;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 92px 110px;
+    grid-template-columns: auto minmax(0, 1fr) 84px 96px;
     align-items: center;
     gap: 8px;
-    padding-block: 9px;
+    padding-block: 7px;
     background: var(--rc-surface);
     border-radius: 10px;
     overflow-anchor: none;
@@ -421,9 +422,9 @@
     max-width: 100%;
     white-space: normal;
 }
-.workspace .recent-update-actions .recent-update-toggle { grid-column: 2; margin: 0; }
+.workspace .recent-update-actions .recent-update-toggle { grid-column: -3; }
 .workspace .recent-update-actions .recent-group-review {
-    grid-column: 3;
+    grid-column: -2;
     min-width: 0;
     margin: 0;
     white-space: normal;
@@ -527,10 +528,17 @@
 @media (max-width: 760px), (pointer: coarse) {
     .workspace :is(.recent-updates-view, .duplicate-view) { --group-action-height: 44px; }
 }
-@media (max-width: 760px) {
-    .workspace .recent-update-actions { grid-template-columns: minmax(0, 1fr) 76px 96px; gap: 5px; }
+@container (max-width: 36rem) {
+    .workspace .recent-update-actions {
+        grid-template-columns: minmax(0, 1fr) 76px 92px;
+        gap: 3px 6px;
+        padding-block: 8px 5px;
+    }
+    .workspace .recent-update-group-head { grid-column: 1 / -1; }
     .workspace .recent-update-actions .inline-tag { padding-inline: 5px; }
     .workspace .recent-update-actions .review-result { font-size: .75rem; }
+}
+@media (max-width: 760px) {
     .workspace .duplicate-group-actions { width: 100%; }
     .shell .workspace .duplicate-post-actions > button { font-size: .77rem; }
 }

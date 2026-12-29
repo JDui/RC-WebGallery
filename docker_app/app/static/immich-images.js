@@ -54,7 +54,9 @@
     const detail = img.classList.contains("detail-preview-image");
     const item = { update };
     function update() {
-      if (!base || !inView.has(item) || document.hidden) return;
+      // Spend the switch budget on real first-tier thumbnails. ThumbHash
+      // and quality upgrades can resume as soon as the cover is lifted.
+      if (!base || !inView.has(item) || document.hidden || window.RCSweep?.covers(img)) return;
       if (!img.dataset.progressiveReady && img.dataset.thumbhash && !controller.hasPlaceholder) {
         try {
           const bytes = Uint8Array.from(atob(img.dataset.thumbhash), ch => ch.charCodeAt(0));
@@ -134,6 +136,7 @@
   document.addEventListener("scroll", scrolling, {passive:true, capture:true});
   window.addEventListener("resize", scrolling, {passive:true});
   document.addEventListener("visibilitychange", settle);
+  document.addEventListener("gallery-uncovered", settle);
   window.immichImages = {
     managed, large, small, attach, economical,
     get mode() { return mode; },

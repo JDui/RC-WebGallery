@@ -2222,7 +2222,7 @@ html.is-interacting .detail-card {
 
 .recent-update-rail {
     position: absolute;
-    top: 22px;
+    top: calc(var(--group-action-height, 34px) / 2 - 1px);
     left: calc(var(--timeline-axis) - var(--timeline-inset) - 9px);
     z-index: 1;
     display: grid;
@@ -2243,7 +2243,7 @@ html.is-interacting .detail-card {
 
 .recent-update-group-main {
     min-width: 0;
-    padding: 20px;
+    padding: 0 14px 14px;
     border: 1px solid rgba(213, 222, 234, 0.92);
     border-radius: var(--radius-card);
     background: rgba(255, 255, 255, 0.86);
@@ -2252,39 +2252,39 @@ html.is-interacting .detail-card {
 
 .recent-update-group-head {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    margin-bottom: 16px;
-}
-
-.recent-update-group-head p {
-    margin: 0 0 5px;
-    color: var(--accent);
-    font-size: 13px;
-    font-weight: 760;
-    letter-spacing: 0.04em;
-}
-
-.recent-update-group-head h4 {
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    min-width: 0;
     margin: 0;
-    font-size: 20px;
+    font-size: .875rem;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
 }
 
-.recent-update-group-head small {
-    display: block;
-    margin-top: 5px;
-    color: var(--muted);
+.recent-update-group-head span {
+    color: var(--rc-brand);
+    font-size: .8125rem;
+    font-weight: 700;
 }
+
+.recent-update-group-head time {
+    font-weight: 600;
+}
+
+.recent-update-message {
+    margin: 0 0 8px;
+    color: var(--muted);
+    font-size: .8125rem;
+    overflow-wrap: anywhere;
+}
+
+.recent-update-message:empty { display: none; }
 
 .recent-update-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
     gap: 14px;
-}
-
-.recent-update-toggle {
-    margin-top: 14px;
 }
 
 .recent-update-empty-hint {
@@ -4297,11 +4297,6 @@ html.is-interacting .detail-card {
         display: none;
     }
 
-    .recent-update-group-head {
-        flex-direction: column;
-        gap: 10px;
-    }
-
     .recent-update-grid {
         grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
     }
@@ -4314,9 +4309,7 @@ html.is-interacting .detail-card {
         --timeline-axis: 6px;
     }
 
-    .recent-update-group-main {
-        padding: 15px;
-    }
+    .recent-update-group-main { padding: 0 10px 10px; }
 
     .recent-update-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));

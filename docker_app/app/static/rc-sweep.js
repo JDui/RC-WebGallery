@@ -35,17 +35,25 @@
       && !preferences.some(query => query.matches);
   }
 
-  const ringSize = 640;
+  const ringSize = 384;
   const waveDuration = 390;
+  const waveTiming = {duration: waveDuration, easing: "cubic-bezier(.3333,.20,.6667,.5333)", fill: "both"};
   let texture;
 
+  // Pre-bake the launch and dispersed crest once. The compositor can advance
+  // the entire switch even while Alpine is diffing cards or images decode.
   function ringPattern() {
-    const canvas = document.createElement("canvas");
-    const size = canvas.width = canvas.height = ringSize;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-    const image = ctx.createImageData(size, size);
-    const pixels = new Uint32Array(image.data.buffer);
+    const band = document.createElement("span");
+    band.className = "rc-sweep-band";
+    const plain = document.createElement("canvas");
+    const warped = document.createElement("canvas");
+    for (const canvas of [plain, warped]) canvas.width = canvas.height = ringSize;
+    const first = plain.getContext("2d"), last = warped.getContext("2d");
+    if (!first || !last) return null;
+    const launch = first.createImageData(ringSize, ringSize);
+    const crest = last.createImageData(ringSize, ringSize);
+    const circle = new Uint32Array(launch.data.buffer);
+    const pixels = new Uint32Array(crest.data.buffer);
     const ramp = new Uint8ClampedArray(4096 * 4);
     const colors = new Uint32Array(ramp.buffer);
     const tau = 2 * Math.PI;
@@ -65,139 +73,85 @@
       }
       ramp[i * 4 + 3] = 146 * trough + 206 * crest;
     }
-    // Keep the centre stationary. Travelling angular waves deform the
-    // crest independently of its outward scale. Trigonometry is confined
-    // to a narrow angular lookup table while the transition is running.
-    const angles = new Uint16Array(pixels.length);
-    const radii = new Uint16Array(pixels.length);
     const profile = new Float32Array(1024);
     const dispersion = new Float32Array(profile.length);
     const fringe = new Float32Array(profile.length);
     const centre = .79 * .79 * colors.length;
-    for (let y = 0, i = 0; y < size; y++) {
-      const dy = (y + .5) * 2 / size - 1;
-      for (let x = 0; x < size; x++, i++) {
-        const dx = (x + .5) * 2 / size - 1;
-        radii[i] = (dx * dx + dy * dy) * colors.length;
-        angles[i] = Math.floor((Math.atan2(dy, dx) / tau + .5) * profile.length) % profile.length;
-      }
+    for (let i = 0; i < profile.length; i++) {
+      const a = i * tau / profile.length;
+      profile[i] = 1 + .063 * Math.sin(4 * a) + .034 * Math.sin(7 * a) + .014 * Math.cos(11 * a);
+      dispersion[i] = .16 * Math.sin(9 * a) + .09 * Math.cos(17 * a);
+      fringe[i] = 44 * Math.sin(13 * a) + 22 * Math.sin(23 * a);
     }
-    function shape(progress, elapsed, texture) {
-      // Keep the launch circular. Use elapsed time, not eased distance,
-      // so live, scrubbed and reconstructed dot crossings share one envelope.
-      const t = Math.max(0, Math.min(1, (elapsed - .12) / .66));
-      const strength = t * t * (3 - 2 * t);
-      const phase = progress * tau;
-      for (let i = 0; i < profile.length; i++) {
-        const a = i * tau / profile.length;
-        profile[i] = 1 + strength * (.063 * Math.sin(4 * a - phase) +
-          .034 * Math.sin(7 * a + 1.35 * phase) + .014 * Math.cos(11 * a - 1.7 * phase));
-        if (!texture) continue;
-        // Independently stretch the inside of the band and shift its
-        // optical phase. Keep both perturbations local to the spectrum.
-        dispersion[i] = strength * (.16 * Math.sin(9 * a + 1.6 * phase) + .09 * Math.cos(17 * a - phase));
-        fringe[i] = strength * (44 * Math.sin(13 * a - 1.3 * phase) + 22 * Math.sin(23 * a + 1.9 * phase));
-      }
-    }
-    function paint(progress, elapsed) {
-      shape(progress, elapsed, true);
-      for (let i = 0; i < pixels.length; i++) {
-        const angle = angles[i];
-        let k = radii[i] * profile[angle];
+    for (let y = 0, i = 0; y < ringSize; y++) {
+      const dy = (y + .5) * 2 / ringSize - 1;
+      for (let x = 0; x < ringSize; x++, i++) {
+        const dx = (x + .5) * 2 / ringSize - 1;
+        const radius = (dx * dx + dy * dy) * colors.length;
+        if (radius < 800 || radius > 4400) continue;
+        circle[i] = colors[Math.floor(radius)];
+        const angle = Math.floor((Math.atan2(dy, dx) / tau + .5) * profile.length) % profile.length;
+        let k = radius * profile[angle];
         const offset = k - centre;
         const weight = 1 - Math.abs(offset) / 600;
         if (weight > 0) k += weight * (fringe[angle] + offset * dispersion[angle]);
         pixels[i] = k < colors.length ? colors[Math.floor(k)] : 0;
       }
-      ctx.putImageData(image, 0, 0);
     }
+    first.putImageData(launch, 0, 0);
+    last.putImageData(crest, 0, 0);
+    band.append(plain, warped);
+    return {band, plain, warped};
+  }
 
-    // Keep both bitmaps independent of the gallery's canvas and image rules.
-    const layer = document.createElement("span");
-    layer.attachShadow({ mode: "open" }).appendChild(canvas);
-    layer.style.width = layer.style.height = size + "px";
-    // Store the time each screen-space dot was crossed. Its ink stays
-    // behind the moving spectrum and decays in place, even as the ring warps.
+  function warm() {
+    if (allowed()) texture ||= ringPattern();
+  }
+  if (window.requestIdleCallback) window.requestIdleCallback(warm, {timeout: 1500});
+  else setTimeout(warm, 200);
+
+  function startWave(layer, box, point) {
+    const {left, top, right, bottom} = box;
+    const {band, plain, warped} = texture || {};
+    if (!band) {
+      // A cold first click must not pay for texture generation.
+      setTimeout(warm, waveDuration);
+    }
+    const ring = band || document.createElement("span");
+    if (!band) ring.className = "rc-sweep-band rc-sweep-launch";
     const screen = document.createElement("span");
-    const dots = document.createElement("canvas");
-    const ink = dots.getContext("2d");
-    screen.attachShadow({ mode: "open" }).appendChild(dots);
     screen.className = "rc-sweep-halftone";
-    layer.screen = screen;
-    layer.follow = (motion, box, point, start, end) => {
-      const density = Math.min(window.devicePixelRatio || 1, 2, 1920 / box.width, 1200 / box.height);
-      dots.width = Math.max(1, Math.round(box.width * density));
-      dots.height = Math.max(1, Math.round(box.height * density));
-      dots.style.width = dots.style.height = "100%";
-      screen.hidden = false;
-      const cx = point.x - box.left, cy = point.y - box.top;
-      const pitch = Math.max(7, box.width / 235, box.height / 165);
-      const columns = Math.ceil(box.width / pitch);
-      const count = columns * Math.ceil(box.height / pitch);
-      const angleAt = new Uint16Array(count);
-      const distanceAt = new Float32Array(count);
-      const crossed = new Float32Array(count).fill(-1);
-      for (let i = 0; i < count; i++) {
-        const row = Math.floor(i / columns);
-        const dx = (i % columns + (row % 2 ? .75 : .25)) * pitch - cx;
-        const dy = (row + .5) * pitch - cy;
-        angleAt[i] = Math.floor((Math.atan2(dy, dx) / tau + .5) * profile.length) % profile.length;
-        distanceAt[i] = dx * dx + dy * dy;
-      }
-      let previousTime = 0, previousEdge = 0;
-      const previousProfile = new Float32Array(profile.length).fill(1);
-      // Reconstruct crossings on a shared clock, including seeks and dropped
-      // frames. Only the final sample needs a full interference bitmap.
-      function advance(now, progress) {
-        const edge = ((start + (end - start) * progress) * .72) ** 2;
-        for (let i = 0; i < count; i++) {
-          if (crossed[i] >= 0) continue;
-          const angle = angleAt[i];
-          const after = edge - distanceAt[i] * profile[angle];
-          if (after < 0) continue;
-          const before = Math.max(0, distanceAt[i] * previousProfile[angle] - previousEdge);
-          crossed[i] = previousTime + (now - previousTime) * before / (before + after || 1);
-        }
-        previousTime = now;
-        previousEdge = edge;
-        previousProfile.set(profile);
-      }
-      function halftone(now) {
-        if (!ink) return;
-        ink.setTransform(density, 0, 0, density, 0, 0);
-        ink.clearRect(0, 0, box.width, box.height);
-        ink.fillStyle = "rgba(47,51,67,.48)";
-        ink.beginPath();
-        for (let i = 0; i < count; i++) {
-          if (crossed[i] < 0) continue;
-          const age = now - crossed[i];
-          if (age >= 120) continue;
-          const row = Math.floor(i / columns);
-          const x = (i % columns + (row % 2 ? .75 : .25)) * pitch;
-          const y = (row + .5) * pitch;
-          const r = 1.85 * Math.min(1, (age + 4) / 20) * (1 - age / 120);
-          if (r < .25) continue;
-          ink.moveTo(x + r, y);
-          ink.arc(x, y, r, 0, tau);
-        }
-        ink.fill();
-      }
-      return progress => {
-        const now = motion.currentTime;
-        while (previousTime + 10 < now) {
-          const time = previousTime + 10;
-          const t = time / waveDuration;
-          // Quadratic equivalent of the outward WAAPI easing.
-          const distance = t * (.6 + .4 * t);
-          shape(distance, t, false);
-          advance(time, distance);
-        }
-        paint(progress, now / waveDuration);
-        advance(now, progress);
-        halftone(now);
-      };
-    };
-    return layer;
+    const trail = document.createElement("span");
+    trail.className = "rc-sweep-trail";
+    screen.append(trail);
+    for (const node of [ring, trail]) {
+      node.style.width = node.style.height = ringSize + "px";
+    }
+    layer.append(screen, ring);
+    const gap = Math.hypot(Math.max(0, left - point.x, point.x - right),
+      Math.max(0, top - point.y, point.y - bottom));
+    const radius = Math.hypot(Math.max(Math.abs(point.x - left), Math.abs(right - point.x)),
+      Math.max(Math.abs(point.y - top), Math.abs(bottom - point.y)));
+    const start = (gap + 12) / .79;
+    const end = Math.max(radius * 1.52, start + 1);
+    const scale = extent => "scale(" + (extent * 2 / ringSize) + ")";
+    const outward = [{transform: scale(start)}, {transform: scale(end)}];
+    const motion = ring.animate(outward, waveTiming);
+    const effects = [motion, trail.animate(outward, waveTiming)];
+    if (band) {
+      const blend = {duration: waveDuration * .66, delay: waveDuration * .12, easing: "ease-in-out", fill: "both"};
+      effects.push(plain.animate([{opacity: 1}, {opacity: 0}], blend),
+        warped.animate([{opacity: 0}, {opacity: 1}], blend),
+        warped.animate([{transform: "rotate(-24deg)"}, {transform: "rotate(20deg)"}], waveTiming));
+    }
+    function stop() {
+      motion.onfinish = null;
+      for (const effect of effects) effect.cancel();
+      ring.remove();
+      screen.remove();
+    }
+    motion.onfinish = stop;
+    return stop;
   }
 
   // A delegated listener only remembers the origin for the current action.
@@ -218,11 +172,7 @@
     active?.cancel();
   }
 
-  function switchFrom(surface, event = origin, view) {
-    const opacity = active ? Number(getComputedStyle(active.layer).opacity) : 0;
-    clear();
-    if (!allowed() || !surface?.isConnected || !surface.animate) return;
-    // Clip to the visible workspace, never the entire virtual scroll height.
+  function viewport(surface, view) {
     const area = surface.getBoundingClientRect();
     const left = Math.max(0, area.left);
     const right = Math.min(document.documentElement.clientWidth, area.right);
@@ -232,77 +182,127 @@
     const top = Math.max(0, area.top, surface.previousElementSibling?.getBoundingClientRect().bottom || 0,
       toolbar?.getBoundingClientRect().bottom || 0, filters ? filters.getBoundingClientRect().bottom : 0);
     const bottom = window.innerHeight;
-    const box = {left, top, right, bottom, width: right - left, height: bottom - top};
+    return {left, top, right, bottom, width: right - left, height: bottom - top};
+  }
+
+  function switchFrom(surface, event = origin, view) {
+    clear();
+    if (!allowed() || !surface?.isConnected || !surface.animate) return;
+    const pane = surface.querySelector(view === "gallery" ? ".gallery-stage"
+      : view === "recent-updates" ? ".recent-updates-view" : ".duplicate-view");
+    if (!pane) return;
+    let box = viewport(surface, view);
     if (box.width < 1 || box.height < 1) return;
     const point = event && event.detail !== 0 && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
-      ? {x: event.clientX, y: event.clientY} : {x: left + box.width / 2, y: top + box.height / 2};
+      ? {x: event.clientX, y: event.clientY} : {x: box.left + box.width / 2, y: box.top + box.height / 2};
     const layer = document.createElement("div");
     layer.className = "rc-sweep-reflection";
     layer.setAttribute("aria-hidden", "true");
-    Object.assign(layer.style, {left: left + "px", top: top + "px",
-      width: box.width + "px", height: box.height + "px"});
-    const band = texture ||= ringPattern();
-    if (!band) return;
-    band.className = "rc-sweep-band";
-    band.style.left = point.x - left - ringSize / 2 + "px";
-    band.style.top = point.y - top - ringSize / 2 + "px";
-    layer.append(band, band.screen);
+    function position() {
+      const {left, top, width, height} = box;
+      // Mounting a toolbar can move the clip. Anchor the wave to the
+      // original pointer coordinates even when the clip changes.
+      layer.style.setProperty("--wave-left", point.x - left - ringSize / 2 + "px");
+      layer.style.setProperty("--wave-top", point.y - top - ringSize / 2 + "px");
+      Object.assign(layer.style, {left: left + "px", top: top + "px",
+        width: width + "px", height: height + "px",
+        backgroundSize: document.documentElement.clientWidth + "px " + window.innerHeight + "px",
+        backgroundPosition: -left + "px " + -top + "px"});
+    }
+    position();
+    // Cover on the very first paint, before the data callback can mutate the
+    // DOM. Hidden cards keep their measured boxes and continue loading.
+    surface.dataset.sweep = "covered";
     document.body.append(layer);
-    const gap = Math.hypot(Math.max(0, left - point.x, point.x - right),
-      Math.max(0, top - point.y, point.y - bottom));
-    const radius = Math.hypot(Math.max(Math.abs(point.x - left), Math.abs(right - point.x)),
-      Math.max(Math.abs(point.y - top), Math.abs(bottom - point.y)));
-    const start = (gap + 12) / .79;
-    const end = Math.max(radius * 1.52, start + 1);
-    const scale = extent => "scale(" + (extent * 2 / ringSize) + ")";
-    const motion = band.animate([{transform: scale(start)}, {transform: scale(end)}],
-      {duration: waveDuration, easing: "cubic-bezier(.3333,.20,.6667,.5333)", fill: "both"});
-    const intro = layer.animate([{opacity}, {opacity: 1}], {duration: 18, easing: "ease-out"});
-    const paint = band.follow(motion, box, point, start, end);
-    let frame, exit, readyFrame, requested = false;
-    function stopWave() {
+    const started = performance.now();
+    const stopWave = startWave(layer, box, point);
+    let frame = 0, timeout = 0, exit, committed = false;
+    const pending = new Set();
+    const changes = new MutationObserver(() => {
+      // A keyed replacement or the second pass of a recent-updates row can
+      // retire pending images. Never wait on a detached tile.
+      schedule();
+    });
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(check);
+    }
+    function settled(event) {
+      if (pending.delete(event.target) && !pending.size) schedule();
+    }
+    function check() {
+      frame = 0;
+      if (!pane.isConnected || !allowed()) return cancel();
+      if (committed && view === "gallery" && pane.querySelector('.gallery-main[aria-busy="true"]')) return;
+      box = viewport(surface, view);
+      if (box.width < 1 || box.height < 1) return cancel();
+      position();
+      if (!committed) return;
+      pending.clear();
+      // Wait for the actual mounted decodes. ThumbHash, an old src on a
+      // reused node, and JSON completion are not first-frame readiness.
+      const needsImage = window.galleryImageResources?.pendingCover;
+      if (needsImage) {
+        for (const image of pane.querySelectorAll(".photo-collage img[data-progressive-image]")) {
+          if (!needsImage(image)) continue;
+          const rect = image.getBoundingClientRect();
+          if (rect.width && rect.height && rect.bottom > box.top && rect.top < box.bottom
+              && rect.right > box.left && rect.left < box.right) pending.add(image);
+        }
+      }
+      if (!pending.size) reveal();
+    }
+    function uncover() {
       cancelAnimationFrame(frame);
-      motion.cancel();
-      band.remove();
-      band.screen.remove();
+      clearTimeout(timeout);
+      changes.disconnect();
+      pending.clear();
+      pane.removeEventListener("progressive-ready", settled, true);
+      pane.removeEventListener("progressive-error", settled, true);
+      window.removeEventListener("scroll", schedule);
+      if (surface.dataset.sweep === "covered") {
+        surface.dataset.sweep = "revealing";
+        queueMicrotask(() => {
+          if (!active || active.layer === layer) document.dispatchEvent(new Event("gallery-uncovered"));
+        });
+      }
     }
     function cancel() {
       if (active?.layer !== layer) return;
       active = null;
-      cancelAnimationFrame(readyFrame);
+      uncover();
+      delete surface.dataset.sweep;
       stopWave();
-      intro.cancel();
       exit?.cancel();
       layer.remove();
     }
-    function tick() {
-      if (!surface.isConnected || !allowed()) return cancel();
-      const progress = motion.effect.getComputedTiming().progress;
-      if (progress == null || progress >= 1) return stopWave();
-      paint(progress);
-      frame = requestAnimationFrame(tick);
+    function reveal() {
+      if (active?.layer !== layer || exit) return;
+      uncover();
+      // Keep a fully opaque interval for the first paint underneath. On a
+      // slow batch only the paper remains, and the wave is never replayed.
+      const elapsed = performance.now() - started;
+      exit = layer.animate([
+        {opacity: 1}, {opacity: 1, offset: .25, easing: "cubic-bezier(.3333,0,.6667,.3333)"},
+        {opacity: 0},
+      ], {duration: Math.max(150, waveDuration - elapsed), fill: "both"});
+      exit.finished.then(cancel, cancel);
     }
-    active = {layer, view, cancel};
-    tick();
-    // The wave runs once. On a slow read only the opaque grid stays behind.
-    // Wait for an opaque paint and the list commit before revealing any cards.
-    return function reveal() {
-      if (requested || active?.layer !== layer) return;
-      requested = true;
-      const release = () => {
-        if (active?.layer !== layer) return;
-        const elapsed = motion.currentTime ?? waveDuration;
-        exit = layer.animate([
-          {opacity: 1}, {opacity: 1, offset: .25, easing: "cubic-bezier(.3333,0,.6667,.3333)"},
-          {opacity: 0},
-        ], {duration: Math.max(110, waveDuration - elapsed), fill: "both"});
-        exit.finished.then(cancel, cancel);
-      };
-      intro.finished.then(() => {
-        if (active?.layer === layer) readyFrame = requestAnimationFrame(() => {
-          readyFrame = requestAnimationFrame(release);
-        });
-      }, cancel);
+    active = {layer, surface, view, cancel};
+    schedule(); // The target toolbar may be mounted by Alpine on this turn.
+    window.addEventListener("scroll", schedule, {passive: true});
+    return function listCommitted() {
+      if (committed || active?.layer !== layer) return;
+      committed = true;
+      pane.addEventListener("progressive-ready", settled, true);
+      pane.addEventListener("progressive-error", settled, true);
+      changes.observe(pane, {subtree: true, childList: true, attributeFilter: ["aria-busy"]});
+      // Match the image loader's timeout, including a safety exit for a
+      // browser that never delivered its intersection or decode callback.
+      timeout = setTimeout(reveal, 8000);
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(check);
+      });
     };
   }
 
@@ -312,6 +312,7 @@
   window.addEventListener("pagehide", () => { clear(); texture = null; });
   window.RCSweep = Object.freeze({
     switchFrom, clear,
+    covers: node => !!node && active?.surface.dataset.sweep === "covered" && active.surface.contains(node),
     retainView: view => { if (active && active.view !== view) clear(); },
   });
 })();

@@ -414,7 +414,7 @@
                     </template>
                 </section>
                 <div class="gallery-layout" x-show="!searchActive() || searchQuery" x-cloak>
-                    <div class="gallery-main" :aria-busy="galleryLoading" :style="galleryMainStyle()" :key="galleryRenderKey">
+                    <div class="gallery-main" :aria-busy="galleryLoading || galleryMountRaf !== null" :style="galleryMainStyle()" :key="galleryRenderKey">
                         <template x-if="displayedGalleryViewMode === 'folder'">
                             <div class="gallery-virtual-page">
                                 <div class="gallery-virtual-spacer" data-gallery-virtual-top :style="galleryVirtualSpacerStyle('top')"></div>
@@ -533,14 +533,11 @@
                                 <span class="recent-update-dot"></span>
                             </div>
                             <div class="recent-update-group-main">
-                                <header class="recent-update-group-head">
-                                    <div>
-                                        <p x-text="recentUpdateTaskLabel(group)"></p>
-                                        <h4 x-text="recentUpdateGroupTime(group)"></h4>
-                                        <small x-text="group.message || (group.task_type === 'site-sync' ? '站点同步完成' : '拉取完成')"></small>
-                                    </div>
-                                </header>
-                                <div class="recent-update-actions" role="group" aria-label="本次更新操作">
+                                <header class="recent-update-actions">
+                                    <h4 class="recent-update-group-head">
+                                        <span x-text="recentUpdateTaskLabel(group)"></span>
+                                        <time x-text="recentUpdateGroupTime(group)"></time>
+                                    </h4>
                                     <span class="inline-tag accent" x-text="`${group.items.length} 条动态`"></span>
                                     <button type="button" class="secondary-button recent-update-toggle"
                                         x-show="isRecentUpdateExpandable(group) || isRecentUpdateExpanded(group)"
@@ -556,7 +553,8 @@
                                             x-text="archive.retry ? '重试归档' : '已阅'" x-cloak></button>
                                         <span class="review-result" x-show="!archive.canArchive" x-text="archive.label" x-cloak></span>
                                     </div>
-                                </div>
+                                </header>
+                                <p class="recent-update-message" x-text="recentUpdateMessage(group)"></p>
                                 <div
                                     class="recent-update-grid"
                                     :id="`recent-items-${group.task_id}`"

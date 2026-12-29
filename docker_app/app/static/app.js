@@ -396,6 +396,7 @@ function galleryApp(initialSettings = {}) {
     galleryEstimatedPageHeight: 980,
     galleryTopPixels: null,
     galleryWindowShiftRaf: null,
+    galleryMountRaf: null,
     galleryWindowShiftLock: false,
     galleryWindowPageCount: 3,
     galleryBlockSize: 0,
@@ -1144,6 +1145,7 @@ function galleryApp(initialSettings = {}) {
         ? (this.shouldUseLowPerformanceMode(frameTimes) ? "low" : "full")
         : this.performanceMode;
       this.resolvedPerformanceMode = next;
+      if (next === "low") listSweep?.clear();
       document.documentElement.dataset.performanceMode = next;
       document.documentElement.dataset.performancePreference = this.performanceMode;
     },
@@ -1194,9 +1196,11 @@ function galleryApp(initialSettings = {}) {
     // Only user-initiated replacements use this boundary. Prefetch, pagination,
     // background refresh and local card edits keep the current surface visible.
     switchMediaList(update, enabled = true, origin) {
-      const reveal = enabled && listSweep?.switchFrom(this.$refs?.listSurface, origin, this.currentView);
-      if (!reveal) return update();
-      const ready = () => this.$nextTick(reveal);
+      const committed = enabled && listSweep?.switchFrom(this.$refs?.listSurface, origin, this.currentView);
+      if (!committed) return update();
+      // DOM commit starts the visible-thumbnail wait. The image controllers
+      // decide when decoded pixels (or an error fallback) are available.
+      const ready = () => this.$nextTick(committed);
       try {
         const task = update(ready);
         Promise.resolve(task).then(ready, ready);
@@ -1415,7 +1419,7 @@ function galleryApp(initialSettings = {}) {
     shiftGalleryWindowIfNeeded() {
       const canAnchor = () => this.currentView === "gallery" && this.bodyLockTop === null
         && !this.topOverlayLayer() && !this.sidebarDrawerOpen;
-      if (pendingGridResize || this.galleryWindowShiftLock || !canAnchor()) {
+      if (pendingGridResize || this.galleryWindowShiftLock || this.galleryMountRaf !== null || !canAnchor()) {
         return;
       }
       const items = this.gallery.items || [];
@@ -4540,6 +4544,41 @@ function galleryApp(initialSettings = {}) {
       flush();
     },
 
+    mountGalleryWindow() {
+      if (this.galleryMountRaf !== null) {
+        window.cancelAnimationFrame(this.galleryMountRaf);
+        this.galleryMountRaf = null;
+      }
+      const items = this.gallery.items;
+      const end = Math.min(items.length, this.galleryWindowSize());
+      if (this.currentView !== "gallery" || !listSweep?.covers(this.$refs?.galleryStage) || window.scrollY > 0) {
+        this.galleryRenderEnd = end;
+        return;
+      }
+      // Publish metadata and the complete item array atomically, but let the
+      // first visible row start its downloads before mounting the next row.
+      // The existing virtual spacer reserves the unmounted rows' height.
+      const columns = Math.max(1, this.galleryGridColumns || this.resolveGalleryColumns());
+      this.galleryRenderEnd = Math.min(columns, end);
+      const advance = () => {
+        if (items === this.gallery.items && !this.galleryRenderStart && this.galleryRenderEnd < end
+            && (!this.galleryGridColumns || columns === this.galleryGridColumns)) {
+          this.galleryRenderEnd = Math.min(this.galleryRenderEnd + columns, end);
+          if (this.galleryRenderEnd < end) {
+            this.galleryMountRaf = window.requestAnimationFrame(advance);
+            return;
+          }
+        }
+        this.galleryMountRaf = null;
+        this.$nextTick(() => {
+          this.measureGalleryWindow();
+          this.scheduleGalleryWindowShift();
+          this.handleScroll();
+        });
+      };
+      if (this.galleryRenderEnd < end) this.galleryMountRaf = window.requestAnimationFrame(advance);
+    },
+
     applyGalleryPagePayload(payload, page, direction, token = this.galleryRenderToken) {
       const incomingItems = this.filterDeletedGalleryItems(payload.items);
       const sameMode = this.displayedGalleryViewMode === this.galleryViewMode;
@@ -4563,7 +4602,7 @@ function galleryApp(initialSettings = {}) {
       }
       this.galleryPayloadFingerprint = fingerprint;
       this.cancelGalleryBatchWork();
-      // Replace a page in one keyed update. Clearing first destroys Alpine nodes and replays image fades.
+      // Preserve keyed nodes across a replacement, including in-flight image decodes.
       const initialItems = this.prepareGalleryItems(incomingItems, page);
       this.gallery = {
         ...payload,
@@ -4577,7 +4616,7 @@ function galleryApp(initialSettings = {}) {
       pendingGridResize = null;
       this.galleryTopPixels = null;
       this.galleryRenderStart = 0;
-      this.galleryRenderEnd = Math.min(initialItems.length, this.galleryWindowSize());
+      this.mountGalleryWindow();
       this.$nextTick(() => {
         this.measureGalleryWindow();
         this.observeGalleryLoadSentinel();
@@ -4941,6 +4980,7 @@ function galleryApp(initialSettings = {}) {
         !this.taskInspector.open &&
         !this.galleryBatchQueue.length &&
         !this.galleryBatchTimer &&
+        this.galleryMountRaf === null &&
         this.bodyLockTop === null &&
         this.hasMoreItems()
       );
@@ -9313,6 +9353,11 @@ function galleryApp(initialSettings = {}) {
       return group?.task_type === 'xhs-sync' ? '小红书同步' : group?.task_type === "site-sync" ? "站点同步" : "B站拉取";
     },
 
+    recentUpdateMessage(group) {
+      const message = String(group.message || "").trim();
+      return ["拉取完成", "B站拉取完成", "站点同步完成", "小红书同步完成"].includes(message) ? "" : message;
+    },
+
     recentUpdateTaskKey(taskId) {
       return String(taskId ?? "");
     },
@@ -9396,9 +9441,9 @@ function galleryApp(initialSettings = {}) {
       // A pinned toolbar may be hundreds of rows below its natural position.
       // Bring the group's first row back under it before unmounting the rest.
       const actions = trigger?.closest(".recent-update-actions");
-      const heading = actions?.previousElementSibling;
-      if (heading) {
-        const pinned = actions.getBoundingClientRect().top - heading.getBoundingClientRect().bottom;
+      const group = actions?.parentElement;
+      if (group) {
+        const pinned = actions.getBoundingClientRect().top - group.getBoundingClientRect().top - group.clientTop;
         if (pinned > 1) window.scrollBy({top: -pinned, behavior: "instant"});
       }
       const nextExpanded = { ...this.recentUpdateExpanded };

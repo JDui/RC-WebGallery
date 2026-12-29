@@ -37,6 +37,27 @@ function harness({reduced = false, viewport = false, transition = true} = {}) {
   async function show(url) { controller.setSource(url); await loaded(url); if (!reduced && transition) animations.at(-1).onfinish(); manager.flush(); }
   return {manager,image,controller,requests,animations,timers,tick,loaded,show,expose: value=>exposure([{target:image,isIntersecting:value}])};
 }
+test('a list switch waits for the mounted cover, including reused tiles, but releases on failure', async () => {
+  const h = harness({reduced: true});
+  const pending = () => h.manager.pendingCover(h.image);
+  await h.show('previous');
+  assert.equal(pending(), false);
+  let finish;
+  h.image.decode = () => new Promise(resolve => { finish = resolve; });
+  h.controller.setSource('current');
+  assert.equal(pending(), true);
+  await h.loaded('current');
+  assert.equal(h.image.src, 'current');
+  assert.equal(pending(), true);
+  finish();
+  await h.tick();
+  assert.equal(pending(), false);
+  h.controller.setSource('missing');
+  await h.loaded('missing', false);
+  assert.equal(pending(), false);
+  assert.equal(h.image.src, 'current');
+  h.manager.dispose();
+});
 test('old pixels survive fetching, overlap the decoded replacement, then retire', async () => {
   const h = harness(); await h.show('tiny');
   h.controller.setSource('small');

@@ -46,7 +46,11 @@ body :is(.shell,.detail-shell,.viewer-shell,.inspector-shell,.source-preview-she
 :lang(zh-Hant) { font-family:"PingFang TC","Microsoft JhengHei",sans-serif; }
 body::before {
     content:""; position:fixed; inset:0; z-index:0; pointer-events:none; opacity:1;
-    background:radial-gradient(65% 55% at 0 0,color-mix(in srgb,var(--rc-sky) 14%,transparent),transparent),
+    background-size:100% 100%;
+}
+body::before, .rc-sweep-reflection {
+    background-color:var(--rc-paper);
+    background-image:radial-gradient(65% 55% at 0 0,color-mix(in srgb,var(--rc-sky) 14%,transparent),transparent),
         radial-gradient(52% 64% at 100% 0,color-mix(in srgb,var(--rc-brand) 4%,transparent),transparent);
 }
 body[data-intranet-access="local"] > .intranet-edge { inset:0 0 auto; height:2px; opacity:.56; mask:none; -webkit-mask:none; }

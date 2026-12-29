@@ -165,6 +165,7 @@
       function failedSource(url) {
         failed = url;
         if (url !== latest) { loadLatest(); return; }
+        if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-error"));
         if (!env.immichImages?.managed?.(url) || attempts >= 2 || suspended || disposed) return;
         clearRetry();
         retryTimer = env.setTimeout(() => {
@@ -239,12 +240,14 @@
           loading = false;
           failedSource(url);
           // A failed replacement must leave a usable previous image in place.
-          if (!committed && env.CustomEvent) image.dispatchEvent(new env.CustomEvent("progressive-error"));
           return;
         }
         const previous = committed;
         let snapshot = null;
-        if (previous && transition) {
+        // A covered list has one shared reveal. Avoid snapshots and per-tile
+        // compositor layers for pixels that cannot be seen during the swap.
+        const hiddenBySweep = env.RCSweep?.covers(image);
+        if (previous && transition && !hiddenBySweep) {
           snapshot = new env.Image();
           snapshot.className = "progressive-image-old";
           snapshot.alt = "";
@@ -287,7 +290,7 @@
         image.dataset.progressiveReady = "1";
         if (env.CustomEvent && image.dispatchEvent) image.dispatchEvent(new env.CustomEvent("progressive-ready"));
         image.style.removeProperty("opacity");
-        const duration = !transition || env.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        const duration = !transition || hiddenBySweep || env.matchMedia?.("(prefers-reduced-motion: reduce)").matches
           || (!previous && !placeholder && seenUrls.has(url)) ? 0
           : cover && !previous ? (onScreen ? 110 : 0) : tierFadeMs;
         remember(url);
@@ -308,6 +311,13 @@
       const controller = {
         setPlaceholder,
         get hasPlaceholder() { return !!placeholder; },
+        get pendingCover() {
+          // Alpine can reuse a tile with a new cover. Its previous decoded
+          // image is usable only if this is an upgrade of the same asset.
+          if (!latest || latest === failed || latest === committed) return false;
+          const small = env.immichImages?.small;
+          return !committed || !small || small(latest) !== small(committed);
+        },
         setSource(value) {
           const url = String(value || "");
           if (disposed || latest === url) return;
@@ -481,11 +491,13 @@
         return !!candidate;
       })};
     }
-    return {attach, retire, warm, setNeighbors, prepare, ready, flush, dispose, dirty, active};
+    const pendingCover = image => !!controllers.get(image)?.pendingCover;
+    return {attach, retire, warm, setNeighbors, prepare, ready, pendingCover, flush, dispose, dirty, active};
   }
   if (typeof module !== "undefined" && module.exports) { module.exports = {createManager}; return; }
   const manager = createManager(root);
-  root.galleryImageResources = {warm: manager.warm, setNeighbors: manager.setNeighbors, prepare: manager.prepare, ready: manager.ready, tierFadeMs};
+  root.galleryImageResources = {warm: manager.warm, setNeighbors: manager.setNeighbors, prepare: manager.prepare,
+    ready: manager.ready, pendingCover: manager.pendingCover, tierFadeMs};
   document.addEventListener("alpine:init", () => {
     function bindImage(element, transition = true) {
       const controller = manager.attach(element, {transition});

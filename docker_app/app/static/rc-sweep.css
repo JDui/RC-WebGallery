@@ -1,24 +1,57 @@
-/* Wechat-C's opaque, viewport-aligned grid. Only the visible content pane
-   participates, leaving the rail, header, dialogs and notifications free. */
+/* Hide both sides of a view transition immediately, including sticky rows,
+   card shadows and corners outside the optical effect. Keep layout and
+   IntersectionObserver intact, and leave the navigation controls available. */
+.view-stack[data-sweep="covered"] .gallery-layout,
+.view-stack[data-sweep="covered"] > :is(.recent-updates-view, .duplicate-view) > :not(.page-toolbar),
+.view-stack[data-sweep] > .view-leave {
+    visibility: hidden;
+    pointer-events: none;
+}
+
+/* Same opaque paper and viewport coordinates as body::before in rc-gallery.css.
+   Only the visible part of the list is composited for the reveal. */
 .rc-sweep-reflection {
     position: fixed;
     z-index: 17;
     overflow: hidden;
     isolation: isolate;
     pointer-events: none;
-    border-radius: var(--radius-panel, 18px) var(--radius-panel, 18px) 0 0;
-    background:
-        linear-gradient(#0000000c 1px, transparent 1px) 0 0 / 14px 14px,
-        linear-gradient(90deg, #0000000c 1px, transparent 1px) 0 0 / 14px 14px #d8d8d8;
-    background-attachment: fixed;
+    contain: strict;
+    background-repeat: no-repeat;
 }
-.rc-sweep-band, .rc-sweep-halftone {
+.rc-sweep-band, .rc-sweep-halftone, .rc-sweep-trail, .rc-sweep-band canvas {
     position: absolute;
     pointer-events: none;
     line-height: 0;
     transform-origin: center;
 }
-.rc-sweep-halftone { inset: 0; }
+.rc-sweep-band canvas { inset: 0; width: 100%; height: 100%; }
+.rc-sweep-band, .rc-sweep-trail {
+    left: var(--wave-left);
+    top: var(--wave-top);
+    will-change: transform;
+}
+.rc-sweep-launch {
+    background: radial-gradient(closest-side, transparent 54%, #57567488 69%, #eac593aa 74%,
+        #c3a4dabe 78%, #90bcfcc9 81%, #ffffffce 84%, transparent 94%);
+}
+.rc-sweep-halftone {
+    inset: 0;
+    /* The dot screen stays still. Only the soft ink behind it moves. */
+    --dots: radial-gradient(circle at 25% 25%, black 1px, transparent 1.85px),
+            radial-gradient(circle at 75% 75%, black 1px, transparent 1.85px);
+    -webkit-mask-image: var(--dots);
+    mask-image: var(--dots);
+    -webkit-mask-size: 14px 14px;
+    mask-size: 14px 14px;
+}
+.rc-sweep-trail {
+    background: radial-gradient(closest-side, transparent 45%, #2f334318 54%,
+        #2f334366 67%, transparent 72%);
+}
+@supports not ((mask-image: radial-gradient(black, transparent)) or (-webkit-mask-image: radial-gradient(black, transparent))) {
+    .rc-sweep-halftone { display: none; }
+}
 @media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce), (forced-colors: active) {
     .rc-sweep-reflection { display: none; }
 }
