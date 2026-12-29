@@ -59,6 +59,11 @@
     inset: 0;
 }
 .shell .workspace .gallery-item-card .photo-collage-tile img { object-fit: cover; }
+.photo-visual > .hover-preview-video[data-cover-video] {
+    z-index: 1;
+    background: transparent;
+    pointer-events: none;
+}
 .gallery-item-card.no-cover .photo-collage {
     display: grid;
     grid-template: 1fr / 1fr;

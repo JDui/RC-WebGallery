@@ -570,7 +570,11 @@
         };
         exit.finished.then(finish, finish);
       })));
-      cleanup(() => { closing = null; trim(0); });
+      cleanup(() => {
+        element.__cancelCoverHover?.();
+        closing = null;
+        trim(0);
+      });
     });
     root.Alpine.directive("retire-video", (element, _, {cleanup}) => {
       cleanup(() => {

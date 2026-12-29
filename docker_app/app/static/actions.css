@@ -5,19 +5,28 @@
     transition: width var(--duration-base) var(--ease-fluid), transform var(--duration-base) var(--ease-fluid);
 }
 .shell:not(.compact-layout) .sidebar .sidebar-head {
+    --brand-columns: 44px minmax(0,1fr) 28px;
     display: grid;
-    grid-template-columns: 44px minmax(0,1fr);
+    grid-template-columns: var(--brand-columns);
     justify-content: start;
     gap: 7px;
     margin: 0 0 10px;
     padding: 0 0 10px;
 }
-.shell:not(.compact-layout) .sidebar.collapsed .sidebar-head { grid-template-columns: 44px; gap: 0; }
+.shell:not(.compact-layout) .sidebar.collapsed .sidebar-head { --brand-columns: 44px; gap: 0; }
+/* Keep a single keyboard target for the mark and chevron. The name and
+   version occupy the middle track, even with a custom application title. */
+.shell:not(.compact-layout) .sidebar-head .brand-block {
+    grid-area: 1 / 2;
+    pointer-events: none;
+}
 .shell:not(.compact-layout) .brand-toggle {
-    position: relative;
+    grid-area: 1 / 1 / 2 / -1;
     display: grid;
+    grid-template-columns: var(--brand-columns);
+    gap: inherit;
     place-items: center;
-    width: 44px;
+    width: 100%;
     height: 44px;
     padding: 0;
     border: 0;
@@ -26,23 +35,23 @@
     box-shadow: none;
     transform: none;
 }
-.sidebar .brand-toggle .rc-brand { width: 35px; height: 35px; }
+.sidebar .brand-toggle .rc-brand { grid-area: 1 / 1; width: 35px; height: 35px; }
 .sidebar .brand-toggle .brand-toggle-arrow {
-    position: absolute;
-    right: -2px;
-    bottom: 0;
-    width: 16px;
-    height: 16px;
-    padding: 1px;
-    color: var(--rc-brand);
-    stroke-width: 2.6;
-    border: 1px solid var(--rc-rule);
-    background: var(--rc-surface);
-    box-shadow: 0 1px 3px #0a1a3e20;
-    border-radius: 50%;
+    grid-area: 1 / -2;
+    width: 28px;
+    height: 28px;
+    padding: 5px;
+    color: var(--rc-dim);
+    stroke-width: 2;
+    border-radius: 8px;
 }
-.sidebar.collapsed .brand-toggle-arrow { transform: rotate(180deg); }
-.shell .sidebar .brand-toggle:hover .brand-toggle-arrow { color: #fff; background: var(--rc-brand); }
+.sidebar .brand-toggle:is(:hover,:focus-visible) .brand-toggle-arrow {
+    color: var(--rc-brand);
+    background: var(--rc-wash);
+}
+.sidebar.collapsed .brand-toggle-arrow { visibility: hidden; transform: rotate(180deg); }
+.sidebar.collapsed .brand-toggle:is(:hover,:focus-visible) .rc-brand { visibility: hidden; }
+.sidebar.collapsed .brand-toggle:is(:hover,:focus-visible) .brand-toggle-arrow { visibility: visible; }
 .sidebar .brand-block .brand-identity h1 { font-size: .955rem; }
 .shell:not(.compact-layout) .sidebar .nav-section .sidebar-link {
     display: grid;

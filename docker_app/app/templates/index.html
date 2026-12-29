@@ -37,6 +37,7 @@
     <link rel="stylesheet" href="/static/responsive-layout.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/progressive-images.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/layer-motion.css?v={{ ui_revision }}">
+    <link rel="stylesheet" href="/static/rc-sweep.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/video-motion.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/mobile-touch.css?v={{ ui_revision }}">
     <link rel="stylesheet" href="/static/rc-gallery.css?v={{ ui_revision }}">
@@ -46,6 +47,7 @@
     <script defer src="/static/immich-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/progressive-images.js?v={{ ui_revision }}"></script>
     <script defer src="/static/layer-motion.js?v={{ ui_revision }}"></script>
+    <script defer src="/static/rc-sweep.js?v={{ ui_revision }}"></script>
     <script defer src="/static/app.js?v={{ ui_revision }}-subscriptions-1" fetchpriority="high"></script>
     <script defer src="/static/ui-help.js?v={{ ui_revision }}"></script>
     <script defer src="/static/liquid-glass.js?v={{ ui_revision }}"></script>
@@ -284,7 +286,7 @@
                 </div>
             </header>
 
-            <div class="view-stack">
+            <div class="view-stack" x-ref="listSurface">
             <section class="gallery-stage" :class="{'search-has-results': searchActive() && searchQuery, 'is-pulling': !!randomPullGesture?.locked, 'is-refreshing': randomRefreshing && mobileRandomRefresh()}" :style="{ '--gallery-pull-progress': randomPullVisualProgress() }" data-testid="section-gallery" x-show="currentView === 'gallery'" x-ref="galleryStage" x-transition:enter="view-enter" x-transition:enter-start="view-enter-start" x-transition:enter-end="view-enter-end" x-transition:leave="view-leave" x-transition:leave-start="view-leave-start" x-transition:leave-end="view-leave-end" :inert="!(currentView === 'gallery')" :aria-hidden="!(currentView === 'gallery')">
                 <section class="search-panel" :class="searchQuery ? 'search-results-bar' : 'search-landing'" x-show="searchActive()" x-cloak>
                     <form class="search-engine-form" @submit.prevent="applySearch()">
@@ -521,7 +523,7 @@
                         <span class="inline-tag recent-archive-summary" role="status" x-show="!recentUpdatesLoading || filteredUpdates.total_items" x-cloak>
                             <span x-text="`${filteredUpdates.total_items} 条动态`"></span><span x-text="`${filteredUpdates.total_groups} 次更新`"></span>
                         </span>
-                        <button class="secondary-button" @click="refreshRecentUpdates()" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
+                        <button class="secondary-button" @click="switchMediaList(() => refreshRecentUpdates())" :disabled="recentUpdatesLoading" x-text="recentUpdatesLoading ? '加载中' : '刷新'"></button>
                     </div>
                 </div>
                 <div class="recent-updates-timeline" x-show="filteredUpdates.groups.length" x-cloak>
@@ -573,11 +575,11 @@
                                                         {{ media_marker() }}
                                                     </div>
                                                     <div class="photo-meta recent-update-card-meta">
-                                                        <h4 :title="coverTooltip(item.title || item.text_prefix)" x-text="cardPrimaryText(item)"></h4>
+                                                        <h4 :title="coverTooltip(item.title || item.text_prefix, item)" x-text="cardPrimaryText(item)"></h4>
                                                         <button class="card-open-button" type="button" @click.stop="openFolder(item.folder_name, item, $event)" :aria-label="`打开动态：${item.title || item.text_prefix || item.folder_name}`"></button>
                                                         <div class="card-byline">
-                                                            <span class="card-creator" :title="coverTooltip(creatorName(item))" x-text="creatorName(item)"></span>
-                                                            <span class="card-date" :title="coverTooltip(item.pub_time || '未知时间')" :aria-label="item.pub_time || '未知时间'">
+                                                            <span class="card-creator" :title="coverTooltip(creatorName(item), item)" x-text="creatorName(item)"></span>
+                                                            <span class="card-date" :title="coverTooltip(item.pub_time || '未知时间', item)" :aria-label="item.pub_time || '未知时间'">
                                                                 <template x-for="(date, index) in cardDateFormats(item.pub_time)" :key="index">
                                                                     <span :class="`card-date-format card-date-format-${index}`" x-text="date" aria-hidden="true"></span>
                                                                 </template>
@@ -1168,13 +1170,19 @@
                                 </select>
                             </label>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" :checked="hoverPreviewEnabled" @change="setHoverPreviewEnabled($event.target.checked)"> 鼠标悬停预览 Live Photo</label>
+                            <template x-if="desktopHoverAvailable()">
+                                <div class="heading-with-help interface-preview-toggle">
+                                    <label class="toggle-row switch-row"><input type="checkbox" :checked="videoHoverPreviewEnabled" @change="setVideoHoverPreviewEnabled($event.target.checked)"> 鼠标悬停静音预览视频</label>
+                                    <button type="button" class="help-button" aria-label="悬停静音预览视频说明" data-tooltip="在图库或最近更新的视频卡片上停留 0.375 秒，静音播放第一条视频。移开或播完后恢复封面。此设置仅保存在当前浏览器，不影响打开视频后的音量和循环播放。">?</button>
+                                </div>
+                            </template>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.video_default_loop"> 视频默认循环播放</label>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.wide_single_cover"> 宽屏使用单张简易封面</label>
                             <label class="toggle-row interface-preview-toggle switch-row"><input type="checkbox" x-model="settings.random_cover_enabled"> 单张封面随机选图</label>
                             <template x-if="coverHoverAvailable()">
                                 <div class="heading-with-help interface-preview-toggle">
                                     <label class="toggle-row switch-row"><input type="checkbox" x-model="settings.hover_multi_cover"> 悬停多图预览</label>
-                                    <button type="button" class="help-button" aria-label="悬停多图预览说明" data-tooltip="鼠标在图库或最近更新的多图卡片上停留 0.375 秒后，展开最多四张照片。移开即收回。开启后不再弹出卡片文字提示。单图和视频不展开。">?</button>
+                                    <button type="button" class="help-button" aria-label="悬停多图预览说明" data-tooltip="鼠标在图库或最近更新的多图卡片上停留 0.375 秒后，展开最多四张照片。移开即收回。开启后不再弹出卡片文字提示。视频预览可单独设置。">?</button>
                                 </div>
                             </template>
                             <label>视频默认音量（0 为静音）

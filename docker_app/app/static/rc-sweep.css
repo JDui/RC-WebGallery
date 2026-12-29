@@ -1,0 +1,25 @@
+/* Wechat-C's opaque, viewport-aligned grid. Only the visible content pane
+   participates, leaving the rail, header, dialogs and notifications free. */
+.rc-sweep-reflection {
+    position: fixed;
+    z-index: 17;
+    overflow: hidden;
+    isolation: isolate;
+    pointer-events: none;
+    border-radius: var(--radius-panel, 18px) var(--radius-panel, 18px) 0 0;
+    background:
+        linear-gradient(#0000000c 1px, transparent 1px) 0 0 / 14px 14px,
+        linear-gradient(90deg, #0000000c 1px, transparent 1px) 0 0 / 14px 14px #d8d8d8;
+    background-attachment: fixed;
+}
+.rc-sweep-band, .rc-sweep-halftone {
+    position: absolute;
+    pointer-events: none;
+    line-height: 0;
+    transform-origin: center;
+}
+.rc-sweep-halftone { inset: 0; }
+@media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce), (forced-colors: active) {
+    .rc-sweep-reflection { display: none; }
+}
+html[data-performance-mode="low"] .rc-sweep-reflection { display: none; }
