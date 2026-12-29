@@ -1,0 +1,31 @@
+name: NAS release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-nas.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify AMD64 archive
+        run: |
+          set -euo pipefail
+          grep -Fx 'APP_VERSION = "12.52"' docker_app/app/version.py
+          docker compose -f docker_app/docker-compose.nas-amd64.yml config --images | grep -Fx zzs-bili-gallery:12.52-amd64
+          sed 's/pypi.tuna.tsinghua.edu.cn/pypi.org/g' docker_app/Dockerfile > "$RUNNER_TEMP/Dockerfile"
+          docker build --build-arg DEBIAN_MIRROR=https://deb.debian.org --platform linux/amd64 -f "$RUNNER_TEMP/Dockerfile" -t zzs-bili-gallery:runtime-amd64 .
+          file=zzs-bili-gallery_v12.52_amd64.tar
+          docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch -t zzs-bili-gallery:12.52-amd64 --output type=docker,dest=$file,compression=zstd,compression-level=20,force-compression=true .
+          docker load -i "$file"
+          docker run --rm --entrypoint python zzs-bili-gallery:12.52-amd64 -c 'import runpy; assert runpy.run_path("/opt/zzs/docker_app/app/version.py")["APP_VERSION"] == "12.52"'
+          sha256sum "$file" > "$file.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v12.52 --target "$GITHUB_SHA" --title 'RC-WebGallery v12.52' --notes 'Linux AMD64 NAS 离线镜像。包含悬停多图与静音视频预览、首屏解码后揭开扫掠、最近更新紧凑分组。校验 SHA-256 后使用 docker load 导入，部署配置见同版本源码 docker_app 目录。' zzs-bili-gallery_v12.52_amd64.tar{,.sha256}
