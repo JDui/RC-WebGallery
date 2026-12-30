@@ -558,6 +558,37 @@ def test_card_grace_survives_restart_and_undo_is_terminal(sync_gallery, monkeypa
     queue.stop()
 
 
+def test_detail_card_undo_uses_five_seconds_and_the_exact_pair(sync_gallery, monkeypatch):
+    from app.services import deletion_queue
+
+    cache, service, api = sync_gallery
+    clock = 1_800_000_000_000
+    monkeypatch.setattr(deletion_queue, "_now_ms", lambda: clock)
+    manager = SimpleNamespace(db=service.db, storage=cache.storage, delete_pair=Mock())
+    queue = deletion_queue.DeletionQueue(manager)
+    pair = api.assets["ok.png"]["pair_index"]
+    payload = {"request_id": uuid4().hex, "linked": False, "undoable": True}
+    assert queue.submit("demo", pair, payload)["undo_remaining_ms"] == 5000
+    clock += 4999
+    assert not queue.run_one()
+    with pytest.raises(RuntimeError, match="目标不匹配"):
+        queue.undo("demo", payload["request_id"], pair + 1)
+    assert queue.undo("demo", payload["request_id"], pair)["state"] == "cancelled"
+    payload["request_id"] = uuid4().hex
+    queue.undo("demo", payload["request_id"], pair)
+    assert queue.submit("demo", pair, payload)["state"] == "cancelled"
+    payload["request_id"] = uuid4().hex
+    queue.submit("demo", pair, payload)
+    queue = deletion_queue.DeletionQueue(manager)
+    clock += 5000
+    with pytest.raises(RuntimeError, match="无法撤销"):
+        queue.undo("demo", payload["request_id"], pair)
+    manager.delete_pair.return_value = {"ok": True, "message": "成功"}
+    assert queue.run_one() and not queue.run_one()
+    manager.delete_pair.assert_called_once_with("demo", pair)
+    assert not api.writes
+
+
 def test_queued_delete_never_falls_back_or_deletes_new_files(sync_gallery):
     from app.services.deletion_queue import DeletionQueue
 

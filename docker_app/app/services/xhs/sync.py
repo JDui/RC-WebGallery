@@ -19,6 +19,77 @@ class XhsConflict(RuntimeError):
     pass
 
 
+def gallery_exclusions(conn, source_id: int, note_id: str | None = None):
+    """Read gallery decisions without a second, ever-growing XHS deletion log.
+
+    A missing entry is allowed, None excludes the post, and a set excludes only
+    those one-based pairs. Recompute on each scan so explicit restores work.
+    """
+    prefix = f"xhs_{int(source_id)}_"
+    pattern = prefix + (identifier(note_id) if note_id is not None else "*")
+    excluded = {}
+    for row in conn.execute("""
+        select folder_name from trash_items where restored_at is null and folder_name glob ?
+        union all select folder_name from blacklist_items where folder_name glob ?
+    """, (pattern, pattern)):
+        excluded[row[0][len(prefix):]] = None
+    # Retired Immich entries still identify purged media. A restore removes
+    # the matching row. A post with some surviving pairs remains eligible.
+    rows = conn.execute("""
+        with removed as (
+            select folder_name, pair_index from deleted_pair_marks where folder_name glob ?
+            union select folder_name, pair_index from main.immich_recycle where folder_name glob ?
+        ), remaining as (
+            select distinct a.folder_name from assets a
+            where a.folder_name in (select folder_name from removed)
+            and not exists (select 1 from removed r
+                where r.folder_name=a.folder_name and r.pair_index=a.pair_index)
+        )
+        select r.folder_name, r.pair_index, s.folder_name is not null
+        from removed r left join remaining s on s.folder_name=r.folder_name
+    """, (pattern, pattern))
+    for folder, pair, has_visible in rows:
+        key = folder[len(prefix):]
+        if not has_visible:
+            excluded[key] = None
+        elif (pairs := excluded.setdefault(key, set())) is not None:
+            pairs.add(pair)
+    return excluded
+
+
+def excluded_asset(exclusions, note_id, url):
+    removed = exclusions.get(note_id, ())
+    if removed is None:
+        return True
+    if not removed:
+        return False
+    ordinal = url.rpartition(":")[0].rpartition(":")[2]
+    return ordinal.isdecimal() and int(ordinal) + 1 in removed
+
+
+def _prune_excluded_media(conn, source_id, exclusions):
+    """Compact only unreferenced downloader rows left by explicit local deletes."""
+    if not exclusions:
+        return
+    rows = conn.execute("""
+        select a.id, a.post_id, l.note_id, a.url
+        from xhs_like_state l join site_assets a on a.post_id=l.site_post_id
+        where l.source_id=? and a.status='excluded' and a.rel_path is null
+          and not exists (select 1 from xhs_anchor_candidates c
+              where c.source_id=l.source_id and c.note_id=l.note_id)
+    """, (source_id,)).fetchall()
+    affected = set()
+    for row in rows:
+        if excluded_asset(exclusions, row["note_id"], row["url"]):
+            conn.execute("delete from site_assets where id=?", (row["id"],))
+            affected.add(row["post_id"])
+    for post_id in affected:
+        conn.execute("""update site_posts set
+            asset_count=(select count(*) from site_assets where post_id=? and status!='duplicate'),
+            downloaded_count=(select count(*) from site_assets where post_id=? and status='ready')
+            where id=?""", (post_id, post_id, post_id))
+
+
 def update_note_web_url(conn, source_id, post_id, note_id, url):
     """Refresh public links in the post and already archived browse rows together."""
     from app.services.xhs.models import note_url
@@ -189,12 +260,16 @@ class XhsSyncService:
                 item["next_refresh_at"] = schedule["next_run_at"] if schedule else None
                 item["refresh_jitter_minutes"] = schedule["jitter_minutes"] if schedule else None
                 item["note_count"] = conn.execute("select count(*) from xhs_like_state where source_id = ?", (source_id,)).fetchone()[0]
-                item["pending_media"] = conn.execute(
-                    """select count(*) from site_assets a join xhs_like_state l on a.post_id = l.site_post_id
-                       where l.source_id = ? and a.status not in ('ready','duplicate','excluded')""", (source_id,),
-                ).fetchone()[0]
-                item['pending_notes'] = conn.execute('''select count(*) from xhs_note_downloads d join site_posts p on p.id=d.post_id
-                    where p.source_id=? and d.status not in ('ready','blocked') ''', (source_id,)).fetchone()[0]
+                excluded = gallery_exclusions(conn, source_id)
+                pending_media = conn.execute("""select l.note_id,a.url from site_assets a
+                    join xhs_like_state l on a.post_id=l.site_post_id
+                    where l.source_id=? and a.status not in ('ready','duplicate','excluded')""", (source_id,))
+                item["pending_media"] = sum(1 for note_id, url in pending_media
+                    if not excluded_asset(excluded, note_id, url))
+                pending_notes = conn.execute("""select l.note_id from xhs_note_downloads d
+                    join xhs_like_state l on l.site_post_id=d.post_id
+                    where l.source_id=? and d.status not in ('ready','blocked')""", (source_id,))
+                item['pending_notes'] = sum(1 for row in pending_notes if excluded.get(row[0], ()) is not None)
                 item['last_full_at'] = conn.execute("select max(finished_at) from xhs_sync_runs where source_id=? and complete_snapshot=1", (source_id,)).fetchone()[0]
                 item['last_incremental_at'] = conn.execute("select max(finished_at) from xhs_sync_runs where source_id=? and result='SUCCESS_INCREMENTAL'", (source_id,)).fetchone()[0]
                 items.append(item)
@@ -403,7 +478,17 @@ class XhsSyncService:
                 if datetime.fromisoformat(manifest.completed_at) < datetime.fromisoformat(latest):
                     raise XhsConflict("清单早于已导入扫描，请重新导出")
             new_count = 0
+            exclusions = gallery_exclusions(conn, source_id)
             for note in notes:
+                removed = exclusions.get(note.note_id, ())
+                if removed is None:
+                    # Keep its position in the raw feed for early stopping, but
+                    # never recreate the post, assets or a retry from this scan.
+                    conn.execute("""update xhs_like_state set last_seen_at=?, is_currently_liked=1,
+                        last_full_snapshot_id=coalesce(?,last_full_snapshot_id)
+                        where source_id=? and note_id=?""",
+                        (now, manifest.scan_id if complete else None, source_id, note.note_id))
+                    continue
                 row = conn.execute("select * from xhs_like_state where source_id = ? and note_id = ?", (source_id, note.note_id)).fetchone()
                 parsed = XhsLikesAdapter.to_post(note)
                 if row:
@@ -437,7 +522,8 @@ class XhsSyncService:
                            last_full_snapshot_id = coalesce(excluded.last_full_snapshot_id, xhs_like_state.last_full_snapshot_id)""",
                     (source_id, note.note_id, post_id, note.author_id, note.author_name, note.type, now, now, manifest.scan_id if complete else None),
                 )
-                for asset in note.assets:
+                assets = [asset for asset in note.assets if asset.ordinal + 1 not in removed]
+                for asset in assets:
                     stable_key = f"urn:xhs:{source_id}:{note.note_id}:{asset.ordinal}:{asset.kind}"
                     conn.execute(
                         """insert into site_assets(post_id, url, media_type, filename, status, created_at, updated_at)
@@ -449,7 +535,7 @@ class XhsSyncService:
                         where post_id=? and status='ready' and not exists
                         (select 1 from site_assets where post_id=? and media_type='video' and status='ready')""",
                                  (post_id, post_id))
-                if any(asset.kind == 'livephoto' for asset in note.assets):
+                if any(asset.kind == 'livephoto' for asset in assets):
                     conn.execute("""update xhs_note_downloads set status='pending',error_category=null
                         where post_id=? and status='ready' and exists
                         (select 1 from site_assets where post_id=? and media_type='livephoto' and status not in ('ready','excluded'))""",
@@ -474,6 +560,9 @@ class XhsSyncService:
                  reason if reason in {"network_error", "cursor_error", "structure_changed", "cancelled", "time_limit", 'needs_reauth', 'needs_manual_verification', 'rate_limited'} else None),
             )
             if checkpoint:
+                # Only a trusted checkpoint advances this source's rolling
+                # window. Failed scans and manifest imports retain its anchors.
+                conn.execute("delete from xhs_anchor_candidates where source_id=?", (source_id,))
                 for rank, note in enumerate(notes[:source["anchor_count"]]):
                     conn.execute(
                         """insert into xhs_anchor_candidates(source_id, scan_id, rank, note_id,
@@ -482,6 +571,7 @@ class XhsSyncService:
                         (source_id, manifest.scan_id, rank, note.note_id,
                          note.title[:ANCHOR_TITLE_PREFIX_CHARS], note.author_id, note.type, len(note.assets)),
                     )
+                _prune_excluded_media(conn, source_id, exclusions)
                 conn.execute(
                     """update xhs_source_accounts set last_checkpoint_scan_id = ?, last_checkpoint_at = ?,
                        checkpoint_version = checkpoint_version + 1 where source_id = ? and checkpoint_version = ?""",

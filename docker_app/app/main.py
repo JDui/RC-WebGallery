@@ -89,7 +89,7 @@ data_upgrade = DataUpgrade(db, storage, indexer, pull_manager)
 site_syncer.bind_task_queue(pull_manager)
 scheduler = SchedulerService(db, pull_manager, site_syncer)
 xhs_manager = XhsManager(db, storage, indexer)
-deletions = DeletionQueue(pull_manager, xhs_manager, data_upgrade)
+deletions = DeletionQueue(pull_manager, maintenance=data_upgrade)
 embedded_xhs = EmbeddedWorker(config)
 xhs_browser = BrowserGateway()
 pull_manager.attach_xhs_manager(xhs_manager)
@@ -104,7 +104,6 @@ AVATAR_REFRESH_RISK_BACKOFF_RANGE = (90.0, 180.0)
 AVATAR_REFRESH_RISK_KEYWORDS = ("验证码", "风控", "安全", "captcha", "-352", "412")
 AVATAR_CACHE_MAX_BYTES = 5 * 1024 * 1024
 def _suspend_for_data_upgrade():
-    deletions.drain_unlikes()
     xhs_browser.revoke()
     scheduler.suspend_for_maintenance()
 
@@ -1401,7 +1400,7 @@ def enqueue_deletion(folder_name: str, pair_index: int | None, payload: dict) ->
 @app.post("/api/gallery/deletions/undo")
 def undo_deletion(payload: dict = Body(...)) -> dict[str, Any]:
     try:
-        return deletions.undo(payload.get("folder_name"), payload.get("request_id"))
+        return deletions.undo(payload.get("folder_name"), payload.get("request_id"), payload.get("pair_index"))
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
     except RuntimeError as exc:

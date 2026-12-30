@@ -83,6 +83,8 @@ Compose 中的关键环境变量如下：
 
 ### AMD64 NAS 构建与导入镜像
 
+v13.2 支持一键翻面删除。图库和「最近更新」的整帖可在 10 秒内撤销，贴文详情的单组图片可在 5 秒内撤销。展开「最近更新」时，旋转中的卡片持续显示已加载的缩略图。删除小红书内容保留原帖点赞，后续同步跳过已删除的内容。
+
 v13.1 发布 AMD64 离线镜像和 SHA-256 校验文件。
 
 v13.0 修复在悬停多图预览中确认删除时突然跳回单图的问题。图库和「最近更新」的卡片正面保持点击时的拼图，翻过侧边后，背面只显示原来的单张封面并逐渐模糊淡出。开启随机选图时沿用之前选中的那张图片。
@@ -114,8 +116,8 @@ v12.43 优化图库首屏滚动、大图预览与相邻图片切换，统一卡�
 ~~~bash
 docker build --platform linux/amd64 -f docker_app/Dockerfile -t zzs-bili-gallery:runtime-amd64 .
 mkdir -p dist
-docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:13.1-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v13.1_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
-docker load -i dist/zzs-bili-gallery_v13.1_amd64.tar
+docker buildx build --platform linux/amd64 --provenance=false -f docker_app/Dockerfile.patch --build-arg PATCH_BASE_IMAGE=zzs-bili-gallery:runtime-amd64 -t zzs-bili-gallery:13.2-amd64 --output type=docker,dest=dist/zzs-bili-gallery_v13.2_amd64.tar,compression=zstd,compression-level=20,force-compression=true .
+docker load -i dist/zzs-bili-gallery_v13.2_amd64.tar
 ~~~
 
 精简步骤使用 Docker Buildx 的本机 Docker 驱动。仅更新应用代码时，可跳过第一步，把 `PATCH_BASE_IMAGE` 指定为本机已有的兼容镜像（本版使用 `zzs-bili-gallery:12.54-amd64`）。更改依赖、原生组件或浏览器后要重新构建基础镜像。第二步合并旧层，重新复制应用和内置浏览器服务，去除调试信息、字节码和重复的 FFmpeg 二进制。视频处理和小红书媒体检查共用系统 FFmpeg，保留 ffprobe。导出的标准 Docker tar 内部使用 Zstandard 压缩层，目标引擎需支持这种格式。旧引擎可将导出参数中的 `compression=zstd,compression-level=20` 换成 `compression=gzip,compression-level=9`。
@@ -123,8 +125,8 @@ docker load -i dist/zzs-bili-gallery_v13.1_amd64.tar
 镜像 tar 不纳入 Git 工作树，不自动创建 Release。取得同版本镜像包后复制到 NAS，同时使用当前仓库的 Compose 和浏览器沙箱配置，保留 `docker_app/docker-compose.nas-amd64.yml` 与 `docker_app/xhs_worker/seccomp_profile.json` 的相对位置。在镜像包所在目录执行：
 
 ~~~bash
-docker load -i zzs-bili-gallery_v13.1_amd64.tar
-docker image inspect zzs-bili-gallery:13.1-amd64 --format '{{.Os}}/{{.Architecture}}'
+docker load -i zzs-bili-gallery_v13.2_amd64.tar
+docker image inspect zzs-bili-gallery:13.2-amd64 --format '{{.Os}}/{{.Architecture}}'
 ~~~
 
 启动前必须编辑 <code>docker_app/docker-compose.nas-amd64.yml</code> 的 <code>volumes</code>。文件中的示例宿主机路径是占位配置，请改成 NAS 上真实、可写的目录，并保留容器目标路径：
@@ -152,7 +154,7 @@ NAS Compose 已将容器端口 <code>7860</code> 映射到宿主机 <code>7860</
 docker compose -f docker_app/docker-compose.nas-amd64.yml down
 
 # 载入新 tar 后重建容器
-docker load -i zzs-bili-gallery_v13.1_amd64.tar
+docker load -i zzs-bili-gallery_v13.2_amd64.tar
 docker compose -f docker_app/docker-compose.nas-amd64.yml up -d
 ~~~
 
@@ -212,7 +214,7 @@ PYTHONPATH=. .venv/bin/pytest -q
 页面审查截图使用隔离占位数据。<code>review_capture.sh</code> 当前针对 macOS 的 Lima Docker 流程：需要本机已有可运行的 <code>limactl</code>、Lima 的 <code>lima-docker</code> context、Docker、Playwright 浏览器和审查镜像；脚本会在 <code>docker_app/review/&lt;时间戳&gt;/</code> 下生成临时运行目录与截图：
 
 ~~~bash
-bash docker_app/scripts/review_capture.sh zzs-bili-gallery:13.1-amd64
+bash docker_app/scripts/review_capture.sh zzs-bili-gallery:13.2-amd64
 ~~~
 
 脚本内部调用 <code>seed_review_data.py</code>，不会读取真实 <code>storage/</code>。如果只需要生成占位数据库和媒体，可单独执行：
@@ -222,7 +224,7 @@ docker_app/.venv/bin/python docker_app/scripts/seed_review_data.py \
   --storage-root /tmp/rc-webgallery-review
 ~~~
 
-当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "13.1"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:13.1-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v13.1_amd64.tar</code>。
+当前应用版本由 <code>docker_app/app/version.py</code> 中的 <code>APP_VERSION = "13.2"</code> 定义；对应 NAS 镜像标签为 <code>zzs-bili-gallery:13.2-amd64</code>，镜像包文件名为 <code>zzs-bili-gallery_v13.2_amd64.tar</code>。
 
 ## 普通站点与 Immich
 
@@ -370,6 +372,8 @@ docker compose -f docker_app/docker-compose.nas-amd64.yml up -d --force-recreate
 2. 页面会直接显示登录二维码，用小红书 App 扫码并在手机上确认；二维码过期自动刷新，检测到登录成功后自动完成收尾，也可随时点“完成扫码”。拿不到二维码或需要过验证码时，点“打开完整登录窗口”人工操作，弹窗被拦截时可用“在当前页面打开”。无需输入远程桌面密码；登录会话十分钟后自动关闭。完整登录窗口的画面使用镜像内打包的单个脚本，不依赖外部 CDN；出现组件加载错误时会显示请求状态，HTTP 503 表示镜像缺少组件，需要更新完整镜像。
 3. 登录后账号标识自动填入创建表单；填写首次拉取条数、锚点数和独立刷新周期，创建来源。
 4. 在该来源中确认本人账号、点赞页可翻页及访问规则。只有实际确认排序稳定时才勾选“启用锚点早停”；未确认时使用保守完整扫描。点击“验证本人点赞源”后可立即同步，也可单独开启自动刷新。
+
+删除小红书贴文或图片组只处理图库中的内容，不操作原帖点赞。增量扫描、完整扫描、手工导入和媒体补抓均复用内容垃圾桶、图片组删除标记和 Immich 回收站记录，避免自动补回已删项目。手动恢复后，相应内容可以重新同步。被删笔记仍可用来定位点赞列表。每个来源仅保留最近一次可靠扫描的前部锚点，更新时会清除旧锚点及窗口外已删除、无文件引用的下载明细。扫描中断或手工导入不会推进这个窗口。
 
 小红书不继承站点代理、系统环境代理或 B 站刷新周期。基础周期至少 23 分钟，每次任务完成后重新抽取提前或延后 1–22 分钟的偏移。首次拉取条数始终可修改；变更后下次同步按新上限重新扫描，跳过旧锚点并复用已下载文件。首次读取达到条数上限时记为部分扫描；页面完整性可靠时会保存本轮前部笔记为锚点，已确认排序稳定的来源下轮即可使用锚点早停，不要求先读完整个点赞列表。定期完整核对从首次限量基线或最近一次完整扫描起算，普通增量命中不会推迟核对。旧版已标记首次完成但没有检查点的来源，会在下次同步按首次条数重建锚点。首次限量扫描和正常锚点早停均不据此判断旧点赞已取消。增量扫描翻过 2 倍首次拉取条数（设为“不限”时按 1000 条计）仍未命中任何锚点时按止损结束，本轮前部笔记提交为新锚点，下一轮即可恢复早停；止损轮不算完整快照，同样不取消旧点赞。扑空轮在读过的笔记中发现与锚点同作者且标题吻合的笔记（疑似作者删旧发新、更换了笔记 ID）时视同触底：超过首次拉取条数后即提前结束并按本轮前部刷新锚点；标题比对仅作止损信号，不参与锚点 ID 命中判定。仅可信自然末页会更新取消点赞状态，保留本地归档和收藏。还可使用“忽略锚点完整扫描”进行核对。
 

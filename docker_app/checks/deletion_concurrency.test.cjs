@@ -58,7 +58,6 @@ test('deleting an expanded random cover holds four photos in front and uses only
   };
   const host = {dataset:{motionFolder:'album'}, querySelector: selector => selector === '.photo-collage' ? collage : null};
   state.api = () => new Promise(() => {});
-  state.askTrashFolder('album');
   await state.trashFolderCard('album', item, host);
   const held = state.galleryCoverData(item, collage);
   assert.equal(held.hold, true);
@@ -69,10 +68,10 @@ test('deleting an expanded random cover holds four photos in front and uses only
   item.random_cover = photos[0];
   state.mountTrashFace(face, state.stagedTrash.get('album'), item);
   assert.deepEqual(layers.map(node => node.style.backgroundImage), ['url("decoded-c")']);
-  assert.equal(state.showCardTrashConfirm('album'), true);
+  assert.equal(state.pendingTrashFolder, null);
   state.expireTrashCard(state.stagedTrash.get('album'));
   assert.equal(state.galleryCoverData(item, collage).tiles.length, 0);
-  assert.equal(state.showCardTrashConfirm('album'), false);
+  assert.equal(state.stagedTrash.get('album').expired, true);
 });
 
 test('whole cards retain their positions, deadline ends undo and only a receipt changes the status', async () => {
@@ -93,7 +92,6 @@ test('whole cards retain their positions, deadline ends undo and only a receipt 
     return {queued: true, state: 'queued', job_id: writes.length, undo_remaining_ms: 10000};
   };
   for (const item of items.slice(0, 2)) {
-    state.askTrashFolder(item.folder_name);
     await state.trashFolderCard(item.folder_name, item);
   }
   assert.equal(state.gallery.items, items);
@@ -274,52 +272,57 @@ test('linked pair deletion updates only the affected folder cover and count', as
 const pairKeys = state => Array.from(state.detail.pairs, pair => pair.pair_index);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-test('detail confirmation binding enables idle pairs and disables only their pending deletion', async () => {
-  // Keep Alpine's evaluator and boolean-attribute handling intact; only DOM
-  // attribute storage is stubbed so this regression needs no browser process.
-  class Element {
-    constructor() { this.attributes = new Map(); this.tagName = 'BUTTON'; }
-    getAttribute(name) { return this.attributes.get(name) ?? null; }
-    setAttribute(name, value) { this.attributes.set(name, String(value)); }
-    removeAttribute(name) { this.attributes.delete(name); }
-    hasAttribute(name) { return this.attributes.has(name); }
-  }
-  let initializing = true;
-  const context = vm.createContext({
-    window: { Element }, Element,
-    document: { createElement: () => new Element() },
-    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
-    // Skip automatic document startup, then preserve reactive effect scheduling.
-    queueMicrotask(callback) { if (!initializing) queueMicrotask(callback); },
-    setTimeout, clearTimeout, console,
-  });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/static/vendor/alpinejs.min.js'), 'utf8'), context);
-  initializing = false;
-  const Alpine = context.window.Alpine;
-  const { state } = setup();
-  const scope = Alpine.reactive({ ...state, pair: state.detail.pairs[0] });
-  const html = fs.readFileSync(path.join(__dirname, '../app/templates/index.html'), 'utf8');
-  const markup = html.match(/<button\b[^>]*@click="confirmDeletePair\([^\"]*\)"[^>]*>/)?.[0];
-  const expression = markup?.match(/:disabled="([^\"]+)"/)?.[1];
-  assert.ok(expression, 'detail confirmation must expose its disabled binding');
-  const button = new Element();
-  Alpine.addScopeToNode(button, scope);
-  const dispose = Alpine.bind(button, { ':disabled': expression });
-  try {
-    assert.equal(button.hasAttribute('disabled'), false, 'idle confirmation is clickable');
-    const key = scope.pairDeleteKey('post', 1);
-    scope.pairDeletingKeys[key] = true;
-    await tick();
-    assert.equal(button.hasAttribute('disabled'), true, 'matching deletion blocks repeated clicks');
-    delete scope.pairDeletingKeys[key];
-    await tick();
-    assert.equal(button.hasAttribute('disabled'), false, 'cleared deletion enables confirmation again');
-    scope.pairDeletingKeys[scope.pairDeleteKey('post', 2)] = true;
-    await tick();
-    assert.equal(button.hasAttribute('disabled'), false, 'another pair can be confirmed independently');
-  } finally {
-    dispose();
-  }
+test('detail cards flip with a five-second window, independent undo and no reflow', async () => {
+  const {state, timers} = setup();
+  const [first, second] = state.detail.pairs;
+  const writes = [];
+  state.api = async (url, options) => {
+    if (url.endsWith('/deletions/status')) {
+      return {pending: [], jobs: [{job_id: 2, state: 'success', ok: true}]};
+    }
+    writes.push([url, JSON.parse(options.body)]);
+    if (url.endsWith('/undo')) return {state: 'cancelled', job_id: 1};
+    return {queued: true, state: 'queued', job_id: writes.length, undo_remaining_ms: 5000};
+  };
+  const a = state.trashDetailPair(first);
+  const b = state.trashDetailPair(second);
+  await state.trashDetailPair(first);
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(([, body]) => body.undoable));
+  assert.equal(state.deletePairConfirmKey, null);
+  assert.deepEqual(pairKeys(state), [1, 2, 3]);
+  assert.deepEqual(Array.from(state.buildDetailViewerSequence(), entry => entry.pair.pair_index), [3]);
+  const card = state.stagedPairTrash.get('post::2');
+  assert.equal(card.deadline - card.delivery.created, 5000);
+  await state.undoCardTrash('post', 1);
+  await a;
+  assert.equal(writes[2][1].pair_index, 1);
+  assert.equal(writes[2][1].request_id, writes[0][1].request_id);
+  assert.equal(state.stagedPairTrash.has('post::1'), false);
+  assert.equal(state.detail.pairs[0], first);
+  timers.get(card.timer)();
+  assert.equal(card.expired, true);
+  assert.equal(card.done, false);
+  await state.pollDeletions();
+  await b;
+  assert.equal(card.done, true);
+  assert.deepEqual(pairKeys(state), [1, 2, 3]);
+  assert.equal(state.detail.folder.image_count, 2);
+  assert.deepEqual(Array.from(state.cachedDetail('post').pairs, p => p.pair_index), [1, 3]);
+  assert.deepEqual(Array.from(state.buildDetailViewerSequence(), entry => entry.pair.pair_index), [1, 3]);
+  state.releaseFinishedPairCards();
+  assert.equal(state.stagedPairTrash.size, 0);
+});
+
+test('a rejected card request leaves the original group and cached count untouched', async () => {
+  const {state} = setup();
+  const first = state.detail.pairs[0];
+  state.api = async () => { throw new Error('cancelled'); };
+  await state.trashDetailPair(first);
+  assert.equal(state.stagedPairTrash.size, 0);
+  assert.equal(state.detail.pairs[0], first);
+  assert.equal(state.cachedDetail('post').folder.image_count, 3);
+  assert.deepEqual(liveKeys(state), ['post::1', 'post::2', 'post::3']);
 });
 
 test('rapid pair deletes send both clicks immediately and roll back only the failed image', async () => {

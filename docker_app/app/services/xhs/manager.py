@@ -18,7 +18,7 @@ from app.services.livephoto import LivePhotoError
 from app.services.xhs.archive import _digest, _regular, _shared_file
 from app.services.xhs.covers import cover_folder
 from app.services.xhs.models import XhsAsset, XhsNote, XhsValidationError, fields
-from app.services.xhs.sync import XhsConflict, XhsSyncService, update_note_web_url
+from app.services.xhs.sync import XhsConflict, XhsSyncService, excluded_asset, gallery_exclusions, update_note_web_url
 from app.services.xhs.worker_client import WorkerError, XhsWorkerClient
 
 
@@ -274,7 +274,7 @@ class XhsManager:
         with self.db.connect() as conn:
             conn.execute("""update task_runs set status='failed',message='应用重启，作者校验已中断，可重试',finished_at=?
                 where task_type='xhs-authors' and status in ('queued','running','paused')""", (now_iso(),))
-            conn.execute("""update task_runs set status='failed',message='本地已删除，原帖取消点赞因重启中断',finished_at=?
+            conn.execute("""update task_runs set status='cancelled',message='已保留小红书原帖点赞',finished_at=?
                 where task_type='xhs-unlike' and status in ('queued','running')""", (now_iso(),))
             interrupted = conn.execute("select * from xhs_jobs where state in ('queued','running')").fetchall()
             for job in interrupted:
@@ -359,6 +359,9 @@ class XhsManager:
                     with self.db.connect() as conn:
                         wanted = {row[0] for row in conn.execute('''select l.note_id from xhs_like_state l
                             join xhs_note_downloads d on d.post_id=l.site_post_id where l.source_id=? and d.status not in ('ready','blocked') ''', (source['source_id'],))}
+                        if wanted:
+                            excluded = gallery_exclusions(conn, source['source_id'])
+                            wanted = {key for key in wanted if excluded.get(key, ()) is not None}
                     pages = self.worker.pages(session_id, cooperate) if wanted else ()
                     for index, page in enumerate(pages):
                         wanted.difference_update(note.note_id for note in page.notes)
@@ -477,9 +480,16 @@ class XhsManager:
                     conn.execute('update xhs_like_state set note_type=?,author_id=?,author_name=? where site_post_id=?',
                                  (post['note_type'], post['author_id'], post['author_name'], post['id']))
                 with self.storage.download_guard(f"xhs_{source['source_id']}_{post['note_id']}"):
+                    # Resolve may have overlapped a gallery deletion. Read again
+                    # inside the same folder guard used by the deletion queue.
+                    with self.db.read_connect() as conn:
+                        deleted = gallery_exclusions(conn, source['source_id'], post['note_id']).get(post['note_id'], set())
+                    if deleted is None:
+                        stats['blocked'] += 1
+                        continue
                     expected_keys = set()
                     live_errors = []
-                    deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+                    deleted.update(self.db.list_deleted_pair_indices(dynamic_id, dynamic_id))
                     post['_changed'] = set()
                     post['_motion'] = {a.ordinal for a in assets if a.kind == 'livephoto'}
                     post['_videos'] = {a.ordinal for a in assets if a.kind == 'video'}
@@ -531,10 +541,10 @@ class XhsManager:
                         stats['downloaded'] += 1
                     with self.db.connect() as conn:
                         for old in previous_assets.values():
-                            if old['url'] not in expected_keys:
+                            if old['url'] not in expected_keys and int(old['url'].split(':')[-2]) + 1 not in deleted:
                                 conn.execute('delete from site_assets where id=?', (old['id'],))
                     self.db.update_site_post_counts(post['id'])
-                    folder = self._archive(source, post)
+                    folder = self._archive(source, post, deleted=deleted)
                 self._note_result(post['id'], 'partial' if live_errors else 'ready',
                                   live_errors[0] if live_errors else None)
                 if live_errors:
@@ -563,6 +573,7 @@ class XhsManager:
 
     def _pending_posts(self, source_id, last_id, *, scan_id=None, batch_size=100):
         after = 0
+        excluded = None
         while after < last_id:
             with self.db.connect() as conn:
                 page = [dict(row) for row in conn.execute(f'''select p.*,l.note_id,l.note_type,l.author_id,l.author_name,
@@ -570,11 +581,13 @@ class XhsManager:
                     join site_posts p on p.id=d.post_id join xhs_like_state l on l.site_post_id=p.id
                     where p.source_id=? and {_PENDING_SQL} and p.id>? and p.id<=?
                     order by p.id limit ?''', (source_id, scan_id, scan_id, after, last_id, batch_size))]
+                if page and excluded is None:
+                    excluded = gallery_exclusions(conn, source_id)
             if not page:
                 return
             after = int(page[-1]['id'])
             # No DB lock/cursor remains open while resolving or downloading.
-            yield from page
+            yield from (post for post in page if excluded.get(post["note_id"], ()) is not None)
 
     def _note_result(self, post_id, status, error=None):
         with self.db.connect() as conn:
@@ -676,14 +689,15 @@ class XhsManager:
         finally:
             part.unlink(missing_ok=True)
 
-    def _archive(self, source, post):
+    def _archive(self, source, post, *, deleted=None):
         folder_name = f"xhs_{source['source_id']}_{post['note_id']}"
         self.storage.prepare_folder(folder_name, f"xhs-{source['source_id']}", post.get('pub_date'))
         image_folder, video_folder = self.storage.image_folder(folder_name), self.storage.livephoto_folder(folder_name)
         expected_paths = set()
         changed_paths = set(post.get('_changed', ()))
         dynamic_id = f"site:{source['source_id']}:{post['id']}"
-        deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
+        if deleted is None:
+            deleted = self.db.list_deleted_pair_indices(dynamic_id, dynamic_id)
         indexed = {a['rel_path'] for a in self.db.list_assets_for_folder(folder_name)}
         stored = self.db.list_site_assets(post['id'])
         videos = {int(a['url'].split(':')[-2]) for a in stored if a['media_type'] == 'video'}
@@ -700,6 +714,9 @@ class XhsManager:
                 continue
             ordinal = int(asset['url'].split(':')[-2]) + 1
             if ordinal in deleted:
+                # A linked recycle entry still owns its original until Immich
+                # removes or restores it. Do not let sibling repair unlink it.
+                expected_paths.add(path)
                 continue
             parent = image_folder if asset['media_type'] == 'image' else video_folder
             if asset['media_type'] == 'image' and post['note_type'] == 'video' and ordinal - 1 in videos:
@@ -737,7 +754,7 @@ class XhsManager:
             for old in directory.iterdir():
                 if (old.is_file() and not old.is_symlink() and old not in expected_paths
                         and re.fullmatch(r'\d{3}__(?:\d{3}-(?:image|video|livephoto)\.\w+|video-cover\.jpg)', old.name)
-                        and self.storage.relative_to_storage(old) in indexed):
+                        and int(old.name[:3]) not in deleted and self.storage.relative_to_storage(old) in indexed):
                     old.unlink()
         published = parse_date(post['pub_date'])
         pub_ts = int(datetime.combine(published, datetime.min.time(), TIMEZONE).timestamp()) if published else 0
@@ -749,44 +766,6 @@ class XhsManager:
                                             'media_variant': 'visible_web_media'})
         self.indexer.livephotos.normalize_download(folder_name, changed_paths)
         return folder_name
-
-    def unlike_target(self, folder_name):
-        match = re.fullmatch(r'xhs_([0-9]+)_([A-Za-z0-9_-]+)', folder_name)
-        if not match:
-            return None
-        source_id, note_id = int(match[1]), match[2]
-        with self.db.connect() as conn:
-            row = conn.execute('select 1 from xhs_like_state where source_id=? and note_id=?',
-                               (source_id, note_id)).fetchone()
-        return (source_id, note_id) if row else None
-
-    def unlike_note(self, source_id, note_id, task_id):
-        details = {'source_id': source_id, 'note_id': note_id, 'local_deleted': True}
-        try:
-            with XhsSyncService(self.db)._source_lock(source_id):
-                source = XhsSyncService(self.db).get_source(source_id)
-                if not self.ready(source_id):
-                    raise WorkerError('LOGIN_REQUIRED')
-                with self.worker.session(source['owner_key'], [note_id]) as session_id:
-                    found = False
-                    for index, page in enumerate(self.worker.pages(session_id)):
-                        if any(note.note_id == note_id for note in page.notes):
-                            found = True
-                            break
-                        if page.end_of_feed or index >= 99:
-                            break
-                    if not found:
-                        raise WorkerError('NOTE_NOT_OBSERVED')
-                    result = self.worker.request('POST', f'/sessions/{session_id}/unlike', {'note_id': note_id})
-                    if result.get('note_id') != note_id or result.get('unliked') is not True:
-                        raise WorkerError('UNLIKE_UNCONFIRMED')
-                with self.db.connect() as conn:
-                    conn.execute('update xhs_like_state set is_currently_liked=0 where source_id=? and note_id=?',
-                                 (source_id, note_id))
-            self.db.finish_task_run(task_id, 'success', '本地已删除，原帖已取消点赞', details)
-        except Exception as exc:
-            details['error_category'] = exc.category if isinstance(exc, WorkerError) else 'UNLIKE_UNCONFIRMED'
-            self.db.finish_task_run(task_id, 'failed', '本地已删除，原帖取消点赞未完成', details)
 
     def release_note(self, source_id, note_id):
         with self.db.connect() as conn:
@@ -800,14 +779,12 @@ class XhsManager:
     def validate_archive(self, source_id, cooperate=None):
         XhsSyncService(self.db).get_source(source_id)
         with self.db.connect() as conn:
+            excluded = gallery_exclusions(conn, source_id)
             assets = [dict(row) for row in conn.execute('''select a.*,d.sha256,l.note_id from site_assets a
                 join site_posts p on p.id=a.post_id left join xhs_asset_details d on d.asset_id=a.id
                 join xhs_like_state l on l.site_post_id=p.id
-                where p.source_id=? and a.status='ready'
-                and not exists (select 1 from trash_items t where t.folder_name='xhs_'||l.source_id||'_'||l.note_id
-                    and t.restored_at is null)
-                and not exists (select 1 from deleted_pair_marks m where m.folder_name='xhs_'||l.source_id||'_'||l.note_id
-                    and m.pair_index=cast(substr(a.filename,1,3) as integer)+1)''', (source_id,))]
+                where p.source_id=? and a.status='ready' ''', (source_id,))
+                if not excluded_asset(excluded, row['note_id'], row['url'])]
         failed = 0
         for asset in assets:
             if cooperate:

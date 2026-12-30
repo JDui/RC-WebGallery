@@ -80,8 +80,7 @@ class DataUpgradeMiddleware:
             await response(scope, receive, send)
             return
         try:
-            # Includes streamed bodies and response background tasks, not just
-            # response headers: unlike-note workers must finish before migrating.
+            # Keep maintenance out until streams and response background tasks finish.
             await self.app(scope, receive, send)
         finally:
             self.upgrade.leave()

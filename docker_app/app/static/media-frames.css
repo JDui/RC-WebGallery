@@ -75,11 +75,23 @@
     font-size: .78rem;
 }
 .shell .workspace .gallery-item-card.no-cover .photo-collage { background: var(--rc-field); }
+/* Auto-skipping a rotated card can report zero intersection for every
+   image before the front has finished turning. Keep just this card painted. */
+.recent-update-grid.large-update .recent-update-card.deleted-placeholder-card:not(:has(.card-undo.undo-expired)) {
+    content-visibility: visible;
+}
+.detail-card.deleted-placeholder-card > .detail-thumb,
 .gallery-item-card.deleted-placeholder-card .gallery-card-content,
 .recent-update-card.deleted-placeholder-card > :is(.photo-visual, .photo-meta) { visibility: hidden; }
-.photo-card .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
+:is(.photo-card, .detail-card) .deleted-placeholder-content { position: absolute; inset: 0; align-content: center; }
 /* Keep the original content in the layout, including long titles and the
    visible row's tallest card. The undo control owns the only live hit area. */
+.detail-shell .detail-card.deleted-placeholder-card {
+    --mat: 4px;
+    --frame-radius: var(--radius-card);
+    container-type: inline-size;
+}
+.detail-shell .detail-card.deleted-placeholder-card,
 .shell .workspace .photo-card.deleted-placeholder-card:has(.card-undo) {
     position: relative;
     animation: none;
@@ -93,7 +105,7 @@
     box-shadow: var(--rc-soft);
     transform: none;
 }
-.photo-card .card-undo {
+:is(.photo-card, .detail-card) .card-undo {
     inset: var(--mat);
     min-height: 0;
     height: auto;
@@ -118,7 +130,7 @@
     55% { opacity: .23; filter: blur(11px); }
     100% { opacity: 0; filter: blur(22px); }
 }
-.photo-card .card-undo.undo-expired { color: var(--rc-dim); }
+:is(.photo-card, .detail-card) .card-undo.undo-expired { color: var(--rc-dim); }
 .undo-expired > .card-undo-cover { display: none; }
 .card-trash-status {
     display: grid;
@@ -141,13 +153,13 @@
 .card-undo.undo-expired > :is(.nav-icon, .card-trash-status) {
     transform: translateY(calc((var(--undo-height, 32px) + 10px) / 2));
 }
-.photo-card .card-undo > .nav-icon {
+:is(.photo-card, .detail-card) .card-undo > .nav-icon {
     width: 22px;
     height: 22px;
     color: currentColor;
 }
-.photo-card .undo-expired > .nav-icon { color: color-mix(in srgb, var(--rc-dim) 66%, transparent); }
-.shell .workspace .card-undo .undo-card-trash {
+:is(.photo-card, .detail-card) .undo-expired > .nav-icon { color: color-mix(in srgb, var(--rc-dim) 66%, transparent); }
+:is(.shell .workspace, .detail-shell) .card-undo .undo-card-trash {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -159,14 +171,26 @@
     background: var(--rc-surface);
     transition: opacity 160ms ease, visibility 0s linear 160ms;
 }
-.shell .workspace .card-undo.undo-expired .undo-card-trash {
+:is(.shell .workspace, .detail-shell) .card-undo.undo-expired .undo-card-trash {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
 }
 .card-undo .undo-card-trash .nav-icon { width: 15px; height: 15px; }
 @media (max-width: 760px), (any-pointer: coarse) {
-    .photo-card .card-undo { --undo-height: 44px; }
+    :is(.photo-card, .detail-card) .card-undo { --undo-height: 44px; }
+}
+@container (max-width: 138px) {
+    .detail-card .card-undo { gap: 2px; font-size: .8rem; }
+    .detail-card .card-undo > .nav-icon { display: none; }
+    .detail-shell .detail-card .card-undo .undo-card-trash { margin: 0; padding: 0 6px; }
+    .detail-card .card-undo.undo-expired > .card-trash-status { transform: translateY(calc(var(--undo-height, 32px) / 2 + 1px)); }
+}
+@container (max-width: 85px) {
+    .detail-card .card-undo:not(.undo-expired) .card-trash-status,
+    .detail-card .card-undo .undo-card-trash .nav-icon { display: none; }
+    .detail-card .card-undo.undo-expired > .card-trash-status { transform: none; }
+    .detail-card .card-undo.undo-expired > .undo-card-trash { display: none; }
 }
 html[data-performance-mode="low"] .card-undo-cover {
     animation-name: card-cover-fade;
@@ -175,7 +199,7 @@ html[data-performance-mode="low"] .card-undo-cover {
 @keyframes card-cover-fade { from { opacity: .35; } to { opacity: 0; } }
 @media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce), (forced-colors: active) {
     .card-undo-cover { animation: none; filter: blur(8px); opacity: .24; }
-    .shell .workspace .card-undo, .shell .workspace .card-undo * { transition: none; }
+    :is(.shell .workspace, .detail-shell) .card-undo, :is(.shell .workspace, .detail-shell) .card-undo * { transition: none; }
 }
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
     .card-undo-cover { display: none; }

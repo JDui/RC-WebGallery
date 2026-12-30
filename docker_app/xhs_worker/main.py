@@ -98,9 +98,6 @@ def create_app(runtime=None, token: str | None = None):
             return await perform(app.state.runtime.session_close, session_id)
         if action == 'cancel':
             return await perform(app.state.runtime.cancel, session_id)
-        if action == 'unlike':
-            payload = await request.json()
-            return await perform(app.state.runtime.unlike, session_id, identifier(payload.get('note_id')))
         if action == 'resolve':
             payload = await request.json()
             return await perform(app.state.runtime.resolve, session_id, identifier(payload.get('note_id')),

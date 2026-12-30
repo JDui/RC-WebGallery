@@ -1,34 +1,29 @@
 {% macro card_trash_actions() -%}
 <div class="card-trash-zone" @click.stop>
-    <template x-if="(!compactViewport || isStandaloneVideoFolder(item)) && !showCardTrashConfirm(item.folder_name)">
-        <button type="button" class="mini-trash-button" @click="askTrashFolder(item.folder_name)" :aria-label="folderTrashLabel(item)" :title="folderTrashLabel(item)">
+    <template x-if="!compactViewport || isStandaloneVideoFolder(item)">
+        <button type="button" class="mini-trash-button" @click="trashFolderCard(item.folder_name, item, $el.closest('.photo-card'))" :aria-label="folderTrashLabel(item)" :title="folderTrashLabel(item)">
             <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
         </button>
     </template>
-    <template x-if="showCardTrashConfirm(item.folder_name)">
-        <div class="media-mini-confirm">
-            <button type="button" class="mini-confirm-button danger" @click="trashFolderCard(item.folder_name, item, $el.closest('.photo-card'))" :aria-label="folderTrashLabel(item, true)" :title="folderTrashLabel(item, true)">确认</button>
-            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelTrashCurrentFolder()" aria-label="取消删除" title="取消删除">取消</button>
-            <span class="media-delete-summary" x-text="item.folder_name?.startsWith('xhs_') ? '删除并撤赞' : cardUsesImmichTrash(item) ? '移入回收站' : '移入垃圾桶'"></span>
-        </div>
-    </template>
 </div>
 {%- endmacro %}
-{% macro card_undo() -%}
-<template x-if="stagedTrash.has(item.folder_name)">
+{% macro card_undo(pair_card=false) -%}
+{% set cards = 'stagedPairTrash' if pair_card else 'stagedTrash' -%}
+{% set key = 'detailPairKey(pair)' if pair_card else 'item.folder_name' -%}
+<template x-if="{{ cards }}.has({{ key }})">
     <div class="deleted-placeholder-content card-undo" @click.stop
-        x-data="{ trashCard: stagedTrash.get(item.folder_name) }"
+        x-data="{ trashCard: {{ cards }}.get({{ key }}) }"
         :data-trash-token="trashCard.delivery.token"
         :class="{ 'undo-expired': trashCard.expired, 'delete-complete': trashCard.done }"
-        x-init="mountTrashFace($el, trashCard, item)">
+        x-init="mountTrashFace($el, trashCard, {{ 'pair' if pair_card else 'item' }})">
         <div class="card-undo-cover" aria-hidden="true" x-effect="if (trashCard.expired) $el.replaceChildren()"></div>
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
         <strong class="card-trash-status" role="status" aria-live="polite" aria-atomic="true">
             <b :aria-hidden="trashCard.done">删除中</b>
             <b :aria-hidden="!trashCard.done">已删除</b>
         </strong>
-        <button type="button" class="secondary-button undo-card-trash" @click.stop="undoCardTrash(item.folder_name)"
-            :aria-label="'撤销删除 ' + (item.title || item.folder_name)" :disabled="trashCard.expired || trashCard.undoing">
+        <button type="button" class="secondary-button undo-card-trash" @click.stop="undoCardTrash(trashCard.delivery.folder, trashCard.delivery.pair)"
+            :aria-label="{% if pair_card %}'撤销删除第 ' + pair.pair_index + ' 组图片'{% else %}'撤销删除 ' + (item.title || item.folder_name){% endif %}" :disabled="trashCard.expired || trashCard.undoing">
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
             撤销
         </button>
@@ -1328,7 +1323,7 @@
                             </select>
                         </div>
                         <div class="immich-link-settings" x-show="immichCache.enabled" x-cloak>
-                            <h4 class="heading-with-help">双向回收站<button type="button" class="help-button" aria-label="双向回收站联动说明" data-tooltip="默认复用主密钥，需要 asset.read 和 asset.delete 权限。也可在高级设置中单独填写回收站密钥。只同步已核实的媒体，按 Immich 设置保留。仅从 ZZS 主动删除小红书整帖时取消点赞。Immich 清空可写外部库的回收站会删除原文件，只读挂载可能重新收录。关闭联动前需处理完回收站内的项目。">?</button></h4>
+                            <h4 class="heading-with-help">双向回收站<button type="button" class="help-button" aria-label="双向回收站联动说明" data-tooltip="默认复用主密钥，需要 asset.read 和 asset.delete 权限。也可在高级设置中单独填写回收站密钥。只同步已核实的媒体，按 Immich 设置保留。删除小红书内容会保留原帖点赞，同步时跳过已删除的内容。Immich 清空可写外部库的回收站会删除原文件，只读挂载可能重新收录。关闭联动前需处理完回收站内的项目。">?</button></h4>
                             <label class="toggle-row" x-show="!immichCache.linked"><input type="checkbox" x-model="immichLinkConfirmed" :disabled="!!immichTaskMessage()"> 我确认两端同步删除和恢复</label>
                             <div class="immich-results" aria-live="polite">
                                 <p x-show="immichCache.linked" x-text="`已联动 · 保留 ${immichCache.days || '—'} 天 · 回收站 ${immichCache.trash_count || 0} 组`"></p>
@@ -2198,15 +2193,15 @@
                         </div>
                         <div class="detail-trash-slot" :title="folderTrashLabel(detail.folder)">
                             <template x-if="pendingTrashFolder !== detail.folder?.folder_name">
-                                <button type="button" class="secondary-button danger-button detail-trash-button" data-testid="detail-compact-delete" @click="askTrashCurrentFolder()" :aria-label="folderTrashLabel(detail.folder)" :data-tooltip="folderTrashLabel(detail.folder)">
+                                <button type="button" class="secondary-button danger-button detail-trash-button" data-testid="detail-compact-delete" @click="requestFolderTrash(detail.folder)" :disabled="!!deletedFolders[detail.folder?.folder_name]" :aria-label="folderTrashLabel(detail.folder)" :data-tooltip="folderTrashLabel(detail.folder)">
                                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
-                                    <span x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : cardUsesImmichTrash(detail.folder) ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
+                                    <span x-text="cardUsesImmichTrash(detail.folder) ? '移入 Immich 回收站' : '移入垃圾桶'"></span>
                                 </button>
                             </template>
                             <template x-if="pendingTrashFolder === detail.folder?.folder_name">
                                 <div class="detail-trash-confirm detail-compact-delete-confirm">
                                     <button type="button" class="primary-button danger-confirm confirm-anchor detail-compact-confirm" @click="trashCurrentFolder()" :aria-label="folderTrashLabel(detail.folder, true)" :data-tooltip="folderTrashLabel(detail.folder, true)">
-                                        确认<span x-text="detail.folder?.folder_name?.startsWith('xhs_') ? '删除并取消点赞' : cardUsesImmichTrash(detail.folder) ? '移入回收站' : '移除整组并阻止重采'"></span>
+                                        确认<span x-text="cardUsesImmichTrash(detail.folder) ? '移入回收站' : '移除整组并阻止重采'"></span>
                                     </button>
                                 </div>
                             </template>
@@ -2238,17 +2233,18 @@
                             @animationend.self="pair.__appearing = false"
                             data-testid="detail-card"
                             :data-detail-key="detailPairKey(pair)"
-                            :data-media-menu-folder="pair.placeholder ? null : detail.folder?.folder_name"
+                            :data-media-menu-folder="pair.placeholder || stagedPairTrash.has(detailPairKey(pair)) ? null : detail.folder?.folder_name"
                             :data-media-menu-pair="pair.pair_index"
-                            :class="{ live: pair.livephoto, placeholder: pair.placeholder, 'is-appearing': pair.__appearing, 'small-quality': !pair.promote_preview, 'thumb-quality': pair.promote_preview }"
-                            @click="pair.placeholder ? null : openPair(pair.pair_index)"
-                            @pointermove="pair.livephoto ? startHoverPreview($event) : null"
-                            @mouseleave="pair.livephoto ? stopHoverPreview($event) : null"
-                            @touchstart.passive="pair.livephoto ? scheduleHoverPreview($event) : null"
-                            @touchend="pair.livephoto ? cancelScheduledHoverPreview($event) : null"
-                            @touchcancel="pair.livephoto ? cancelScheduledHoverPreview($event) : null"
+                            :class="{ live: pair.livephoto, 'deleted-placeholder-card': stagedPairTrash.has(detailPairKey(pair)), placeholder: pair.placeholder, 'is-appearing': pair.__appearing, 'small-quality': !pair.promote_preview, 'thumb-quality': pair.promote_preview }"
+                            @click="pair.placeholder || stagedPairTrash.has(detailPairKey(pair)) ? null : openPair(pair.pair_index)"
+                            @pointermove="pair.livephoto && !stagedPairTrash.has(detailPairKey(pair)) ? startHoverPreview($event) : null"
+                            @mouseleave="pair.livephoto && !stagedPairTrash.has(detailPairKey(pair)) ? stopHoverPreview($event) : null"
+                            @touchstart.passive="pair.livephoto && !stagedPairTrash.has(detailPairKey(pair)) ? scheduleHoverPreview($event) : null"
+                            @touchend="pair.livephoto && !stagedPairTrash.has(detailPairKey(pair)) ? cancelScheduledHoverPreview($event) : null"
+                            @touchcancel="pair.livephoto && !stagedPairTrash.has(detailPairKey(pair)) ? cancelScheduledHoverPreview($event) : null"
                         >
-                            <div class="detail-thumb">
+                            {{ card_undo(true) }}
+                            <div class="detail-thumb" :inert="stagedPairTrash.has(detailPairKey(pair))">
                                 <button type="button" class="card-open-button" :disabled="!!pair.placeholder" :aria-label="`查看第 ${pair.pair_index} 组${pair.livephoto ? '实况照片' : '图片'}`" @click.stop="openPair(pair.pair_index)"></button>
                                 <template x-if="!pair.placeholder">
                                     <img class="hover-preview-image detail-preview-image" decoding="async" loading="lazy" :data-thumbhash="pair.image?.thumbhash || pair.livephoto?.thumbhash || null" x-progressive-src="detailPairPreviewUrl(pair)" :alt="`第 ${pair.pair_index} 组`">
@@ -2270,16 +2266,11 @@
                                     {{ live_photo_marker() }}
                                 </template>
                                 <div class="card-trash-zone detail-card-trash" @click.stop>
-                                    <template x-if="!pair.placeholder && !compactViewport && !pairDeletePending(detail.folder?.folder_name, pair.pair_index)">
-                                        <button class="mini-trash-button" @click="askDeletePair(detail.folder?.folder_name, pair.pair_index)" :aria-label="(immichCache.linked && !detail.folder?.waiting) ? `第 ${pair.pair_index} 组移入回收站` : `永久删除第 ${pair.pair_index} 组图片`">
+                                    <template x-if="!pair.placeholder && !compactViewport">
+                                        <button type="button" class="mini-trash-button" @click="trashDetailPair(pair, $el.closest('.detail-card'))"
+                                            :aria-label="cardUsesImmichTrash(detail.folder) ? '第 ' + pair.pair_index + ' 组移入回收站' : '删除第 ' + pair.pair_index + ' 组图片'">
                                             <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
                                         </button>
-                                    </template>
-                                    <template x-if="pairDeletePending(detail.folder?.folder_name, pair.pair_index)">
-                                        <div class="media-mini-confirm">
-                                            <button type="button" class="mini-confirm-button danger" :aria-label="cardUsesImmichTrash(detail.folder) ? `确认第 ${pair.pair_index} 组移入回收站` : `确认永久删除第 ${pair.pair_index} 组图片`" :disabled="!!pairDeletingKeys[pairDeleteKey(detail.folder?.folder_name, pair.pair_index)]" @click="confirmDeletePair(detail.folder?.folder_name, pair.pair_index)">确认</button>
-                                            <button type="button" class="mini-trash-button cancel-card-trash" @click="cancelDeleteViewerPair()" aria-label="取消删除">取消</button>
-                                        </div>
                                     </template>
                                 </div>
                             </div>
@@ -2314,7 +2305,7 @@
                         </div>
                         <div class="video-delete-slot">
                             <template x-if="pendingTrashFolder !== videoNote.folder?.folder_name">
-                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="askTrashFolder(videoNote.folder?.folder_name)" :disabled="!videoNote.folder || videoNote.loading || videoFeed.busy || videoFeedAnimating" :aria-label="folderTrashLabel(videoNote.folder)" :title="folderTrashLabel(videoNote.folder)">
+                                <button type="button" class="secondary-button danger-button" data-testid="video-delete" @click="requestFolderTrash(videoNote.folder)" :disabled="!videoNote.folder || videoNote.loading || videoFeed.busy || videoFeedAnimating" :aria-label="folderTrashLabel(videoNote.folder)" :title="folderTrashLabel(videoNote.folder)">
                                     <svg class="trash-icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
                                 </button>
                             </template>

@@ -802,7 +802,7 @@ class BrowserRuntime:
                 raise BrowserFault('NOTE_NOT_OBSERVED')
             if note_id not in self.note_links and saved_url:
                 # Fresh list links take priority. Never navigate to an arbitrary
-                # stored URL, or make a saved link available for unlike actions.
+                # stored URL without validating the note identity.
                 try:
                     saved_url = note_url(saved_url, note_id)
                 except ValueError:
@@ -941,60 +941,6 @@ class BrowserRuntime:
                 self.detail_payload.clear()
                 detail.remove_listener('response', capture_player)
                 await detail.close()
-
-    async def unlike(self, session_id, note_id):
-        async with self.lock:
-            self._require_session(session_id)
-            note_id = identifier(note_id)
-            if note_id not in self.seen or note_id not in self.note_links:
-                raise BrowserFault('NOTE_NOT_OBSERVED')
-            page = await self.context.new_page()
-            try:
-                await page.goto(self.note_links[note_id], wait_until='domcontentloaded')
-                await asyncio.sleep(human_interval())
-                selector = '.interact-container .like-wrapper, .engage-bar .like-wrapper, button[aria-label="取消点赞"], button[aria-label="点赞"]'
-                async def state():
-                    return await page.evaluate('''({id, selector}) => {
-                        const map = window.__INITIAL_STATE__?.note?.noteDetailMap || window.__INITIAL_STATE__?.note?.note_detail_map || {};
-                        const note = Object.values(map).map(entry => entry?.note || entry?.note_card || entry?.noteCard)
-                            .find(note => note && String(note.noteId || note.note_id || note.id) === id);
-                        if (!note) return null;
-                        const buttons = Array.from(document.querySelectorAll(selector)).filter(node => node.getClientRects().length);
-                        if (buttons.length !== 1) return null;
-                        const node = buttons[0], label = node.getAttribute('aria-label');
-                        if (label === '取消点赞' || node.getAttribute('aria-pressed') === 'true') return true;
-                        if (label === '点赞' || node.getAttribute('aria-pressed') === 'false') return false;
-                        const icon = node.querySelector('use');
-                        const href = icon?.getAttribute('href') || icon?.getAttribute('xlink:href') || '';
-                        if (href.endsWith('#liked')) return true;
-                        if (href.endsWith('#like')) return false;
-                        const info = note.interactInfo || note.interact_info;
-                        return typeof info?.liked === 'boolean' ? info.liked : null;
-                    }''', {'id': note_id, 'selector': selector})
-                before = None
-                for _ in range(20):
-                    before = await state()
-                    if before is not None:
-                        break
-                    await asyncio.sleep(0.25)
-                if before is None:
-                    raise BrowserFault('UNLIKE_UNCONFIRMED')
-                if before:
-                    buttons = page.locator(selector)
-                    visible = [buttons.nth(i) for i in range(await buttons.count()) if await buttons.nth(i).is_visible()]
-                    if len(visible) != 1:
-                        raise BrowserFault('UNLIKE_UNCONFIRMED')
-                    await asyncio.sleep(human_interval())
-                    await visible[0].click()
-                    for _ in range(20):
-                        if await state() is False:
-                            break
-                        await asyncio.sleep(0.25)
-                    else:
-                        raise BrowserFault('UNLIKE_UNCONFIRMED')
-                return {'note_id': note_id, 'unliked': True}
-            finally:
-                await page.close()
 
     async def asset(self, session_id, note_id, ordinal, kind):
         async with self.lock:

@@ -74,7 +74,7 @@ test('edge shine runs only on pointer hover, once, and respects motion preferenc
   const hover = blockFor('@media (hover: hover) and (pointer: fine)');
   const selector = 'html:not([data-performance-mode="low"]) .shell .workspace .photo-card:hover .photo-visual::before';
   assert.match(ruleFor(selector, hover), /animation:\s*gallery-edge-glint/);
-  const reduced = blockFor('@media (prefers-reduced-motion: reduce)');
+  const reduced = blockFor('@media (prefers-reduced-motion: reduce) {');
   assert.match(ruleFor('.shell .workspace .photo-card:hover .photo-visual::before', reduced), /animation:\s*none/);
 });
 
@@ -90,7 +90,7 @@ test('gallery, recent updates, duplicates and detail use media flags independent
     for (const source_kind of ['up','site','xhs']) {
       for (const [has_livephoto, video_count] of [[false,0],[true,0],[false,1]]) {
         const item = {folder_name:`${source_kind}_sample`, source_kind, has_livephoto, video_count};
-        const classes = vm.runInNewContext(`(${binding})`, {item, group:{signature:'group'},
+        const classes = vm.runInNewContext(`(${binding})`, {item, group:{signature:'group'}, stagedTrash:new Map(),
           isStandaloneVideoFolder:app.isStandaloneVideoFolder, galleryQualityFor:()=> 'small', duplicateKeepSelection:()=>item.folder_name});
         assert.equal(classes.live,has_livephoto,`${className}: ${source_kind} Live Photo flag`);
         assert.equal(classes.video,video_count > 0,`${className}: ${source_kind} video flag`);
@@ -100,13 +100,18 @@ test('gallery, recent updates, duplicates and detail use media flags independent
   }
   const detailBinding = articles.find(value => value.includes('class="detail-card"')).match(/:class="([^"]+)"/)[1];
   for (const livephoto of [null,{url:'forward.mp4'}]) {
-    const classes = vm.runInNewContext(`(${detailBinding})`, {pair:{livephoto}});
+    const classes = vm.runInNewContext(`(${detailBinding})`, {pair:{livephoto}, stagedPairTrash:new Map(), detailPairKey:()=> "post::1"});
     assert.equal(Boolean(classes.live),Boolean(livephoto));
   }
 });
 
+test('expanded recent cards stay painted through both sides of an undoable flip', () => {
+  const selector = '.recent-update-grid.large-update .recent-update-card.deleted-placeholder-card:not(:has(.card-undo.undo-expired))';
+  assert.match(ruleFor(selector), /content-visibility:\s*visible/);
+});
+
 test('detail shows the Live Photo badge only on the corresponding loaded tiles', () => {
-  const thumb = html.split('<div class="detail-thumb">')[1].split('<div class="card-trash-zone')[0];
+  const thumb = html.split('<div class="detail-thumb"')[1].split('<div class="card-trash-zone')[0];
   const condition = thumb.match(/<template x-if="([^"]+)">\s*\{\{ live_photo_marker\(\) \}\}/)?.[1];
   assert.ok(condition, 'detail thumbnail needs its own Live Photo marker');
   const label = thumb.match(/:aria-label="([^"]+)"/)[1];

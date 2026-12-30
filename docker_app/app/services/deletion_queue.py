@@ -7,7 +7,6 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from uuid import uuid4
 
@@ -19,6 +18,7 @@ from app.services.utils import dumps_json, now_iso
 
 log = logging.getLogger(__name__)
 CARD_UNDO_MS = 10_000
+PAIR_UNDO_MS = 5_000
 
 
 def _now_ms():
@@ -28,17 +28,15 @@ def _now_ms():
 class DeletionQueue:
     """One writer per storage instance. Only SQLite, never the wake event, owns work."""
 
-    def __init__(self, manager, xhs=None, maintenance=None):
+    def __init__(self, manager, *, maintenance=None):
         self.manager = manager
         self.storage = manager.storage
         self.db = manager.db
         self.cache = self.storage.immich_cache
-        self.xhs = xhs
         self.maintenance = maintenance
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.worker = None
-        self.unlikes = None
         self.network_retries = 0
         self.next_due_ms = None
 
@@ -54,12 +52,6 @@ class DeletionQueue:
         self.wake.set()
         if self.worker:
             self.worker.join()
-        self.drain_unlikes()
-
-    def drain_unlikes(self):
-        if self.unlikes:
-            self.unlikes.shutdown(wait=True)
-            self.unlikes = None
 
     def _mode(self, folder, conn=None):
         waiting = self.storage.waiting
@@ -103,7 +95,7 @@ class DeletionQueue:
     def submit(self, folder, pair, payload):
         token = payload.get("request_id", uuid4().hex)
         self._validate_target(folder, token)
-        undoable = pair is None and payload.get("undoable") is True
+        undoable = payload.get("undoable") is True
         if pair is not None and pair < 1:
             raise ValueError("删除目标无效")
         # The write lock also orders admission against Waiting -> archived transitions.
@@ -139,7 +131,8 @@ class DeletionQueue:
             task_id = conn.execute("""insert into task_runs(task_type,status,message,details_json,created_at)
                 values('gallery-delete','running',?,?,?)""",
                 (f"排队删除{label} · {folder}", dumps_json(details), now)).lastrowid
-            deadline = _now_ms() + CARD_UNDO_MS if undoable else None
+            grace = CARD_UNDO_MS if pair is None else PAIR_UNDO_MS
+            deadline = _now_ms() + grace if undoable else None
             conn.execute("""insert into main.gallery_deletions
                 (task_id,request_id,folder_name,pair_index,mode,state,snapshot,created_at,undo_until_ms)
                 values(?,?,?,?,?,'queued',?,?,?)""", (task_id, token, folder, pair, mode, dumps_json(snapshot), now, deadline))
@@ -147,15 +140,17 @@ class DeletionQueue:
         return {"queued": True, "job_id": task_id, "state": "queued", "linked": mode == "linked",
                 "undo_remaining_ms": max(0, deadline - _now_ms()) if deadline else 0}
 
-    def undo(self, folder, token):
+    def undo(self, folder, token, pair=None):
         """Cancel this exact card request, including an in-flight first delivery."""
         self._validate_target(folder, token)
+        if pair is not None and (type(pair) is not int or not 0 < pair < 2**63):
+            raise ValueError("撤销目标无效")
         with self.db.connect() as conn:
             row = conn.execute("select * from main.gallery_deletions where request_id=?", (token,)).fetchone()
             now = now_iso()
-            message = "已撤销删除 · " + folder
+            message = ("已撤销删除" if pair is None else f"已撤销删除第 {pair} 项") + " · " + folder
             if row:
-                if row["folder_name"] != folder or row["pair_index"] is not None:
+                if (row["folder_name"], row["pair_index"]) != (folder, pair):
                     raise RuntimeError("删除目标不匹配")
                 if row["state"] == "cancelled":
                     return self._receipt(row)
@@ -173,10 +168,10 @@ class DeletionQueue:
                 task_id = conn.execute("""insert into task_runs
                     (task_type,status,message,details_json,created_at,finished_at)
                     values('gallery-delete','cancelled',?,?,?,?)""",
-                    (message, dumps_json({"folder_name": folder}), now, now)).lastrowid
+                    (message, dumps_json({"folder_name": folder, "pair_index": pair}), now, now)).lastrowid
                 conn.execute("""insert into main.gallery_deletions
-                    (task_id,request_id,folder_name,mode,state,created_at,finished_at)
-                    values(?,?,?,'local','cancelled',?,?)""", (task_id, token, folder, now, now))
+                    (task_id,request_id,folder_name,pair_index,mode,state,created_at,finished_at)
+                    values(?,?,?,?,'local','cancelled',?,?)""", (task_id, token, folder, pair, now, now))
         self.wake.set()
         return {"job_id": task_id, "state": "cancelled", "queued": False}
 
@@ -271,26 +266,18 @@ class DeletionQueue:
         return True
 
     def _execute(self, job):
-        folder, pair = job["folder_name"], job["pair_index"]
+        folder = job["folder_name"]
         saved = json.loads(job["snapshot"])
         waiting = self.storage.waiting
         guard = waiting.guard(folder) if waiting else nullcontext()
         # Order locks as in the archive pipeline. Never change a confirmed remote move
         # into a permanent local delete because a setting changed while it was queued.
         with guard, self.cache.lock:
-            target = self.xhs.unlike_target(folder) if self.xhs and pair is None else None
             if job["state"] == "running" and job["mode"] != "linked":
                 completed = self._local_receipt(job, saved)
             else:
                 completed = None
-            result = completed or self._move(job, saved)
-        if target and result.get("ok"):
-            task = self.db.create_task_run("xhs-unlike", "running", "已删除，正在取消原帖点赞",
-                                           {"source_id": target[0], "note_id": target[1], "local_deleted": True})
-            if self.unlikes is None:
-                self.unlikes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gallery-unlike")
-            self.unlikes.submit(self.xhs.unlike_note, *target, task)
-        return result
+            return completed or self._move(job, saved)
 
     def _local_receipt(self, job, saved):
         # The process may have stopped after the local commit but before the receipt.

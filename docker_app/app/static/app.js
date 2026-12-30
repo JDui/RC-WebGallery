@@ -277,6 +277,7 @@ function galleryApp(initialSettings = {}) {
   const linkedWrites = new Set();
   const deletionWaiters = new Map();
   const cardUndoMs = 10000;
+  const pairUndoMs = 5000;
   const deliveryPrefix = "rc-gallery:delivery:" + (initialSettings.deletion_scope || "local") + ":";
   let deletionTimer = null;
   let deletionPollAt = 0;
@@ -805,6 +806,7 @@ function galleryApp(initialSettings = {}) {
     // The server owns deletion. These entries only retain the current grid
     // positions and presentation, even if their DOM nodes are recycled.
     stagedTrash: new Map(),
+    stagedPairTrash: new Map(),
     deletedFolders: {},
     deletedPairs: {},
     galleryMutationRevision: 0,
@@ -955,6 +957,7 @@ function galleryApp(initialSettings = {}) {
       window.clearTimeout(archiveTimer);
       window.clearTimeout(deletionTimer);
       for (const card of this.stagedTrash.values()) window.clearTimeout(card.timer);
+      for (const card of this.stagedPairTrash.values()) window.clearTimeout(card.timer);
       deletionWaiters.clear();
       archivePending.clear();
       archiveSubmitting.clear();
@@ -1996,6 +1999,7 @@ function galleryApp(initialSettings = {}) {
     },
 
     mediaMenuTarget(target) {
+      if (target.closest?.(".deleted-placeholder-card")) return null;
       if (!this.compactViewport || target.closest?.('button:not(.card-open-button):not(.detail-content-toggle), a, input, textarea, select, [contenteditable="true"], [data-gesture-ignore]')) return null;
       const element = target.closest?.("[data-media-menu-folder]");
       return element?.dataset.mediaMenuFolder ? element : null;
@@ -2184,8 +2188,17 @@ function galleryApp(initialSettings = {}) {
           || (this.videoNote.open && (this.videoNote.loading || this.videoFeed.busy || this.videoFeedAnimating))) {
         return this.closeMediaContextMenu();
       }
-      // Confirm in the open menu. Only arm the underlying mutation after the
-      // second tap, and require a fresh confirmation if the destination changed.
+      if (pairIndex && element.matches?.(".detail-card") && this.detail.open
+          && this.detail.folder?.folder_name === folderName) {
+        const pair = this.detail.pairs.find(entry => Number(entry.pair_index) === pairIndex);
+        this.closeMediaContextMenu();
+        return this.trashDetailPair(pair, element);
+      }
+      if (!pairIndex && this.trashCardSource(folderName)) {
+        this.closeMediaContextMenu();
+        return this.trashFolderCard(folderName, card, element);
+      }
+      // Actions without an undo card still require explicit confirmation.
       const action = this.mediaContextDeleteLabel();
       if (menu.confirming !== action) {
         menu.confirming = action;
@@ -3213,7 +3226,8 @@ function galleryApp(initialSettings = {}) {
         this.runFolderMutation(entry.folder, () => this.deliverDeletion(entry), entry.linked)
           .then(result => {
             if (result?.state === "cancelled") {
-              delete this.deletedFolders[entry.folder];
+              if (entry.pair === null) delete this.deletedFolders[entry.folder];
+              else delete this.deletedPairs[this.pairDeleteKey(entry.folder, entry.pair)];
               this.reloadAfterRemoteDeletion();
             } else this.schedulePostMutationRefresh(null, null, { tasks: true, trash: true });
           })
@@ -3242,7 +3256,7 @@ function galleryApp(initialSettings = {}) {
         try {
           receipt = await this.api(url, {
             method: "POST", keepalive: true,
-            body: JSON.stringify(undo ? {request_id: token, folder_name: folder} : {
+            body: JSON.stringify(undo ? {request_id: token, folder_name: folder, pair_index: pair} : {
               linked, request_id: token, expected_post: expectedPost, undoable,
               ...(pair === null ? {reason: "不喜欢"} : {}) }),
           });
@@ -5803,6 +5817,7 @@ function galleryApp(initialSettings = {}) {
     async openFolder(folderName, previewOverride = null, trigger = null) {
       if (this.deletedFolders[folderName] || this.stagedTrash.has(folderName)) return;
       this.cancelTrashCurrentFolder();
+      this.releaseFinishedPairCards(folderName);
       const openingDetail = !this.detail.open;
       if (openingDetail) this.rememberFolderMotionOrigin("detail", folderName, trigger);
       this.rememberFolderMotionOrigin("video", folderName, trigger);
@@ -5896,7 +5911,8 @@ function galleryApp(initialSettings = {}) {
           this.closeVideoNote();
         }
         const detailPairs = this.normalizeDetailPairs(
-          (payload.pairs || []).filter(pair => !this.isGalleryItemDeleted({ folder_name: folderName, pair_index: pair.pair_index })),
+          (payload.pairs || []).filter(pair => this.stagedPairTrash.has(this.pairDeleteKey(folderName, pair.pair_index))
+            || !this.isGalleryItemDeleted({ folder_name: folderName, pair_index: pair.pair_index })),
           false, this.detail.pairs || [],
         );
         if (!detailPairs.length) this.detailError = "当前动态没有可显示的图片。";
@@ -6506,13 +6522,15 @@ function galleryApp(initialSettings = {}) {
       const pairs = this.detail.pairs || [];
       const folder = this.detail.folder;
       const folderName = folder?.folder_name || "";
-      return (globalThis.window?.Alpine?.raw?.(pairs) || pairs).map((pair) => ({
-        pair: {
-          ...pair,
-          item_key: `${folderName}::${pair.pair_index}`,
-        },
-        folder,
-      }));
+      return (globalThis.window?.Alpine?.raw?.(pairs) || pairs)
+        .filter(pair => !this.stagedPairTrash.has(this.pairDeleteKey(folderName, pair.pair_index)))
+        .map((pair) => ({
+          pair: {
+            ...pair,
+            item_key: `${folderName}::${pair.pair_index}`,
+          },
+          folder,
+        }));
     },
 
     buildGalleryViewerSequence() {
@@ -6601,6 +6619,7 @@ function galleryApp(initialSettings = {}) {
           video.load();
         });
         this.detailClosing = false;
+        this.releaseFinishedPairCards();
         this.detail = { open: false, pairs: [], folder: null, videos: [] };
         this.detailTextExpanded = false;
         this.detailTextOverflowing = false;
@@ -10052,7 +10071,7 @@ function galleryApp(initialSettings = {}) {
         "site-icons": "站点图标",
         "duplicate-scan": "重复内容检测",
         "duplicate-trash": "重复贴文删除",
-        "xhs-unlike": "小红书取消点赞",
+        "xhs-unlike": "小红书点赞操作（历史）",
         "duplicate-resolve": "仅保留贴文",
         "duplicate-cleanup": "重复图片清理",
         startup: "启动整理",
@@ -10293,10 +10312,6 @@ function galleryApp(initialSettings = {}) {
       return `${folderName}:${pairIndex}`;
     },
 
-    pairDeletePending(folderName, pairIndex) {
-      return this.deletePairConfirmKey === this.pairDeleteKey(folderName, pairIndex) && this.deletePairConfirmStep >= 1;
-    },
-
     deletePairButtonLabel() {
       if (this.deletePairConfirmStep === 0) {
         return "删除";
@@ -10345,6 +10360,114 @@ function galleryApp(initialSettings = {}) {
         livephotos: hasLivephoto ? 1 : 0,
         total: (hasImage ? 1 : 0) + (hasLivephoto ? 1 : 0),
       };
+    },
+
+    releaseFinishedPairCards(keepFolder = null) {
+      for (const [key, card] of this.stagedPairTrash) {
+        if (card.done && card.delivery.folder !== keepFolder) this.stagedPairTrash.delete(key);
+      }
+    },
+
+    async trashDetailPair(pair, host) {
+      const folder = this.detail.folder;
+      const folderName = folder?.folder_name;
+      const pairIndex = Number(pair?.pair_index);
+      const key = this.pairDeleteKey(folderName, pairIndex);
+      if (!key || pair.placeholder || !this.detail.open || this.detailClosing
+          || folder.archive_state === "archiving" || this.stagedTrash.has(folderName)
+          || this.stagedPairTrash.has(key) || this.pairDeletingKeys[key]
+          || (host && host.dataset.detailKey !== key)
+          || !this.detail.pairs.some(p => !p.placeholder && Number(p.pair_index) === pairIndex)
+          || this.isGalleryItemDeleted({folder_name: folderName, pair_index: pairIndex})) return;
+      this.cancelDeleteViewerPair();
+      this.cancelTrashCurrentFolder();
+      const linked = this.cardUsesImmichTrash(folder);
+      const post = [folder.top_dynamic_id, folder.source_dynamic_id].map(id => String(id ?? ""));
+      const image = host?.querySelector(".detail-preview-image");
+      const frame = {back: image?.currentSrc || image?.getAttribute("src") || this.detailPairPreviewUrl(pair)};
+      if (host && this.hoverPreviewCard === host) {
+        window.clearTimeout(this.hoverPreviewTimer);
+        this.hoverPreviewTimer = null;
+        this.hoverPreviewCard = null;
+      }
+      const video = host?.querySelector(".hover-preview-video");
+      if (video) {
+        video.__hoverPlayRequest = (video.__hoverPlayRequest || 0) + 1;
+        video.pause();
+      }
+      const card = this.createTrashCard(folderName, pairIndex, linked, post.some(Boolean) ? post : undefined, frame);
+      const galleryRequestId = this.galleryRequestId;
+      this.pairDeletingKeys[key] = true;
+      try {
+        const result = await this.runFolderMutation(folderName, () => this.sendDeletion(card.delivery), linked);
+        if (appDestroyed || card.delivery.cancelled) return;
+        if (result?.state === "cancelled") return this.restoreTrashCard(card);
+        if (result?.state !== "success" && result?.ok !== true) throw new Error("未收到删除完成回执");
+        this.expireTrashCard(card);
+        card.done = true;
+        this.beginGalleryDeletion(folderName, pairIndex);
+        const delta = this.pairAssetDelta(pair);
+        const here = this.detail.folder?.folder_name === folderName && (this.detail.open || this.detailClosing);
+        const pairs = this.detailCache[folderName]?.pairs || (here ? this.detail.pairs : []);
+        this.removeCachedDetailPair(folderName, pairIndex);
+        // Keep the visible slot and its key until this post closes. Only the
+        // saved detail, lightbox sequence and list cover lose the removed pair.
+        if (here) {
+          const current = this.detail.folder;
+          this.detail.folder = {...current,
+            image_count: Math.max(0, (current.image_count || 0) - delta.images),
+            livephoto_count: Math.max(0, (current.livephoto_count || 0) - delta.livephotos),
+            asset_count: Math.max(0, (current.asset_count || 0) - delta.total)};
+        } else {
+          this.stagedPairTrash.delete(key);
+        }
+        if (this.galleryViewMode === "pair") this.removePairFromGallery(folderName, pairIndex, {placeholder: true});
+        this.finishPairDeletion(folderName, pairIndex, result, delta, pairs, galleryRequestId);
+      } catch (error) {
+        if (appDestroyed || card.delivery.cancelled) return;
+        this.restoreTrashCard(card);
+        this.notify("error", "图片删除未完成", error.message || "请刷新后核对。");
+      } finally {
+        delete this.pairDeletingKeys[key];
+      }
+    },
+
+    finishPairDeletion(folderName, pairIndex, result, delta, pairs, galleryRequestId) {
+      if (result.remove_empty_folder) {
+        this.deletedFolders[folderName] = true;
+        this.removeFolderFromGallery(folderName, {placeholder: this.galleryViewMode !== "pair"});
+        this.invalidateDetailCache(folderName);
+        if (this.detail.folder?.folder_name === folderName && !this.detail.pairs.length) this.closeDetail();
+      } else {
+        // Acknowledging our own trash revision skips a page reload. Update only
+        // the affected covers, including copies shown in different recent groups.
+        const covers = new Set();
+        if (this.galleryViewMode === "folder" && galleryRequestId === this.galleryRequestId) {
+          const card = this.galleryFolderCard(folderName);
+          if (card && !card.__deleted_placeholder) covers.add(card);
+        }
+        for (const group of this.recentUpdates.groups || []) {
+          const card = group.items?.find(item => item.folder_name === folderName);
+          if (card) covers.add(card);
+        }
+        const removed = tile => Number(tile?.pair_index) === Number(pairIndex);
+        for (const card of covers) {
+          const tiles = (card.preview_tiles || []).filter(tile => !removed(tile));
+          for (const pair of pairs) {
+            if (tiles.length >= 4) break;
+            if (removed(pair) || !pair.image || this.deletedPairs[this.pairDeleteKey(folderName, pair.pair_index)]
+                || tiles.some(tile => tile.pair_index === pair.pair_index)) continue;
+            tiles.push(pair.image);
+          }
+          card.preview_tiles = tiles;
+          if (removed(card.random_cover)) card.random_cover = null;
+          card.image_count = Math.max(0, (card.image_count || 0) - delta.images);
+          card.asset_count = Math.max(0, (card.asset_count || 0) - delta.images);
+          card.livephoto_count = Math.max(0, (card.livephoto_count || 0) - delta.livephotos);
+          card.has_livephoto = card.livephoto_count > 0;
+        }
+      }
+      this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"]);
     },
 
     async confirmDeletePair(folderName, pairIndex) {
@@ -10408,36 +10531,8 @@ function galleryApp(initialSettings = {}) {
         const result = await this.runFolderMutation(folderName,
           linked => this.submitDeletion(folderName, pairIndex, linked), useTrash);
         this.clearLocalGalleryCaches();
-        if (result.remove_empty_folder) {
-          this.deletedFolders[folderName] = true;
-          this.removeFolderFromGallery(folderName, { placeholder: this.galleryViewMode !== "pair" });
-          this.invalidateDetailCache(folderName);
-          if (this.detail.folder?.folder_name === folderName && !this.detail.pairs.length) {
-            this.closeDetail();
-          }
-        } else if (result.linked && galleryRequestId === this.galleryRequestId && this.galleryViewMode === "folder") {
-          // Acknowledging our own trash revision skips the page reload. Keep
-          // the affected cover current without replacing unrelated cards.
-          const card = this.gallery.items.find(item => item.folder_name === folderName && !item.__deleted_placeholder);
-          if (card) {
-            const removed = tile => Number(tile?.pair_index) === Number(pairIndex);
-            const tiles = (card.preview_tiles || []).filter(tile => !removed(tile));
-            const pairs = previousCache?.pairs || (this.detail.folder?.folder_name === folderName ? nextDetailPairs : []);
-            for (const pair of pairs) {
-              if (tiles.length >= 4) break;
-              if (!pair.image || this.deletedPairs[this.pairDeleteKey(folderName, pair.pair_index)]
-                  || tiles.some(tile => tile.pair_index === pair.pair_index)) continue;
-              tiles.push(pair.image);
-            }
-            card.preview_tiles = tiles;
-            if (removed(card.random_cover)) card.random_cover = null;
-            card.image_count = Math.max(0, (card.image_count || 0) - delta.images);
-            card.asset_count = Math.max(0, (card.asset_count || 0) - delta.images);
-            card.livephoto_count = Math.max(0, (card.livephoto_count || 0) - delta.livephotos);
-            card.has_livephoto = card.livephoto_count > 0;
-          }
-        }
-        this.schedulePostMutationRefresh(result, ["all", "favorites", "livephoto", "trash", "tasks"]);
+        const pairs = previousCache?.pairs || (this.detail.folder?.folder_name === folderName ? nextDetailPairs : []);
+        this.finishPairDeletion(folderName, pairIndex, result, delta, pairs, galleryRequestId);
       } catch (error) {
         delete this.deletedPairs[key];
         this.clearLocalGalleryCaches();
@@ -11990,7 +12085,9 @@ function galleryApp(initialSettings = {}) {
       this.galleryLoading = false;
       this.galleryHasLocalEdits = false;
       for (const card of this.stagedTrash.values()) window.clearTimeout(card.timer);
+      for (const card of this.stagedPairTrash.values()) window.clearTimeout(card.timer);
       this.stagedTrash.clear();
+      this.stagedPairTrash.clear();
       this.gallery = { ...this.gallery, items: [], total: 0, page: 1 };
       this.reviewItems = [];
       this.logs = [];
@@ -12161,8 +12258,24 @@ function galleryApp(initialSettings = {}) {
       this.refreshSidebarCounts(["trash"]).catch(() => {});
     },
 
-    askTrashCurrentFolder() {
-      this.askTrashFolder(this.detail.folder?.folder_name);
+    trashCardSource(folderName) {
+      if (this.currentView === "gallery" && this.galleryViewMode === "folder") {
+        return this.galleryFolderCard(folderName);
+      }
+      if (this.currentView === "recent-updates") {
+        for (const group of this.recentUpdates.groups) {
+          const item = group.items.find(entry => entry.folder_name === folderName);
+          if (item) return item;
+        }
+      }
+      return null;
+    },
+
+    requestFolderTrash(item) {
+      const folder = item?.folder_name;
+      if (!folder) return;
+      if (this.trashCardSource(folder)) return this.trashFolderCard(folder, item);
+      this.askTrashFolder(folder);
     },
 
     askTrashFolder(folderName) {
@@ -12175,9 +12288,8 @@ function galleryApp(initialSettings = {}) {
     },
 
     folderTrashLabel(item, confirm = false) {
-      const action = item?.folder_name?.startsWith("xhs_") ? "删除整帖并取消点赞"
-        : this.cardUsesImmichTrash(item)
-          ? "整帖移入 Immich 回收站" : "整帖移入垃圾桶并清理本地文件";
+      const action = this.cardUsesImmichTrash(item)
+        ? "整帖移入 Immich 回收站" : "整帖移入垃圾桶并清理本地文件";
       return (confirm ? "确认" : "") + action;
     },
 
@@ -12365,12 +12477,6 @@ function galleryApp(initialSettings = {}) {
       return this.trashFolderCard(this.detail.folder?.folder_name);
     },
 
-    showCardTrashConfirm(folder) {
-      if (this.pendingTrashFolder === folder) return true;
-      const card = this.stagedTrash.get(folder);
-      return !!card?.inline && !card.expired && !card.delivery.cancelled;
-    },
-
     trashCoverFrame(host, item) {
       const collage = host.querySelector(".photo-collage");
       const image = collage?.querySelector(".photo-collage-tile img:not(.progressive-image-old)");
@@ -12402,8 +12508,10 @@ function galleryApp(initialSettings = {}) {
     },
 
     resumeTrashCards() {
-      for (const card of this.stagedTrash.values()) {
-        if (Date.now() >= card.deadline) this.expireTrashCard(card);
+      for (const cards of [this.stagedTrash, this.stagedPairTrash]) {
+        for (const card of cards.values()) {
+          if (Date.now() >= card.deadline) this.expireTrashCard(card);
+        }
       }
       this.scheduleDeletionPoll(0);
     },
@@ -12443,7 +12551,7 @@ function galleryApp(initialSettings = {}) {
         {visibility: front ? "hidden" : "visible"},
       ], timing);
       show(face, false);
-      card.querySelectorAll(":scope > .gallery-card-content, :scope > .photo-visual, :scope > .photo-meta")
+      card.querySelectorAll(":scope > .gallery-card-content, :scope > .photo-visual, :scope > .photo-meta, :scope > .detail-thumb")
         .forEach(node => show(node, true));
       return turn;
     },
@@ -12451,7 +12559,7 @@ function galleryApp(initialSettings = {}) {
     mountTrashFace(face, card, item) {
       if (!card || card.expired) return;
       const elapsed = Math.max(0, Date.now() - card.delivery.created);
-      if (elapsed >= cardUndoMs) return this.expireTrashCard(card);
+      if (elapsed >= card.duration) return this.expireTrashCard(card);
       // Only the back uses a single cover. The mounted front keeps all of
       // its tiles until the card is edge-on, including on the reverse turn.
       const art = face.querySelector(".card-undo-cover");
@@ -12460,25 +12568,40 @@ function galleryApp(initialSettings = {}) {
       if (card.frame.back) layer.style.backgroundImage = "url(" + JSON.stringify(card.frame.back) + ")";
       art.append(layer);
       art.style.animationDelay = -elapsed + "ms";
-      art.style.animationDuration = cardUndoMs + "ms";
-      if (elapsed < 160) this.flipTrashFace(face);
+      art.style.animationDuration = card.duration + "ms";
+      const turn = elapsed < 160 && this.flipTrashFace(face);
+      const host = face.parentElement;
+      if (card.delivery.pair !== null && host.querySelector(".hover-preview-video")) {
+        const retire = () => {
+          if (face.isConnected && !card.delivery.cancelled) this.stopHoverPreviewByCard(host);
+        };
+        if (turn) turn.finished.then(retire, retire);
+        else retire();
+      }
     },
 
     restoreTrashCard(card) {
       if (card.delivery.cancelled) return;
-      const {folder, token} = card.delivery;
+      const {folder, token, pair} = card.delivery;
+      const cards = pair === null ? this.stagedTrash : this.stagedPairTrash;
+      const key = pair === null ? folder : this.pairDeleteKey(folder, pair);
       card.delivery.cancelled = true;
       window.clearTimeout(card.timer);
-      delete this.deletedFolders[folder];
+      if (pair === null) delete this.deletedFolders[folder];
       this.clearLocalGalleryCaches();
-      if (this.stagedTrash.get(folder)?.delivery.token !== token) {
+      if (cards.get(key)?.delivery.token !== token) {
         this.reloadAfterRemoteDeletion();
         return;
       }
       const release = () => {
-        if (this.stagedTrash.get(folder)?.delivery.token !== token) return;
-        for (const face of faces) restoreExpandedPreview?.(face.parentElement);
-        this.stagedTrash.delete(folder);
+        if (cards.get(key)?.delivery.token !== token) return;
+        for (const face of faces) {
+          if (pair === null) restoreExpandedPreview?.(face.parentElement);
+          else if (face.parentElement?.querySelector(".hover-preview-video:not(.hidden)")) {
+            this.stopHoverPreviewByCard(face.parentElement);
+          }
+        }
+        cards.delete(key);
       };
       const faces = document.querySelectorAll('.card-undo[data-trash-token="' + token + '"]');
       let turn;
@@ -12487,8 +12610,9 @@ function galleryApp(initialSettings = {}) {
       else release();
     },
 
-    async undoCardTrash(folderName) {
-      const card = this.stagedTrash.get(folderName);
+    async undoCardTrash(folderName, pairIndex = null) {
+      const card = pairIndex === null ? this.stagedTrash.get(folderName)
+        : this.stagedPairTrash.get(this.pairDeleteKey(folderName, pairIndex));
       if (!card || card.expired || card.undoing || card.delivery.cancelled) return;
       if (Date.now() >= card.deadline) return this.expireTrashCard(card);
       card.undoing = true;
@@ -12503,13 +12627,21 @@ function galleryApp(initialSettings = {}) {
       }
     },
 
-    stageCardTrash(folder, linked, expectedPost, frame = null) {
-      const delivery = {...this.newDeletion(folder, null, linked, expectedPost), undoable: true};
-      this.stagedTrash.set(folder, {delivery, deadline: delivery.created + cardUndoMs,
-        frame, inline: !!frame, expired: false, done: false, undoing: false});
-      const card = this.stagedTrash.get(folder);
-      card.timer = window.setTimeout(() => this.expireTrashCard(card), cardUndoMs);
+    createTrashCard(folder, pair, linked, expectedPost, frame) {
+      const delivery = {...this.newDeletion(folder, pair, linked, expectedPost), undoable: true};
+      const cards = pair === null ? this.stagedTrash : this.stagedPairTrash;
+      const key = pair === null ? folder : this.pairDeleteKey(folder, pair);
+      const duration = pair === null ? cardUndoMs : pairUndoMs;
+      cards.set(key, {delivery, duration, deadline: delivery.created + duration,
+        frame, expired: false, done: false, undoing: false});
+      const card = cards.get(key);
+      card.timer = window.setTimeout(() => this.expireTrashCard(card), duration);
       this.clearLocalGalleryCaches();
+      return card;
+    },
+
+    stageCardTrash(folder, linked, expectedPost, frame = null) {
+      const card = this.createTrashCard(folder, null, linked, expectedPost, frame);
       this.runFolderMutation(folder, () => this.sendDeletion(card.delivery), linked)
         .then(result => {
           if (appDestroyed || card.delivery.cancelled) return;
@@ -12529,18 +12661,14 @@ function galleryApp(initialSettings = {}) {
     },
 
     async trashFolderCard(folderName, card = null, host = null) {
-      if (!folderName || this.pendingTrashFolder !== folderName || this.stagedTrash.has(folderName)
+      if (!folderName || this.stagedTrash.has(folderName)
           || this.isGalleryItemDeleted({ folder_name: folderName })) return;
       if (card && (card.folder_name !== folderName || card.archive_state === "archiving")) return;
       const useTrash = card ? this.cardUsesImmichTrash(card) : this.linkedForFolder(folderName);
-      // Only grant a whole-post undo window when there is a card to undo
-      // it on. Single assets and non-list actions keep the server queue.
-      const source = this.currentView === "gallery" && this.galleryViewMode === "folder"
-        ? this.galleryFolderCard(folderName)
-        : this.currentView === "recent-updates"
-          ? this.recentUpdates.groups.flatMap(group => group.items).find(item => item.folder_name === folderName)
-          : null;
-      if (source && !source.__deleted_placeholder) {
+      const source = this.trashCardSource(folderName);
+      if (!source && this.pendingTrashFolder !== folderName) return;
+      if (source?.__deleted_placeholder) return;
+      if (source) {
         if (source.archive_state === "archiving") return;
         const expectedPost = [source.top_dynamic_id, source.source_dynamic_id].map(id => String(id ?? ""));
         const frame = host?.dataset.motionFolder === folderName ? this.trashCoverFrame(host, source) : null;

@@ -563,16 +563,6 @@
     width: var(--mini-control);
     height: var(--mini-control);
 }
-.media-mini-confirm {
-    position: relative;
-    display: flex;
-    flex-direction: row-reverse;
-    align-items: center;
-    justify-content: flex-start;
-    gap: 4px;
-    width: 100%;
-    height: 100%;
-}
 .shell .workspace .photo-card .photo-footer .card-trash-zone button,
 .detail-shell .detail-card .card-trash-zone button {
     flex: none;
@@ -586,50 +576,8 @@
     transform: none;
     white-space: nowrap;
 }
-.shell .workspace .photo-card .photo-footer .media-mini-confirm .mini-confirm-button,
-.detail-shell .detail-card .media-mini-confirm .mini-confirm-button {
-    display: grid;
-    place-items: center;
-    background: #ae3046;
-    color: #fff;
-    border: 0;
-    box-shadow: none;
-    border-radius: 8px;
-}
-.shell .workspace .photo-card .photo-footer .media-mini-confirm .cancel-card-trash,
-.detail-shell .detail-card .media-mini-confirm .cancel-card-trash {
-    background: var(--rc-field);
-    color: var(--rc-tone);
-    border: 1px solid var(--rc-rule);
-    border-radius: 8px;
-    box-shadow: none;
-}
-.shell .workspace .photo-card .photo-footer:has(.media-mini-confirm) .photo-stats,
-.shell .workspace .gallery-item-card .photo-meta:has(.media-mini-confirm) h4 {
-    visibility: hidden;
-}
-.media-delete-summary {
-    flex: none;
-    white-space: nowrap;
-    color: var(--rc-dim);
-    font-size: 11px;
-    background: var(--rc-surface);
-    padding: 4px;
-    border-radius: 6px;
-}
-@media (max-width: 760px), (any-pointer: coarse) {
-    .shell .workspace .gallery-item-card .photo-meta:has(.media-mini-confirm) .card-byline {
-        visibility: hidden;
-    }
-    .media-delete-summary {
-        position: absolute;
-        right: 0;
-        bottom: calc(100% + 3px);
-        padding-inline: 7px;
-    }
-}
 
-/* Keep the long-press action in its original menu, including the second tap. */
+/* Long-press actions without an undo card keep inline confirmation. */
 .media-context-menu-panel {
     width: min(288px, calc(100vw - 24px));
 }
